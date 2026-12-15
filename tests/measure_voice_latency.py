@@ -47,7 +47,8 @@ class EchoClient:
     def generate_voice(self, text, *, voice=None, correlation_id="-"):
         self.calls.append(text)
         return {"pcm": self.pcm, "sample_rate": 24000,
-                "voice_name": self.voice_request(text)["voice_name"], "usage": {}}
+                "voice_name": self.voice_request(text)["voice_name"], "usage": {},
+                "transcription": text, "transcription_finished": True}
 
 
 def mkcfg(player):

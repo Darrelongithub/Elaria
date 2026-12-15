@@ -64,6 +64,7 @@ class FakeSdkTransport(gc._SdkTransport):
     def generate_audio(self, model, text, voice_name):
         self.audio_calls.append((model, voice_name))
         return {"pcm": self.pcm, "sample_rate": 24000, "voice_name": voice_name,
+                "transcription": text, "transcription_finished": True,
                 "usage": {"tokens_in": 4, "tokens_out": 12}}
 
     def generate(self, model, contents, config):  # pragma: no cover - not used here
@@ -199,6 +200,7 @@ class WarmVoiceClient:
     def generate_voice(self, text, *, voice=None, correlation_id="-"):
         self.calls.append(("gemini-3.8-live", "Flare"))
         return {"pcm": self.pcm, "sample_rate": 24000, "voice_name": "Flare",
+                "transcription": text, "transcription_finished": True,
                 "usage": {"tokens_in": 3, "tokens_out": 9}}
 
 

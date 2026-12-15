@@ -41,6 +41,17 @@ from .voice_catalogue import (
     validate_or_raise,
 )
 
+#: FIX-HW9 (BUG-HW9): the speech render's system instruction. A Live model
+#: answers a conversational turn instead of reading it, so the session is told
+#: to read the message verbatim. This is DEFENCE IN DEPTH only — the acceptance
+#: gate is the output-transcription comparison in `tts.py`, because a prompt
+#: is a request, not a proof.
+_READ_VERBATIM_INSTRUCTION = (
+    "You are a speech renderer. Read the user's message aloud exactly as "
+    "written, word for word, in the same language. Do not answer it, do not "
+    "comment on it, do not add, omit, paraphrase or reorder any words."
+)
+
 
 def _run_coroutine_sync(factory, timeout_s: float = 60.0):
     """Run an async SDK call from sync code, safely from any thread.
@@ -110,10 +121,21 @@ class Transport(Protocol):
         the caller then reports silence with the reason (amendment 2026-10-20: the
         dormant local voice is NOT a fallback), never a bare absence.
 
+        FIX-HW9 (BUG-HW9): the transport also returns what the render SAID, as
+        the Live model's own output transcription: "transcription": str (the
+        `server_content.output_transcription.text` fragments concatenated in
+        arrival order, "" when none arrived) and "transcription_finished": bool
+        (the `finished` flag when the API sends one; it is optional and never
+        required). The caller's fidelity gate compares that transcription with
+        the source text before any audio is played or cached — a transport that
+        omits the key is treated as an unverified render and refused, never as
+        a pass.
+
         M-4 streaming: when `on_chunk` is given, every PCM chunk is handed
         to it AS IT ARRIVES (the slice queue plays it while synthesis
         continues); the full pcm is still assembled and returned. The sink
-        must not raise (the tts slice queue honors that).
+        must not raise (the tts slice queue honors that). The speech service
+        never passes a playback sink to the transport during verification.
         """
         raise NotImplementedError
 
@@ -278,14 +300,31 @@ class _SdkTransport:
         concatenated. The voice name is exactly the configured one — never a
         substitute.
 
+        FIX-HW9 (BUG-HW9): a Live conversational model ANSWERS a user turn; it
+        does not read it aloud. Two changes bind the mouth to the words:
+
+        * a system instruction tells the session to read the message verbatim
+          (defence in depth only — a prompt is a request, not a proof), and
+        * the render's OWN `output_transcription` fragments are captured in
+          arrival order and returned as `transcription` (plus the optional
+          `transcription_finished` flag and whether the turn was `interrupted`),
+          so the speech service can refuse any audio that is not verifiably the
+          source text BEFORE it is played or cached. `finished` is not sent by
+          the Gemini API (Vertex only), so nothing here gates on it.
+
         M-4 streaming: `on_chunk` receives each PCM part as the session
         emits it — the ear hears the first slice while the render continues
-        (the W6 whale was synthesized-but-unheard time).
+        (the W6 whale was synthesized-but-unheard time). The speech service
+        never passes a playback sink while the fidelity gate is pending.
         """
         from google.genai import types
 
+        # The dict form of Content composes in the SDK and survives simple
+        # test doubles for `google.genai.types` that only stub the classes
+        # below (no `Content`/`Part` attributes).
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
+            system_instruction={"parts": [{"text": _READ_VERBATIM_INSTRUCTION}]},
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
@@ -296,6 +335,9 @@ class _SdkTransport:
 
         async def render() -> dict:
             pcm = bytearray()
+            transcription_parts: list[str] = []
+            transcription_finished = False
+            interrupted = False
             rate = 24000
             tokens_in = 0
             tokens_out = 0
@@ -338,12 +380,24 @@ class _SdkTransport:
                             match = re.search(r"rate=(\d+)", mime)
                             if match:
                                 rate = int(match.group(1))
+                    output = getattr(content, "output_transcription", None)
+                    if output is not None:
+                        fragment = getattr(output, "text", None)
+                        if fragment:
+                            transcription_parts.append(str(fragment))
+                        if getattr(output, "finished", False):
+                            transcription_finished = True
+                    if getattr(content, "interrupted", False):
+                        interrupted = True
                     if getattr(content, "turn_complete", False):
                         completed = True
                         break
             return {"pcm": bytes(pcm), "sample_rate": rate,
                     "voice_name": voice_name,
                     "completed": completed,
+                    "transcription": "".join(transcription_parts),
+                    "transcription_finished": transcription_finished,
+                    "interrupted": interrupted,
                     "usage": {"tokens_in": tokens_in, "tokens_out": tokens_out}}
 
         result = _run_coroutine_sync(render, timeout_s=30.0)
@@ -930,8 +984,15 @@ class GeminiClient:
                        on_chunk=None) -> dict:
         """One rate-limited, ledgered native-audio call. Interim online voice.
 
+        FIX-HW9: the returned dict carries the render's own output
+        transcription (`transcription`, `transcription_finished`,
+        `interrupted`) alongside the PCM; the speech service's fidelity gate
+        compares it with the source text before anything is played or cached.
+
         M-4 streaming: `on_chunk` rides to the transport ONLY when given —
-        older transport fakes with strict signatures stay valid."""
+        older transport fakes with strict signatures stay valid. The speech
+        service itself never passes a playback sink here (the render must be
+        verified before an audible slice exists)."""
         request = self.voice_request(text, voice=voice)
         if not request["voice_allowed"]:
             # The pin, enforced at the last moment: no transport will ever be told
