@@ -98,7 +98,8 @@ class EchoClient:
         if self._fail:
             raise RuntimeError(self._fail)
         return {"pcm": self.pcm, "sample_rate": 24000,
-                "voice_name": request["voice_name"], "usage": {}}
+                "voice_name": request["voice_name"], "usage": {},
+                "transcription": text, "transcription_finished": True}
 
 
 def service(tmp_path, client=None, *, online=True, **tts):
