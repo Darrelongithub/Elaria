@@ -1,6 +1,6 @@
 # Agent E — Cloudflare storage adaptation: local contract preparation
 
-**Assessment and local test doubles only.** No account, deployment, credentials, paid resources, real Cloudflare services, or live Meta calls. Synced `origin/main` at `77c203dc787b756469b93197a8bb66a0e76262d4`; the ownership PR #210 is pending. The branch previously carried map-only work; its net map changes have been reversed so this PR changes only E-owned `tests/test_e_*.py` and `reports/RPT-E-*` paths. No `src/alive/**`, laptop sync, deployment, or ownership-map changes are part of this PR.
+**Assessment and local test doubles only.** No account, deployment, credentials, paid resources, real Cloudflare services, or live Meta calls. Synced `origin/main` at `bae4f98a709fea7828b05f2aa494abe968e9ed05`, including merged ownership PR #210. The complete merged ownership map is preserved; this PR’s net changes are only E-owned `tests/test_e_*.py` and `reports/RPT-E-*` paths. No `src/alive/**`, laptop sync, deployment, or ownership-map changes are part of this PR.
 
 ## What is runnable now
 
@@ -22,7 +22,7 @@ The fixtures demonstrate an intended contract: reject bad signatures; do not ack
 
 ## Gaps and next gates
 
-1. Ownership PR must land and `origin/main` must be synced before touching `src/alive/**` / `src/assistant/alive_sync.py`; any unrelated deployment or packaging paths need explicit assigned ownership. Do not infer ownership from this report.
+1. Ownership PR #210 has landed and assigns `src/alive/**` and `src/assistant/alive_sync.py` to E. This PR remains test/report-only; any future implementation requires its own authorized scope, and unrelated deployment or packaging paths need their assigned owners. Do not infer ownership from this report.
 2. Extract a real port/adapter contract and run the same assertions against it with dependency-injected fakes; add real parser/signature, status and multi-message integration fixtures, sequential and multi-isolate race tests, crash injection at every commit/queue/object boundary, queue retry exhaustion/DLQ/sweeper outage, lease/fence clock edge cases, cap races across isolates, and failure/unknown Meta sends. Also run existing alive/sync/WhatsApp regression suites. A fake queue cannot establish Cloudflare retention, durability or at-least-once guarantees.
 3. Verify current primary D1, Python Workers, Queues, R2, Cron and pricing docs, exact account eligibility/regions, data residency, runtime bindings and plan limits. Cross-service D1 + Queue + object writes are not one transaction. Free limits, egress, retry/storage operations, logging, Meta charges and billing requirements are unverified here; a free end-to-end budget is not established. Owner authorization is needed before any account or deployment.
 4. Re-run the trusted ownership guard from the correct updated base. A nonzero guard must not be presented as passing, and this PR must not merge while it fails.
