@@ -35,6 +35,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -88,6 +89,12 @@ AUDITION_SCRIPT = (
 
 _SELECTED_KEY = "tts.selected_voice"
 
+#: FIX-HW9 (BUG-HW9): version stamp inside the cloud cache identity. Only a
+#: render whose own output transcription matched its source text may be written
+#: under this key, so every pre-fix render (including warmed acks) becomes
+#: unreachable at once. The owner clears voice-cache/ once (see report).
+SPEECH_FIDELITY_VERSION = "hw9-verbatim-v1"
+
 
 class TtsUnavailable(RuntimeError):
     pass
@@ -111,6 +118,68 @@ def _as_float(value, default: float) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+# -- FIX-HW9: the speech fidelity gate -----------------------------------------
+#
+# The invariant: audio that reaches the speaker is verifiably the stored reply
+# text, or it is not played. A Gemini Live session ANSWERS a conversational
+# turn instead of reading it, so the render's own output transcription is
+# compared with the source before any playback or cache write. The match is an
+# EXACT normalised word sequence: case folding and punctuation removal only —
+# no fuzzy similarity bar. A missing, empty, partial, interrupted or divergent
+# transcription is a refusal, not a pass (fail closed).
+
+
+def speech_words(text: str) -> list[str]:
+    """Normalise speech text to the word sequence the fidelity gate compares.
+
+    Case-insensitive and punctuation-insensitive: NFKC-normalise, casefold,
+    then treat every maximal run of Unicode letters/digits as one word. So
+    "On it." and "on it" are both ["on", "it"], and "Don't stop!" is
+    ["don", "t", "stop"] on both sides of the comparison.
+    """
+    folded = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    words: list[str] = []
+    current: list[str] = []
+    for char in folded:
+        if char.isalnum():
+            current.append(char)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return words
+
+
+def transcription_verdict(source: str, audio: dict) -> tuple[bool, str]:
+    """Is `audio` verifiably `source` spoken aloud? Returns (ok, reason).
+
+    `audio` is the render result from the speech transport: {"pcm": bytes,
+    "transcription": str, ...}. Only an exact normalised word-sequence match
+    with non-empty source words, a non-empty render transcription and
+    non-empty PCM passes. Everything else — including a transport that
+    returned no transcription at all — is a named refusal.
+    """
+    source_words = speech_words(source)
+    if not source_words:
+        return False, "the source text has no words to verify against"
+    if not isinstance(audio, dict):
+        return False, "the transport returned no render result"
+    if not audio.get("pcm"):
+        return False, "the render returned no audio"
+    if audio.get("interrupted") is True:
+        return False, "the Live turn was interrupted, so the render is partial"
+    heard = audio.get("transcription")
+    if heard is None:
+        return False, "the transport returned no output transcription"
+    heard_words = speech_words(heard)
+    if not heard_words:
+        return False, "the render's output transcription is empty"
+    if heard_words != source_words:
+        return False, "the render's output transcription differs from the source words"
+    return True, "verbatim word-sequence match"
 
 
 @dataclass
@@ -594,6 +663,10 @@ class SpeechService:
         VB-1: this used to be the local Piper descriptor, so a voice change kept
         replaying the previous voice's files. The dormant path must never leak
         into a key that decides what the user hears online.
+
+        FIX-HW9: `fidelity` versions the key. Only renders whose transcription
+        matched their source are written from now on, so a pre-fix cache entry
+        — warm ack or reply — can never be replayed as verified speech.
         """
         gemini = self.config.section("gemini") if self.config else {}
         return {
@@ -601,6 +674,7 @@ class SpeechService:
             "model": config_voice_model(self.config),
             "sample_rate": int(gemini.get("voice_sample_rate", 24000)),
             "settings": self.settings_hash(),
+            "fidelity": SPEECH_FIDELITY_VERSION,
         }
 
     # -- status / routing ---------------------------------------------------------
@@ -924,19 +998,32 @@ class SpeechService:
         """Native audio for `text`. A failure is a reported silence - the dormant
         local voice is never used to paper over a missing cloud voice.
 
-        M-4: when `on_chunk` is given, synthesis STREAMS — each PCM chunk
-        reaches the sink as the Live model emits it (the slice queue plays
-        it while synthesis continues), while the full wav is still written
-        for the cache and the evidence record."""
+        FIX-HW9 (BUG-HW9): THE FIDELITY GATE. A Live session answers a
+        conversational turn instead of reading it, so the render is never
+        trusted because it was requested: `generate_voice` is called with no
+        playback sink, the render is buffered in full, and its own output
+        transcription is compared with `text` (`transcription_verdict`) BEFORE
+        anything is played, written to the cache, or handed to a sink. A
+        missing, partial, interrupted or divergent transcription journals
+        `speech.mismatch` (source + heard text) and degrades to the F33
+        labelled-text outcome — reported silence, no audio, no cache entry,
+        no second cloud voice.
+
+        M-4: when `on_chunk` is given, the VERIFIED PCM is streamed to the sink
+        in slices after the gate (the slice queue plays it through the raw-PCM
+        player), while the full wav is written for the cache and evidence.
+        No unverified slice can ever reach the ear: the transport never sees
+        the sink. The latency cost is the whole render + one comparison before
+        the first audible sample (cached, verified renders keep the fast path).
+        """
         client = self._gemini_client()
         if client is None:
             raise TtsUnavailable("no Gemini client available and the local voice is dormant")
         request = client.voice_request(text)
         try:
-            voice_kwargs = {"correlation_id": "voice"}
-            if on_chunk is not None:
-                voice_kwargs["on_chunk"] = on_chunk
-            audio = client.generate_voice(text, **voice_kwargs)
+            # Never hand the playback sink to the transport while the render is
+            # unverified. `correlation_id` only — old strict fakes stay valid.
+            audio = client.generate_voice(text, correlation_id="voice")
         except Exception as exc:
             self.last_voice_error = f"gemini native audio failed: {exc}"
             # §4.8: a synthesis failure is a visible marker — reported silence,
@@ -948,18 +1035,55 @@ class SpeechService:
             raise TtsUnavailable(f"no speech for this turn: {exc}. The local voice is "
                                  "dormant by amendment 2026-10-20 and will not cover a "
                                  "cloud failure") from exc
+        ok, why = transcription_verdict(text, audio)
+        if not ok:
+            heard = audio.get("transcription") if isinstance(audio, dict) else None
+            heard_text = heard if isinstance(heard, str) else ""
+            self.last_voice_error = f"speech fidelity gate refused the render: {why}"
+            # §4.8 + FIX-HW9: the refusal is a visible marker naming what her
+            # voice tried to say instead (her own words — safe to log).
+            log_event("speech.mismatch", level="warn", verdict="refused",
+                      detail=(f"model_version={request.get('model')}; "
+                              f"source={text!r}; heard={heard_text!r}; why={why} — "
+                              "nothing played, nothing cached"))
+            raise TtsUnavailable(
+                f"no speech for this turn: speech fidelity gate refused the render — "
+                f"{why} (source={text!r}; heard={heard_text!r}). The local voice is "
+                "dormant by amendment 2026-10-20 and will not cover a cloud failure")
         self.last_voice_error = None
-        self.write_wav(path, audio["pcm"], audio.get("sample_rate", 24000))
+        pcm = audio["pcm"]
+        sample_rate = audio.get("sample_rate", 24000)
+        self.write_wav(path, pcm, sample_rate)
+        # G.6: the synth mark lands when the render exists AND is verified —
+        # before any slice of the verified audio is handed to a sink.
+        verified_mark = time.monotonic()
+        if on_chunk is not None:
+            # Post-gate M-4: only verified PCM reaches the sink, after the
+            # whole render was checked against the source words.
+            slice_bytes = max(2, int(int(sample_rate) * SLICE_SECONDS)) * 2
+            for start in range(0, len(pcm), slice_bytes):
+                try:
+                    on_chunk(pcm[start:start + slice_bytes])
+                except Exception:  # noqa: S110 - the sink must not fail synthesis
+                    pass
         log_event("tts.synthesised", verdict="synthesised",
                   detail=(f"model_version={request.get('model')}; "
                           f"gemini-native-audio wrote {path} "
-                          f"({len(audio.get('pcm', b'')) // 2} samples)"))
+                          f"({len(pcm) // 2} samples); "
+                          f"transcription verified ({SPEECH_FIDELITY_VERSION})"))
         return SpeechResult(text=text, backend="gemini-native-audio",
                             voice_id=str(request["voice_name"]), audio_path=str(path),
-                            cached=False, local=False, cloud_voice=True)
+                            cached=False, local=False, cloud_voice=True,
+                            synth_mark=verified_mark)
 
     def synthesize(self, text: str, dest: Path | None = None, *,
                    use_cache: bool = True, on_chunk=None) -> SpeechResult:
+        """Render `text` on the active route.
+
+        FIX-HW9: on the cloud route `on_chunk` is fed ONLY after the render's
+        output transcription matched the source words; a refused render raises
+        `TtsUnavailable` and writes nothing (no wav, no cache entry).
+        """
         text = text.strip()
         if not text:
             raise ValueError("speech text is empty")
@@ -1162,9 +1286,10 @@ class SpeechService:
             return SpeechResult(text=text.strip(), backend="none", voice_id="none",
                                 audio_path=None, local=False, cloud_voice=False,
                                 muted=True, error=why)
-        # M-4: streamed playback for a fresh cloud synthesis — the first
-        # ~50 ms slice reaches the ear while the render continues (the W6
-        # whale was synthesized-but-unheard time). A cache hit feeds
+        # M-4 + FIX-HW9: streamed playback for a fresh cloud synthesis, AFTER
+        # the fidelity gate. The whole render is buffered and verified first;
+        # the verified PCM then streams in ~50 ms slices through the slice
+        # queue, so no unverified sample is ever audible. A cache hit feeds
         # nothing: the queue is retired and the wav plays whole.
         player = (self._stream_player(session_id)
                   if (play and route == "gemini") else None)
@@ -1186,8 +1311,11 @@ class SpeechService:
                 self._active_players.discard(player)
             raise
         # G.6 marks: synthesize() has returned = synth complete (cache hits
-        # included); the player spawn mark lands in _play_with_detail.
-        result.synth_mark = time.monotonic()
+        # included; a verified cloud render already carries its own synth mark
+        # — verification finished before the first verified slice was fed);
+        # the player spawn mark lands in _play_with_detail.
+        if result.synth_mark is None:
+            result.synth_mark = time.monotonic()
         if player is not None:
             self._active_players.discard(player)
             if player.first_slice_mark is not None:
@@ -1201,6 +1329,12 @@ class SpeechService:
                     # file over what the ear already heard
                     result.played = True
                     result.play_mark = player.first_slice_mark
+                    return result
+                if detail.get("interrupted") or player.interrupted:
+                    # G.7.3(i): a drained queue was cut off on purpose — never
+                    # fall back to the whole-wav player over an interrupted
+                    # reply (halt must stay silent).
+                    result.error = "speech interrupted"
                     return result
                 # Mid-stream failure: the wav is written — fall through to
                 # the whole-wav player so the audio still reaches the ear.

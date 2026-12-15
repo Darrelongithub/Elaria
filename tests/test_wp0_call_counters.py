@@ -39,6 +39,7 @@ class CountingTransport:
     def generate_audio(self, model, text, voice_name):
         self.counts["generate_audio"] += 1
         return {"pcm": b"\x00\x00" * 32, "sample_rate": 24000,
+                "transcription": text,
                 "usage": {"tokens_in": 0, "tokens_out": 0}}
 
     def list_models(self):
