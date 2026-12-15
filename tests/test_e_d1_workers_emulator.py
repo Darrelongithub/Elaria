@@ -23,6 +23,7 @@ WORKER = '''from workers import Response, WorkerEntrypoint
 from d1_inbox import D1InboxOutbox, D1StorageError
 import json
 import traceback
+from urllib.parse import urlsplit
 
 
 def value_info(value):
@@ -59,6 +60,11 @@ class TracedBinding:
 
 class Default(WorkerEntrypoint):
     async def fetch(self, request):
+        path = urlsplit(request.url).path
+        if path == '/health':
+            return Response('READY')
+        if path != '/fixture':
+            return Response('NOT FOUND', status=404)
         events = []
         try:
             db = self.env.DB
@@ -187,10 +193,42 @@ def test_instrumented_worker_runs_with_local_double(monkeypatch, proxy):
     worker = namespace['Default']()
     worker.env = type('Env', (), {'DB': db})()
     try:
-        response = asyncio.run(worker.fetch(None))
+        response = asyncio.run(worker.fetch(type('Request', (), {'url': 'http://localhost/fixture'})()))
         assert (response.status, response.body) == (200, 'PASS')
     finally:
         db.db.close()
+
+
+def wait_for_health(port, process, *, timeout=90, request_timeout=2):
+    """Only readiness requests are retried; /health has no DB side effects."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and process.poll() is None:
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=request_timeout)
+        try:
+            conn.request('GET', '/health')
+            reply = conn.getresponse()
+            status, body = reply.status, reply.read().decode('utf-8', 'replace')
+            if (status, body) != (200, 'READY'):
+                raise RuntimeError(f'Unexpected readiness response: {(status, body)!r}')
+            return
+        except (OSError, http.client.HTTPException):
+            time.sleep(0.25)
+        finally:
+            conn.close()
+    raise RuntimeError('Local Python Workers runtime did not become healthy')
+
+
+def request_fixture_once(port, *, timeout=120):
+    """Issue exactly one fixture request. Any transport failure is ambiguous."""
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        conn.request('GET', '/fixture')
+        reply = conn.getresponse()
+        return reply.status, reply.read().decode('utf-8', 'replace')
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError('Fixture response unavailable; outcome is ambiguous; not retried') from exc
+    finally:
+        conn.close()
 
 
 @pytest.mark.skipif(not os.environ.get('ELARIA_LOCAL_WRANGLER'),
@@ -221,23 +259,16 @@ def test_actual_python_adapter_on_local_workers_d1():
                 start_new_session=True,
             )
             try:
-                deadline = time.monotonic() + 60
-                response = None
-                while time.monotonic() < deadline and process.poll() is None:
-                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
-                    try:
-                        conn.request('GET', '/')
-                        reply = conn.getresponse()
-                        response = (reply.status, reply.read().decode('utf-8', 'replace'))
-                        break
-                    except OSError:
-                        time.sleep(0.25)
-                    finally:
-                        conn.close()
+                try:
+                    wait_for_health(port, process)
+                    response = request_fixture_once(port)
+                except RuntimeError as exc:
+                    log.flush()
+                    log.seek(0)
+                    raise AssertionError(f'{exc}\n{log.read()[-12000:]}') from exc
                 log.flush()
                 log.seek(0)
                 details = log.read()[-12000:]
-                assert response is not None, f'Local Python Workers runtime did not start:\n{details}'
                 assert response == (200, 'PASS'), f'Local adapter test failed: {response!r}\n{details}'
             finally:
                 if process.poll() is None:
@@ -287,7 +318,7 @@ def test_diagnostics_expose_fixture_classification_and_batch_changes(monkeypatch
     worker = namespace['Default']()
     worker.env = type('Env', (), {'DB': db})()
     try:
-        response = asyncio.run(worker.fetch(None))
+        response = asyncio.run(worker.fetch(type('Request', (), {'url': 'http://localhost/fixture'})()))
         assert response.status == 500
         diagnostic = json.loads(response.body)
         result = next(event for event in diagnostic['events']
@@ -298,3 +329,90 @@ def test_diagnostics_expose_fixture_classification_and_batch_changes(monkeypatch
         assert 'original' not in response.body and 'regenerated' not in response.body
     finally:
         db.db.close()
+
+
+def test_worker_health_route_does_not_access_database(monkeypatch):
+    import asyncio
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from alive import d1_inbox
+
+    workers = ModuleType('workers')
+
+    class Response:
+        def __init__(self, body, status=200):
+            self.body, self.status = body, status
+
+    workers.Response = Response
+    workers.WorkerEntrypoint = type('WorkerEntrypoint', (), {})
+    monkeypatch.setitem(sys.modules, 'workers', workers)
+    monkeypatch.setitem(sys.modules, 'd1_inbox', d1_inbox)
+    namespace = {}
+    exec(compile(WORKER, 'fixture_worker.py', 'exec'), namespace)
+    worker = namespace['Default']()  # Deliberately no env or database.
+    result = asyncio.run(worker.fetch(SimpleNamespace(url='http://localhost/health')))
+    assert (result.status, result.body) == (200, 'READY')
+    unknown = asyncio.run(worker.fetch(SimpleNamespace(url='http://localhost/else')))
+    assert unknown.status == 404
+
+
+@pytest.mark.parametrize('timeout, delay, expected', [
+    (5, 2.2, 'success'),  # Slower than the original two-second client timeout.
+    (0.05, 0.3, 'ambiguous'),
+])
+def test_slow_fixture_request_is_never_retried(timeout, delay, expected):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Lock, Thread
+
+    paths = []
+    lock = Lock()
+    fixture_finished = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                paths.append(self.path)
+            if self.path == '/health':
+                status, body = 200, b'READY'
+            elif self.path == '/fixture':
+                time.sleep(delay)
+                status, body = 200, b'PASS'
+            else:
+                status, body = 404, b'NOT FOUND'
+            try:
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Expected when the single fixture request times out.
+            finally:
+                if self.path == '/fixture':
+                    fixture_finished.set()
+
+        def log_message(self, *args):
+            pass
+
+    class Alive:
+        def poll(self):
+            return None
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_port
+        wait_for_health(port, Alive(), timeout=3)
+        with lock:
+            assert paths == ['/health']  # Readiness does not invoke the fixture.
+        if expected == 'success':
+            assert request_fixture_once(port, timeout=timeout) == (200, 'PASS')
+        else:
+            with pytest.raises(RuntimeError, match='ambiguous; not retried'):
+                request_fixture_once(port, timeout=timeout)
+        assert fixture_finished.wait(timeout=5)
+        with lock:
+            assert paths == ['/health', '/fixture']
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
