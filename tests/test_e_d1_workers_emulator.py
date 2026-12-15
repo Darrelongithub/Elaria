@@ -21,18 +21,69 @@ import pytest
 
 WORKER = '''from workers import Response, WorkerEntrypoint
 from d1_inbox import D1InboxOutbox, D1StorageError
+import json
 import traceback
+
+
+def value_info(value):
+    # Only called for local fixture status/counters and D1 metadata, never rows.
+    return {'type': type(value).__name__, 'repr': repr(value)[:80]}
+
+
+class TracedBinding:
+    """Forward real D1 calls unchanged; capture only fixture batch metadata."""
+    def __init__(self, db, events):
+        self.db, self.events, self.lose_next = db, events, False
+
+    def prepare(self, sql):
+        return self.db.prepare(sql)
+
+    async def batch(self, statements):
+        result = await self.db.batch(statements)
+        # Diagnostics must not alter D1 results or turn a success into failure.
+        try:
+            def field(obj, name):
+                return obj[name] if isinstance(obj, dict) else getattr(obj, name)
+            metadata = []
+            for item in result:
+                metadata.append({'success': value_info(field(item, 'success')),
+                                 'changes': value_info(field(field(item, 'meta'), 'changes'))})
+            self.events.append({'batch_length': len(result), 'metadata': metadata})
+        except Exception as exc:
+            self.events.append({'diagnostic_error_type': type(exc).__name__})
+        if self.lose_next:
+            self.lose_next = False
+            raise TimeoutError('simulated lost response after commit')
+        return result
+
 
 class Default(WorkerEntrypoint):
     async def fetch(self, request):
+        events = []
         try:
             db = self.env.DB
-            adapter = D1InboxOutbox(db)
+            traced = TracedBinding(db, events)
+            adapter = D1InboxOutbox(traced)
             await adapter.initialize()
             # This is an ephemeral, local-only database in a temporary directory.
             await db.prepare('DELETE FROM alive_d1_outbox').run()
             await db.prepare('DELETE FROM alive_d1_inbox').run()
-            # Verify transaction-local FK deferral and rollback on commit failure.
+            fp = 'a' * 64
+
+            async def check_duplicate(mid, phase):
+                first = await adapter.accept(mid, fp, b'original', '2026-12-15T00:00:00Z')
+                duplicate = await adapter.accept(mid, fp, b'regenerated', '2026-12-15T00:00:00Z')
+                events.append({'phase': phase, 'first_created': value_info(first.created),
+                               'duplicate_created': value_info(duplicate.created),
+                               'duplicate_state': value_info(duplicate.outbox_state)})
+                if first.created is not True or duplicate.created is not False or duplicate.outbox_state != 'pending':
+                    raise AssertionError('duplicate classification: ' + phase)
+                pending = await adapter.pending()
+                if not any(x.message_id == mid and x.envelope == b'original' for x in pending):
+                    raise AssertionError('fixture payload/result conversion: ' + phase)
+
+            # Control with the same SQL but no preceding intentionally failed batch.
+            await check_duplicate('control', 'before_forced_rollback')
             rejected = False
             try:
                 await db.batch([
@@ -41,16 +92,27 @@ class Default(WorkerEntrypoint):
                 ])
             except Exception:
                 rejected = True
-            if not rejected or await adapter.pending():
+            events.append({'phase': 'forced_rollback', 'rejected': rejected})
+            if not rejected or any(x.message_id == 'orphan' for x in await adapter.pending()):
                 raise AssertionError('deferred foreign key failure did not roll back')
-            fp = 'a' * 64
-            first = await adapter.accept('message', fp, b'original', '2026-12-15T00:00:00Z')
-            duplicate = await adapter.accept('message', fp, b'regenerated', '2026-12-15T00:00:00Z')
-            if not first.created or duplicate.created or duplicate.outbox_state != 'pending':
-                raise AssertionError('duplicate classification')
-            pending = await adapter.pending()
-            if len(pending) != 1 or pending[0].envelope != b'original':
-                raise AssertionError('payload/result conversion')
+            await check_duplicate('message', 'after_forced_rollback')
+
+            # The database commits, but the binding response is deliberately lost.
+            traced.lose_next = True
+            try:
+                await adapter.accept('ambiguous', fp, b'committed', '2026-12-15T00:00:00Z')
+            except D1StorageError:
+                pass
+            else:
+                raise AssertionError('ambiguous response unexpectedly accepted')
+            retry = await adapter.accept('ambiguous', fp, b'regenerated', '2026-12-15T00:00:00Z')
+            events.append({'phase': 'ambiguous_retry', 'created': value_info(retry.created),
+                           'state': value_info(retry.outbox_state)})
+            if retry.created is not False or retry.outbox_state != 'pending':
+                raise AssertionError('ambiguous retry classification')
+
+            # Remove control and ambiguous fixtures so pending() checks are unambiguous.
+            await db.prepare("DELETE FROM alive_d1_outbox WHERE message_id IN ('control','ambiguous')").run()
             for mid, delivered in [('message', True), ('pending', False)]:
                 if not delivered:
                     await adapter.accept(mid, fp, b'second', '2026-12-15T00:00:00Z')
@@ -67,9 +129,8 @@ class Default(WorkerEntrypoint):
                 raise AssertionError('missing outbox recreated work')
             return Response('PASS')
         except Exception:
-            return Response(traceback.format_exc(), status=500)
+            return Response(json.dumps({'traceback': traceback.format_exc(), 'events': events}), status=500)
 '''
-
 
 # The flag selects the built-in Python Workers SDK for this dependency-free
 # local test only; it does not validate a vendored production SDK bundle.
@@ -92,6 +153,44 @@ def test_local_worker_configuration_uses_builtin_sdk_and_local_binding():
     assert config['d1_databases'][0]['preview_database_id'] == 'local-elaria-adapter-test'
     assert 'remote' not in config['d1_databases'][0]
     assert 'account_id' not in config
+
+
+@pytest.mark.parametrize('proxy', [False, True], ids=['mapping-double', 'proxy-double'])
+def test_instrumented_worker_runs_with_local_double(monkeypatch, proxy):
+    # Harness regression only: this is NOT a Workers/D1 integration test.
+    import asyncio
+    import importlib.util
+    import sys
+    from types import ModuleType
+    from alive import d1_inbox
+
+    spec = importlib.util.spec_from_file_location(
+        'e_d1_double_for_worker', Path(__file__).with_name('test_e_d1_inbox.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    db = module.D1Double(proxy=proxy)
+    workers = ModuleType('workers')
+
+    class Response:
+        def __init__(self, body, status=200):
+            self.body, self.status = body, status
+
+    class WorkerEntrypoint:
+        pass
+
+    workers.Response = Response
+    workers.WorkerEntrypoint = WorkerEntrypoint
+    monkeypatch.setitem(sys.modules, 'workers', workers)
+    monkeypatch.setitem(sys.modules, 'd1_inbox', d1_inbox)
+    namespace = {}
+    exec(compile(WORKER, 'fixture_worker.py', 'exec'), namespace)
+    worker = namespace['Default']()
+    worker.env = type('Env', (), {'DB': db})()
+    try:
+        response = asyncio.run(worker.fetch(None))
+        assert (response.status, response.body) == (200, 'PASS')
+    finally:
+        db.db.close()
 
 
 @pytest.mark.skipif(not os.environ.get('ELARIA_LOCAL_WRANGLER'),
@@ -148,3 +247,54 @@ def test_actual_python_adapter_on_local_workers_d1():
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=5)
+
+
+def test_diagnostics_expose_fixture_classification_and_batch_changes(monkeypatch):
+    """Simulate misleading metadata to verify diagnostic output, not D1 behavior."""
+    import asyncio
+    import importlib.util
+    import json
+    import sys
+    from types import ModuleType
+    from alive import d1_inbox
+
+    spec = importlib.util.spec_from_file_location(
+        'e_d1_diagnostic_double', Path(__file__).with_name('test_e_d1_inbox.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class MisreportedChanges(module.D1Double):
+        async def batch(self, statements):
+            result = await super().batch(statements)
+            if len(statements) == 4:
+                result[2]['meta']['changes'] = 0
+                result[1]['meta']['changes'] = 0
+            return result
+
+    workers = ModuleType('workers')
+
+    class Response:
+        def __init__(self, body, status=200):
+            self.body, self.status = body, status
+
+    workers.Response = Response
+    workers.WorkerEntrypoint = type('WorkerEntrypoint', (), {})
+    monkeypatch.setitem(sys.modules, 'workers', workers)
+    monkeypatch.setitem(sys.modules, 'd1_inbox', d1_inbox)
+    namespace = {}
+    exec(compile(WORKER, 'fixture_worker.py', 'exec'), namespace)
+    db = MisreportedChanges()
+    worker = namespace['Default']()
+    worker.env = type('Env', (), {'DB': db})()
+    try:
+        response = asyncio.run(worker.fetch(None))
+        assert response.status == 500
+        diagnostic = json.loads(response.body)
+        result = next(event for event in diagnostic['events']
+                      if event.get('phase') == 'before_forced_rollback')
+        assert result['first_created']['repr'] == 'False'
+        assert result['duplicate_created']['repr'] == 'False'
+        assert any(event.get('batch_length') == 4 for event in diagnostic['events'])
+        assert 'original' not in response.body and 'regenerated' not in response.body
+    finally:
+        db.db.close()
