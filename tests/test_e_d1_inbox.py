@@ -112,7 +112,7 @@ def test_duplicate_conflict_never_overwrites_accepted_message(d1):
     assert run(adapter.pending())[0].envelope == b'original'
 
 
-@pytest.mark.parametrize('failure_index', [0, 1, 2])
+@pytest.mark.parametrize('failure_index', [0, 1, 2, 3])
 def test_batch_statement_failure_rolls_back_both_tables(d1, failure_index):
     adapter = D1InboxOutbox(d1)
     run(adapter.initialize())
@@ -201,3 +201,79 @@ def test_schema_failure_rolls_back_and_is_retryable(d1):
     d1.fail_at = None
     run(adapter.initialize())
     assert run(adapter.accept('id', DIGEST, b'value', TIME)).created
+
+
+@pytest.mark.parametrize('delivered', [False, True], ids=['pending', 'delivered'])
+def test_missing_outbox_replay_fails_closed_and_never_recreates(d1, delivered):
+    adapter = D1InboxOutbox(d1)
+    run(adapter.initialize())
+    assert run(adapter.accept('id', DIGEST, b'original', TIME)).created
+    if delivered:
+        assert run(adapter.mark_delivered('id'))
+    d1.db.execute("DELETE FROM alive_d1_outbox WHERE message_id='id'")
+    for _ in range(2):
+        with pytest.raises(D1StorageError):
+            run(adapter.accept('id', DIGEST, b'regenerated', TIME))
+        assert run(adapter.pending()) == []
+        assert d1.db.execute('SELECT COUNT(*) FROM alive_d1_outbox').fetchone()[0] == 0
+        assert d1.db.execute('SELECT COUNT(*) FROM alive_d1_inbox').fetchone()[0] == 1
+
+
+def test_missing_outbox_after_ambiguous_commit_and_parallel_replays(d1):
+    adapter = D1InboxOutbox(d1)
+    run(adapter.initialize())
+    d1.lose_result = True
+    with pytest.raises(D1StorageError):
+        run(adapter.accept('id', DIGEST, b'original', TIME))
+    d1.lose_result = False
+    d1.db.execute("DELETE FROM alive_d1_outbox WHERE message_id='id'")
+
+    async def replays():
+        return await asyncio.gather(
+            *(adapter.accept('id', DIGEST, b'new', TIME) for _ in range(12)),
+            return_exceptions=True,
+        )
+
+    results = run(replays())
+    assert all(isinstance(result, D1StorageError) for result in results)
+    assert run(adapter.pending()) == []
+    assert d1.db.execute('SELECT COUNT(*) FROM alive_d1_outbox').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('delivered', [False, True], ids=['pending', 'delivered'])
+def test_missing_outbox_replays_across_connections_fail_closed(tmp_path, delivered):
+    # Local SQLite connections/threads model competing callers, not real D1 isolates.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = str(tmp_path / 'shared.sqlite')
+    db = D1Double(path)
+    adapter = D1InboxOutbox(db)
+    run(adapter.initialize())
+    run(adapter.accept('id', DIGEST, b'original', TIME))
+    if delivered:
+        run(adapter.mark_delivered('id'))
+    db.db.execute("DELETE FROM alive_d1_outbox WHERE message_id='id'")
+    db.db.close()
+    barrier = Barrier(6)
+
+    def replay(_):
+        db = D1Double(path)
+        try:
+            barrier.wait(timeout=10)
+            try:
+                return run(D1InboxOutbox(db).accept('id', DIGEST, b'new', TIME))
+            except D1StorageError as exc:
+                return exc
+        finally:
+            db.db.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(replay, range(6)))
+    assert all(isinstance(result, D1StorageError) for result in results)
+    check = D1Double(path)
+    try:
+        assert run(D1InboxOutbox(check).pending()) == []
+        assert check.db.execute('SELECT COUNT(*) FROM alive_d1_outbox').fetchone()[0] == 0
+    finally:
+        check.db.close()

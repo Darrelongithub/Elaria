@@ -55,8 +55,9 @@ SCHEMA = (
 _INSERT_INBOX = """INSERT INTO alive_d1_inbox (message_id, fingerprint, envelope_b64, accepted_at)
     VALUES (?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING"""
 _INSERT_OUTBOX = """INSERT INTO alive_d1_outbox (message_id, envelope_b64, state)
-    SELECT message_id, envelope_b64, 'pending' FROM alive_d1_inbox
-    WHERE message_id = ? AND fingerprint = ? ON CONFLICT(message_id) DO NOTHING"""
+    SELECT ?, ?, 'pending' WHERE NOT EXISTS
+        (SELECT 1 FROM alive_d1_inbox WHERE message_id = ?)
+    ON CONFLICT(message_id) DO NOTHING"""
 _SELECT_ACCEPTANCE = """SELECT i.fingerprint, i.envelope_b64 AS inbox_envelope,
     o.envelope_b64 AS outbox_envelope, o.state AS outbox_state
     FROM alive_d1_inbox i LEFT JOIN alive_d1_outbox o ON i.message_id = o.message_id
@@ -133,23 +134,31 @@ class D1InboxOutbox:
             raise ValueError('invalid accepted time')
         encoded = base64.b64encode(envelope).decode('ascii')
         try:
+            # Defer the outbox foreign key to transaction commit: creating the
+            # outbox first lets its NOT EXISTS check distinguish a new message
+            # from *any* replay, even when the old outbox has gone missing.
             statements = [
+                self._db.prepare('PRAGMA defer_foreign_keys = ON'),
+                self._db.prepare(_INSERT_OUTBOX).bind(message_id, encoded, message_id),
                 self._db.prepare(_INSERT_INBOX).bind(message_id, fingerprint, encoded, accepted_at),
-                self._db.prepare(_INSERT_OUTBOX).bind(message_id, fingerprint),
                 self._db.prepare(_SELECT_ACCEPTANCE).bind(message_id),
             ]
             results = await self._db.batch(statements)
-            if len(results) != 3:
+            if len(results) != 4:
                 raise D1StorageError('incomplete D1 acceptance result')
-            created = _changes(results[0])
-            _changes(results[1])
-            rows = _results(results[2])
+            if _field(results[0], 'success') is not True:
+                raise D1StorageError('D1 foreign-key deferral unconfirmed')
+            outbox_created = _changes(results[1])
+            created = _changes(results[2])
+            rows = _results(results[3])
             if len(rows) != 1:
                 raise D1StorageError('accepted inbox row missing')
             row = rows[0]
             if _field(row, 'fingerprint') != fingerprint:
                 raise MessageConflict('message ID fingerprint conflict')
             state = _field(row, 'outbox_state')
+            if created != outbox_created:
+                raise D1StorageError('inbox/outbox insertion inconsistent')
             if state not in ('pending', 'delivered') or _field(row, 'inbox_envelope') != _field(row, 'outbox_envelope'):
                 raise D1StorageError('inbox/outbox consistency unconfirmed')
             return Acceptance(message_id=message_id, created=bool(created), outbox_state=state)
