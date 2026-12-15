@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,29 @@ class Default(WorkerEntrypoint):
 '''
 
 
+# The flag selects the built-in Python Workers SDK for this dependency-free
+# local test only; it does not validate a vendored production SDK bundle.
+LOCAL_CONFIG = '''name = "local-elaria-adapter-test"
+main = "src/worker.py"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["python_workers", "disable_python_external_sdk"]
+[[d1_databases]]
+binding = "DB"
+database_name = "local-elaria-adapter-test"
+database_id = "local-elaria-adapter-test"
+preview_database_id = "local-elaria-adapter-test"
+'''
+
+
+def test_local_worker_configuration_uses_builtin_sdk_and_local_binding():
+    config = tomllib.loads(LOCAL_CONFIG)
+    assert config['compatibility_flags'] == ['python_workers', 'disable_python_external_sdk']
+    assert config['d1_databases'][0]['binding'] == 'DB'
+    assert config['d1_databases'][0]['preview_database_id'] == 'local-elaria-adapter-test'
+    assert 'remote' not in config['d1_databases'][0]
+    assert 'account_id' not in config
+
+
 @pytest.mark.skipif(not os.environ.get('ELARIA_LOCAL_WRANGLER'),
                     reason='opt-in local Workers/D1 emulator; set ELARIA_LOCAL_WRANGLER')
 def test_actual_python_adapter_on_local_workers_d1():
@@ -82,16 +106,7 @@ def test_actual_python_adapter_on_local_workers_d1():
         shutil.copyfile(Path(__file__).resolve().parents[1] / 'src/alive/d1_inbox.py',
                         src / 'd1_inbox.py')
         (src / 'worker.py').write_text(WORKER)
-        (root / 'wrangler.toml').write_text('''name = "local-elaria-adapter-test"
-main = "src/worker.py"
-compatibility_date = "2026-09-01"
-compatibility_flags = ["python_workers"]
-[[d1_databases]]
-binding = "DB"
-database_name = "local-elaria-adapter-test"
-database_id = "local-elaria-adapter-test"
-preview_database_id = "local-elaria-adapter-test"
-''')
+        (root / 'wrangler.toml').write_text(LOCAL_CONFIG)
         # Obtain a loopback-only port. There is an unavoidable small bind race;
         # the child failure is reported, never treated as a passing result.
         with socket.socket() as sock:
