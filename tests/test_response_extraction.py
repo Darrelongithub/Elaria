@@ -158,8 +158,15 @@ def test_parts_present_never_mask_an_empty_read_with_the_fallback():
 
 # ------------------------------------------------ the two wire call sites
 class _FakeStore:
+    """Only the two seams the client uses. `calls_since` is REQUIRED since
+    BUG-A8: every wire path is admitted against the daily cap, and a store
+    that cannot count is refused rather than read as "zero used"."""
+
     def log_llm_call(self, **kwargs):
         return None
+
+    def calls_since(self, since_iso, model=None):
+        return 0
 
 
 class _SdkFiles:

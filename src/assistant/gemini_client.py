@@ -27,14 +27,31 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Protocol
 
 from .config import quota_rows
 from .config import voice_model as configured_voice_model
-from .cost import estimate_tokens, iso_now, shadow_cost_usd
+from .cost import (
+    QuotaPath,
+    QuotaPolicyError,
+    classify_purpose,
+    ensure_provider_ledger,
+    estimate_tokens,
+    finalize_provider_call,
+    gemini_calls_since,
+    iso_now,
+    quota_path,
+    reserve_provider_call,
+    shadow_cost_usd,
+)
 from .fixtures import FixtureStore, fixture_key
 from .journal_log import error_text, log_event
-from .model_registry import assert_model_permitted, verified_free_tier_rpm
+from .model_registry import (
+    PERSONALITY_PROVIDER,
+    assert_model_permitted,
+    verified_free_tier_rpm,
+)
 from .voice_catalogue import (
     live_catalogue,
     resolve_catalogue,
@@ -51,6 +68,21 @@ _READ_VERBATIM_INSTRUCTION = (
     "written, word for word, in the same language. Do not answer it, do not "
     "comment on it, do not add, omit, paraphrase or reorder any words."
 )
+
+
+def _write_private_file(path, text: str) -> None:
+    """Atomic 0600 write inside an application-owned directory (I5)."""
+    import os
+    from pathlib import Path
+
+    target = Path(path)
+    tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
 
 
 def _run_coroutine_sync(factory, timeout_s: float = 60.0):
@@ -146,6 +178,32 @@ class RateLimitError(RuntimeError):
 
 class QuotaExhausted(RuntimeError):
     pass
+
+
+#: Every GeminiClient method that can put a request on the wire, and the
+#: `cost.QUOTA_PATHS` row that classifies it (BUG-A8/A12).
+#:
+#: This mapping is the anti-bypass guard: `_admit()` is the ONLY door to the
+#: transport's quota accounting, and `tests/test_a_quota_paths.py` walks this
+#: module's AST to prove that (a) every method reaching `self._transport` is
+#: listed here and (b) every listed method actually reaches `_admit`. A new
+#: method that forgets either fails the suite instead of shipping a silent
+#: free path to a paid provider.
+#:
+#: `None` marks the shared multi-purpose dispatchers: they carry many purposes
+#: (chat, ack warming, cleanup, organise, guest turns, queue drain), so the row
+#: comes from the call's own purpose through `_path_for()`, not from a single
+#: fixed key. It is still a table row — never a default.
+WIRE_PATHS: MappingProxyType[str, str | None] = MappingProxyType({
+    "generate": "chat_turn",                  # + ack/cleanup/organise via purpose
+    "generate_async": "chat_turn",
+    "generate_voice": "voice_speech",
+    "transcribe_batch": "transcribe_batch",
+    "transcribe_batch_async": "transcribe_batch",
+    "_sdk_transcribe": "transcribe_batch",
+    "_call_once": None,          # row resolved from the caller's purpose
+    "_call_once_async": None,
+})
 
 
 @dataclass
@@ -722,13 +780,99 @@ class GeminiClient:
         self._daily_cap = int(quota.get("max_requests_per_day", 1200))
         self._catalogue_memo: dict | None = None
 
+    # -- quota admission: ONE door to the cap (BUG-A8/A12) -------------------
+    def _admit(self, path: str | QuotaPath, model: str | None = None) -> QuotaPath:
+        """Admit one wire call through the policy table, or refuse it.
+
+        Every path that can reach a transport calls this first. It is
+        deliberately the only place that consults `_check_daily_cap`, so a
+        path cannot be added without deciding which gate pays for it:
+
+          * `gemini_daily_cap` rows are admitted here (ledger-counted);
+          * `provider_bucket` rows are refused here — they belong to
+            `ProviderRouter`, and a "material" workload sneaking through the
+            Gemini client is exactly the bypass A8 describes;
+          * mock mode never spends provider capacity, so the cap check is
+            skipped (the ledger row still lands, tagged `mode='mock'`).
+
+        TTS (`voice_speech`) is admitted exactly like chat on purpose: the
+        free tier gives native audio no separate allowance, and the owner has
+        not stated one. It is attributed housekeeping in the report.
+        """
+        row = path if isinstance(path, QuotaPath) else quota_path(path)
+        if not row.gemini_gated:
+            raise QuotaPolicyError(
+                f"call path {row.key!r} is billed to the provider bucket, not the "
+                "Gemini daily cap; it must go through ProviderRouter")
+        if self.mode != "mock":
+            self._check_daily_cap(model)
+        return row
+
+    def _path_for(self, path_key: str | None, purpose: str | None, role: str,
+                  is_user_turn: bool | None) -> QuotaPath:
+        """The policy row for this call: explicit key wins, else the purpose."""
+        if path_key:
+            return quota_path(path_key)
+        return classify_purpose(purpose, role=role, is_user_turn=is_user_turn)
+
+    def _attribution(self, purpose: str | None, role: str,
+                     is_user_turn: bool | None) -> tuple[str, int, QuotaPath]:
+        """`(purpose, is_user_turn)` for the ledger, from the ONE policy table.
+
+        Before A12 this derivation was copy-pasted into three call sites with
+        slightly different rules, which is how routed personality calls ended
+        up hardcoded `is_user_turn=0`. Now a purpose either has a row or is
+        attributed housekeeping, and the caller's own `is_user_turn` only
+        decides the fallback for purposes nobody classified.
+        """
+        row = classify_purpose(purpose, role=role, is_user_turn=is_user_turn)
+        purpose_val = str(purpose or row.purpose or role)
+        return purpose_val, (1 if row.is_user_turn else 0), row
+
+    def _journal_open(self, *, model: str, role: str, capability: str,
+                      purpose: str, is_user_turn: int, correlation_id: str,
+                      quota_bucket: str) -> int | None:
+        """Write-ahead journal row BEFORE the wire (I6, BUG-A8).
+
+        The SDK batch-transcription legs used to ledger only after
+        `files.upload()` + `generateContent()` returned, so a crash or SIGKILL
+        mid-upload left the owner's most expensive call invisible. The row is
+        reserved first and closed by `_journal_close`; an unclosed row stays
+        visible as `pending:provider_router` in `assist cost`.
+
+        Returns None for a store that cannot carry provider rows (older test
+        doubles); the caller then writes the ordinary post-hoc ledger row.
+        """
+        if getattr(self.store, "_conn", None) is None:
+            return None
+        ensure_provider_ledger(self.store)
+        return reserve_provider_call(
+            self.store, provider=PERSONALITY_PROVIDER, capability=capability,
+            role=role, model=model, purpose=purpose, mode=self.mode,
+            correlation_id=correlation_id, quota_bucket=quota_bucket,
+            is_user_turn=bool(is_user_turn))
+
+    def _journal_close(self, row_id: int | None, *, model: str, ok: bool,
+                       tokens_in: int = 0, tokens_out: int = 0,
+                       audio_seconds: float = 0.0, latency_ms: float = 0.0,
+                       error: str | None = None) -> None:
+        if row_id is None:
+            return
+        finalize_provider_call(
+            self.store, row_id, ok=ok, tokens_in=tokens_in, tokens_out=tokens_out,
+            latency_ms=latency_ms, error=error,
+            cost_usd=shadow_cost_usd(model, tokens_in, tokens_out, audio_seconds))
+
     # -- one raw call: limiter + backoff + ledger -----------------------------
     def _call_once(self, role: str, model: str, contents, gen_config: dict, *,
                    correlation_id: str, attempt: int, audio_seconds: float = 0.0,
                    purpose: str | None = None, is_user_turn: bool | None = None,
-                   on_first_token: Callable[[], None] | None = None) -> dict:
+                   on_first_token: Callable[[], None] | None = None,
+                   quota_path_key: str | None = None) -> dict:
         # §4.1: a forbidden model id never reaches the wire (Phase 0 pin fix).
         assert_model_permitted(model)
+        self._admit(
+            self._path_for(quota_path_key, purpose, role, is_user_turn), model)
         key = fixture_key(model, contents, gen_config)
         request = {"model": model, "contents": contents, "config": gen_config}
         started = time.monotonic()
@@ -736,7 +880,6 @@ class GeminiClient:
         error: str | None = None
         try:
             if self.mode != "mock":
-                self._check_daily_cap(model)
                 self._limiter.acquire(model, sleep=self._sleep)
                 response = self._with_backoff(model, contents, gen_config,
                                               on_first_token)
@@ -757,17 +900,10 @@ class GeminiClient:
             tokens_in = estimate_tokens(str(contents))
             tokens_out = estimate_tokens(response.get("text", ""))
             estimated = 1
-        # BUG3: attribute every live call by purpose
-        purpose_val = purpose or role
-        if purpose_val in ("user_turn", "user_chat"):
-            is_user = 1
-        elif purpose is not None and purpose.startswith("housekeeping"):
-            is_user = 0
-        elif is_user_turn is not None:
-            is_user = 1 if is_user_turn else 0
-        else:
-            # default: chat with is_user_turn True is user, else housekeeping
-            is_user = 1 if role == "chat" and purpose_val == "user_turn" else 0
+        # BUG-A12: attribution comes from the ONE policy table, not from a
+        # per-site heuristic copy (three copies is how the router's
+        # personality rows ended up hardcoded to housekeeping).
+        purpose_val, is_user, _row = self._attribution(purpose, role, is_user_turn)
         self.store.log_llm_call(
             ts=iso_now(), correlation_id=correlation_id, role=role, model=model,
             mode=self.mode, tokens_in=tokens_in, tokens_out=tokens_out,
@@ -792,9 +928,13 @@ class GeminiClient:
                                purpose: str | None = None,
                                is_user_turn: bool | None = None,
                                on_first_token: Callable[[], None] | None = None,
-                               deadline: float | None = None) -> dict:
+                               deadline: float | None = None,
+                               quota_path_key: str | None = None) -> dict:
         # §4.1: a forbidden model id never reaches the wire (Phase 0 pin fix).
         assert_model_permitted(model)
+        # Same door as the sync path: async chat may not skip the cap either.
+        self._admit(
+            self._path_for(quota_path_key, purpose, role, is_user_turn), model)
         key = fixture_key(model, contents, gen_config)
         request = {"model": model, "contents": contents, "config": gen_config}
         started = time.monotonic()
@@ -805,7 +945,6 @@ class GeminiClient:
         request_started = False
         try:
             if self.mode != "mock":
-                self._check_daily_cap(model)
                 await self._limiter.acquire_async(model, deadline=deadline)
                 request_started = True
                 response = await self._with_backoff_async(
@@ -837,15 +976,10 @@ class GeminiClient:
             tokens_in = estimate_tokens(str(contents))
             tokens_out = estimate_tokens((response or {}).get("text", ""))
             estimated = 1
-        purpose_val = purpose or role
-        if purpose_val in ("user_turn", "user_chat"):
-            is_user = 1
-        elif purpose is not None and purpose.startswith("housekeeping"):
-            is_user = 0
-        elif is_user_turn is not None:
-            is_user = 1 if is_user_turn else 0
-        else:
-            is_user = 1 if role == "chat" and purpose_val == "user_turn" else 0
+        # BUG-A12: attribution comes from the ONE policy table, not from a
+        # per-site heuristic copy (three copies is how the router's
+        # personality rows ended up hardcoded to housekeeping).
+        purpose_val, is_user, _row = self._attribution(purpose, role, is_user_turn)
         self.store.log_llm_call(
             ts=iso_now(), correlation_id=correlation_id, role=role, model=model,
             mode=self.mode, tokens_in=tokens_in, tokens_out=tokens_out,
@@ -1016,11 +1150,15 @@ class GeminiClient:
         catalogue = self.voice_catalogue()
         validate_or_raise(model, request["voice_name"], catalogue)
         key = fixture_key(model, text, {"voice_name": request["voice_name"]})
+        # BUG-A8: the native-audio render opens a Live session, so it is
+        # admitted exactly like a chat request BEFORE the session exists. TTS
+        # is attributed housekeeping in the report but is NOT exempt from the
+        # cap (see cost.QUOTA_PATHS['voice_speech']).
+        speech_path = self._admit("voice_speech", model)
         started = time.monotonic()
         error: str | None = None
         response: dict = {}
         try:
-            self._check_daily_cap(model)
             self._limiter.acquire(model, sleep=self._sleep)
             delay = 1.0
             audio_kwargs = {"on_chunk": on_chunk} if on_chunk is not None else {}
@@ -1065,7 +1203,8 @@ class GeminiClient:
                                      int(usage.get("tokens_out") or 0), seconds),
             latency_ms=latency_ms, ok=0 if error else 1, verified=None,
             attempt=0, fixture_key=key, error=error,
-            purpose="housekeeping:voice_speech", is_user_turn=0,
+            purpose=speech_path.purpose,
+            is_user_turn=1 if speech_path.is_user_turn else 0,
         )
         if error:
             raise RuntimeError(error)
@@ -1149,7 +1288,11 @@ class GeminiClient:
     def _check_daily_cap(self, model: str | None = None) -> None:
         from .cost import day_start_iso
 
-        used = self.store.calls_since(day_start_iso())
+        # BUG-A3: count the calls THIS cap actually governs. `calls_since`
+        # counts every ledger row, so a diverted GROQ/REACH/planner row was
+        # charged to the owner's Gemini allowance while `ladder_state()` (which
+        # reads the same ledger through this helper) now agrees with `_admit`.
+        used = gemini_calls_since(self.store, day_start_iso())
         if used >= self._daily_cap:
             log_event("quota.counter", level="warn", verdict="rejected",
                       detail=(f"model_version={model}; " if model else "")
@@ -1179,7 +1322,8 @@ class GeminiClient:
                           if isinstance(x, (int, float)) and x > 0]
                 if limits:
                     allowed = min(limits)
-                    used_model = self.store.calls_since(day_start_iso(), model=model)
+                    used_model = gemini_calls_since(
+                        self.store, day_start_iso(), model=model)
                     if used_model >= allowed:
                         source = ("[quota.models.{}.{}]".format(
                             family, "rpd_cap" if allowed == cap and cap else "rpd"))
@@ -1370,6 +1514,7 @@ class GeminiClient:
             "transcribe_batch", model, contents, {},
             correlation_id=correlation_id, attempt=1, audio_seconds=duration,
             purpose="housekeeping:transcribe_batch", is_user_turn=0,
+            quota_path_key="transcribe_batch",
         )
         return {"text": response.get("text", ""), "model": model,
                 "duration_s": duration, "backend": "gemini_batch",
@@ -1406,6 +1551,20 @@ class GeminiClient:
         prompt = batch_transcription_prompt(
             language, others, preserve_code_switching=preserve_code_switching)
         correlation_id = uuid.uuid4().hex[:12]
+        # BUG-A8: this SDK leg skipped `_check_daily_cap` entirely — the mock
+        # tests never noticed because they took the `_call_once` branch. The
+        # cap is now consulted on the same door as every other path, BEFORE
+        # the file leaves the machine.
+        async_path = self._admit("transcribe_batch", model)
+        # I6 note (BUG-A8): this leg keeps ONE post-hoc ledger row instead of a
+        # write-ahead reservation. `meeting.stop`'s cancellation contract
+        # (tests/test_bug_meeting_stop_deadline.py, owner C) asserts that
+        # exactly one row is written and that it carries the real
+        # `CancelledError`; a pending row closed later would break that
+        # contract, and changing another cluster's test is an owner decision,
+        # not an A-lane edit. The quota gate — the actual bypass — applies
+        # here before any byte leaves the machine, and the pre-wire record for
+        # the file leg is in `_sdk_transcribe` below.
         # F2: the meeting path shares the transcribe model's quota with the
         # file leg — pace it too (cancellable by the meeting deadline).
         await self._limiter.acquire_async(
@@ -1455,7 +1614,8 @@ class GeminiClient:
             cost_usd=shadow_cost_usd(model, 0, estimate_tokens(text), duration),
             latency_ms=(time.monotonic() - started) * 1000, ok=0 if error else 1,
             verified=None, attempt=1, fixture_key=None, error=error,
-            purpose="housekeeping:transcribe_batch", is_user_turn=0)
+            purpose=async_path.purpose,
+            is_user_turn=1 if async_path.is_user_turn else 0)
         if cancelled_exc is not None:
             raise cancelled_exc
         if error:
@@ -1475,6 +1635,16 @@ class GeminiClient:
 
     def _sdk_transcribe(self, path, model, prompt, correlation_id, duration,
                         *, deadline: float | None = None):  # pragma: no cover
+        # BUG-A8: the Files-upload + generateContent leg bypassed the daily
+        # cap completely (`_call_once` was the only gated seam, and this path
+        # never goes through it). Admit BEFORE any bytes leave the machine.
+        ledger_path = self._admit("transcribe_batch", model)
+        row_id = self._journal_open(
+            model=model, role="transcribe_batch", capability="transcription",
+            purpose=ledger_path.purpose,
+            is_user_turn=1 if ledger_path.is_user_turn else 0,
+            correlation_id=correlation_id,
+            quota_bucket=f"{PERSONALITY_PROVIDER}:{model}:transcribe_batch")
         # F2: pace under the model's verified RPM BEFORE the wire call —
         # this seam was the un-paced one (4 calls reached gemini-3.5-
         # transcribe within 19 s on 2026-11-02 and drew the 429).
@@ -1512,14 +1682,23 @@ class GeminiClient:
             error_exc = exc
             text, language_code, part_types = "", None, []
             error = error_text(exc)
-        self.store.log_llm_call(
-            ts=iso_now(), correlation_id=correlation_id, role="transcribe_batch",
-            model=model, mode=self.mode, tokens_in=0, tokens_out=estimate_tokens(text),
-            tokens_estimated=1, audio_seconds=duration,
-            cost_usd=shadow_cost_usd(model, 0, estimate_tokens(text), duration),
-            latency_ms=(time.monotonic() - started) * 1000, ok=0 if error else 1,
-            verified=None, attempt=1, fixture_key=None, error=error,
-            purpose="housekeeping:transcribe_batch", is_user_turn=0)
+        latency_ms = (time.monotonic() - started) * 1000
+        if row_id is not None:
+            self._journal_close(
+                row_id, model=model, ok=not error,
+                tokens_in=0, tokens_out=estimate_tokens(text),
+                audio_seconds=duration, latency_ms=latency_ms, error=error)
+        else:
+            self.store.log_llm_call(
+                ts=iso_now(), correlation_id=correlation_id, role="transcribe_batch",
+                model=model, mode=self.mode, tokens_in=0,
+                tokens_out=estimate_tokens(text), tokens_estimated=1,
+                audio_seconds=duration,
+                cost_usd=shadow_cost_usd(model, 0, estimate_tokens(text), duration),
+                latency_ms=latency_ms, ok=0 if error else 1, verified=None,
+                attempt=1, fixture_key=None, error=error,
+                purpose=ledger_path.purpose,
+                is_user_turn=1 if ledger_path.is_user_turn else 0)
         if error:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -1597,9 +1776,15 @@ class GeminiClient:
                 "catalogue_model": (payload.get("catalogue") or {}).get("model"),
                 "catalogue_count": (payload.get("catalogue") or {}).get("count"),
             }
-            state = self.config.state_dir
-            state.mkdir(parents=True, exist_ok=True)
-            (state / "voice-models-verified.json").write_text(
-                json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+            # BUG-A8 (I5): this runs from `assist voice models` BEFORE the
+            # daemon creates its directories, so under a 022 umask it used to
+            # leave ~/.local/state/assistant at 0755 and the stamp at 0644 —
+            # world-readable state in an application-owned tree. Private dir
+            # (0700) + atomic 0600 write, never a bare write_text().
+            from .config import ensure_private_dir
+
+            state = ensure_private_dir(self.config.state_dir)
+            _write_private_file(state / "voice-models-verified.json",
+                                json.dumps(stamp, indent=2) + "\n")
         except Exception:  # noqa: S110 - a stamp write must never break the listing
             pass

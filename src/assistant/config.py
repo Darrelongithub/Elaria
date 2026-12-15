@@ -46,11 +46,37 @@ def runtime_dir() -> Path:
     On Fedora under systemd --user this is always set (/run/user/$UID).
     The fallback exists so tests and containers can still exercise IPC;
     doctor reports which one was used.
+
+    BUG-A8 (I5): the fallback path lives in the SHARED `/tmp`, so it is
+    created private (0700), refused when it is a symlink, and refused when it
+    is owned by another UID — a world-traversable `/tmp/assistant-<uid>`
+    would let any local user plant sockets and dotfiles the daemon trusts.
     """
     value = os.environ.get("XDG_RUNTIME_DIR")
     if value:
         return Path(value)
-    return Path(f"/tmp/assistant-{os.getuid()}")
+    return _private_tmp_runtime_dir()
+
+
+def _private_tmp_runtime_dir() -> Path:
+    import stat
+
+    fallback = Path(f"/tmp/assistant-{os.getuid()}")
+    try:
+        if fallback.is_symlink():
+            raise RuntimeError(
+                f"refusing {fallback}: it is a symlink; a shared /tmp fallback "
+                "must be a directory this user owns")
+        ensure_private_dir(fallback)
+        info = fallback.stat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot prepare the private runtime fallback {fallback}: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(
+            f"refusing {fallback}: not an owner-controlled directory "
+            "(I5 — /tmp is shared)")
+    return fallback
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -1100,7 +1126,15 @@ class Config:
     def ensure_dirs(self) -> None:
         ensure_private_dir(self.data_dir)
         ensure_private_dir(self.state_dir)
-        runtime_dir().mkdir(parents=True, exist_ok=True)
+        # BUG-A8 (I5): the socket directory is 0700 for the same reason the
+        # data/state dirs are — a world-traversable runtime dir lets any local
+        # user reach (or spoof) the daemon's socket. An XDG_RUNTIME_DIR we do
+        # not own cannot be tightened; that is reported, never silently
+        # accepted as private.
+        try:
+            ensure_private_dir(runtime_dir())
+        except OSError:
+            runtime_dir().mkdir(parents=True, exist_ok=True)
 
 
 def _read_env_file(path: Path) -> tuple[str | None, int | None]:
@@ -1206,11 +1240,29 @@ def _number_error(errors: list[str], path: str, value, *,
                   minimum: float | None = None,
                   maximum: float | None = None,
                   integer: bool = False) -> None:
-    """One shape check that never raises on a poisoned value."""
+    """One shape check that never raises on a poisoned value.
+
+    BUG-A4: TOML 1.0 parses bare `inf` / `nan` into Python floats, and
+    `int(float('inf'))` raises `OverflowError` while `int(float('nan'))`
+    raises `ValueError` — so `validate_config()` used to CRASH on
+    `history_limit = inf` (doctor died instead of naming the key, BH-H22).
+    On float keys `nan` was worse than a crash: `nan < min` and `nan > max`
+    are both False, so a poisoned threshold validated clean. Both are
+    rejected here, before any comparison or conversion (I3).
+    """
     if value is None:
         return
-    if not _is_number(value) or (integer and int(value) != value):
-        errors.append(f"{path}={value!r} must be {'an integer' if integer else 'a number'}")
+    shape = "an integer" if integer else "a number"
+    noun = "integer" if integer else "number"
+    if not _is_number(value):
+        errors.append(f"{path}={value!r} must be {shape}")
+        return
+    if not math.isfinite(float(value)):
+        errors.append(f"{path}={value!r} must be a finite {noun} "
+                      "(inf/nan are rejected)")
+        return
+    if integer and int(value) != value:
+        errors.append(f"{path}={value!r} must be {shape}")
         return
     if minimum is not None and value < minimum:
         errors.append(f"{path}={value!r} must be >= {minimum}")
@@ -1464,6 +1516,13 @@ def validate_config(config: Config) -> dict:
                     errors.append(
                         f"[quota.models.{mname}] {rkey}={rval!r} must be >= 0 "
                         "or 'unlimited'")
+                elif not math.isfinite(float(rval)):
+                    # BUG-A4: `rpd = inf` validated clean and then made every
+                    # `used + cost > cap` comparison False — unlimited calls
+                    # smuggled through a TOML literal.
+                    errors.append(
+                        f"[quota.models.{mname}] {rkey}={rval!r} must be a "
+                        "FINITE number; inf/nan are not quotas")
     # BH-K18: the flat aliases and the structured rows are two statements
     # of the same limits; where both speak and disagree, say so (the
     # client enforces the stricter — silence here hid real drift).

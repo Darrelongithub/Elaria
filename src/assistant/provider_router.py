@@ -25,6 +25,7 @@ until the owner records the measured per-call neuron cost.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -40,14 +41,27 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
+try:  # pragma: no cover - POSIX only, guarded so imports never fail
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 from .cost import (
     LedgerWriteError,
     ProviderQuotaRow,
+    QuotaClass,
+    QuotaPolicyError,
+    classify_purpose,
     ensure_provider_ledger,
     finalize_provider_call,
+    gemini_calls_since,
     parse_provider_quota_rows,
     provider_cost_report,
+    day_start_iso,
+    estimate_tokens,
     reserve_provider_call,
+    shadow_cost_usd,
+    window_stamp,
 )
 from .journal_log import log_event
 from .model_registry import (
@@ -154,6 +168,11 @@ class ProviderResult:
     usage: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
     billing_unit: str | None = None
     billing_amount: float | None = None
+    #: BUG-A12: the router records the shadow cost of a dispatched call exactly
+    #: once. An adapter that DELEGATES to a client which already wrote a costed
+    #: ledger row for the same wire call (the phone lane's pinned-Gemini
+    #: callback) sets this, so the price is not counted twice.
+    records_own_cost: bool = False
 
 
 @dataclass(frozen=True)
@@ -511,47 +530,124 @@ class AdapterRegistry:
             for provider, adapter in sorted(self._adapters.items())}
 
 
+@dataclass(frozen=True)
+class QuotaClaim:
+    """One unit of capacity reserved atomically with its siblings."""
+
+    bucket: str
+    cap: float
+    cost: float = 1.0
+
+    def label(self) -> str:
+        return self.bucket
+
+
 class QuotaState:
     """Atomic, persistent per-provider bucket reservations and cooldowns.
 
     A reservation is committed to `provider-router-state.json` (0600) before
     dispatch; a failed write rolls the reservation back. Clock rollback and
     a corrupt state file refuse routing rather than resetting to "unlimited".
+
+    BUG-A3: the daemon holds one long-lived router for the NUS pointer while
+    the organiser, REACH, the planner and the CLI each build their own. Every
+    instance used to read the file once at construction and rewrite the WHOLE
+    file from its own memory, so a single pointer reservation erased the day's
+    organiser spend (measured: 5 → 1). Three changes make the state a shared
+    resource instead of a per-instance cache:
+
+      * every mutation runs under an advisory `flock` on `<state>.lock`, so
+        two processes (daemon + `assist plan build`) cannot interleave;
+      * every mutation re-reads the file inside that lock and applies its
+        delta to the FRESH entry (lost-update-free by construction);
+      * the temp file name is unique per process/thread, so even an unlocked
+        writer cannot publish another writer's half-written file.
     """
+
+    #: Window buckets (`rpm`/`tpm`) older than this many seconds are pruned on
+    #: save: they can never be consulted again, and an unbounded state file is
+    #: its own reliability bug.
+    WINDOW_PRUNE_S = 3 * 24 * 3600
 
     def __init__(self, path: Path | None, clock: Callable[[], float]):
         self.path = Path(path) if path is not None else None
         self.clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._buckets: dict[str, dict[str, float]] = {}
         self._last_now = clock()
         self._load()
 
-    def _load(self) -> None:
+    # -- persistence ------------------------------------------------------
+    def _read_file(self) -> dict[str, dict[str, float]] | None:
+        """Parse the state file. None when absent; raise when unreadable."""
         if self.path is None or not self.path.exists():
-            return
+            return None
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
             if (not isinstance(payload, dict) or payload.get("version") != STATE_VERSION
                     or not isinstance(payload.get("buckets"), dict)):
                 raise ValueError("bad provider quota state shape")
             buckets = payload["buckets"]
+            clean: dict[str, dict[str, float]] = {}
             for key, value in buckets.items():
                 used = value.get("used") if isinstance(value, dict) else None
+                cooldown = value.get("cooldown_until") if isinstance(value, dict) else None
                 if (not isinstance(key, str) or not isinstance(value, dict)
                         or not isinstance(used, (int, float))
                         or isinstance(used, bool)
                         or not math.isfinite(float(used)) or float(used) < 0
-                        or not isinstance(value.get("cooldown_until"), (int, float))
-                        or isinstance(value.get("cooldown_until"), bool)):
+                        or not isinstance(cooldown, (int, float))
+                        or isinstance(cooldown, bool)
+                        or not math.isfinite(float(cooldown))):
                     raise ValueError(f"bad bucket {key!r}")
-                buckets[key] = {"used": float(used),
-                                "cooldown_until": float(value["cooldown_until"])}
-            self._buckets = buckets
+                clean[key] = {"used": float(used),
+                              "cooldown_until": max(0.0, float(cooldown))}
+            return clean
         except Exception as exc:
             raise ProviderRoutingError(
                 f"provider quota state unreadable at {self.path}: {exc}; "
                 "refusing to route until it is repaired deliberately") from exc
+
+    def _load(self) -> None:
+        buckets = self._read_file()
+        if buckets is not None:
+            self._buckets = buckets
+
+    def _refresh(self) -> None:
+        """Adopt the on-disk state as authoritative (called under the lock)."""
+        buckets = self._read_file()
+        if buckets is not None:
+            self._buckets = buckets
+
+    @contextlib.contextmanager
+    def _exclusive(self):
+        """Cross-process exclusive section over the state file (BUG-A3)."""
+        if self.path is None:
+            yield
+            return
+        from .config import ensure_private_dir
+
+        ensure_private_dir(self.path.parent)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:  # pragma: no cover - unlock cannot fail closed
+                    pass
+            os.close(fd)
+
+    def _prune(self, now: float) -> None:
+        cutoff = float(now) - self.WINDOW_PRUNE_S
+        for key in list(self._buckets):
+            stamp = _window_stamp_of(key)
+            if stamp is not None and stamp < cutoff:
+                self._buckets.pop(key, None)
 
     def _save(self) -> None:
         if self.path is None:
@@ -559,7 +655,10 @@ class QuotaState:
         from .config import ensure_private_dir
 
         ensure_private_dir(self.path.parent)
-        tmp = self.path.with_suffix(".tmp")
+        # Unique temp name: with the flock held there is one writer, but a
+        # stale writer from a crashed process must never publish OUR bytes.
+        tmp = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         payload = json.dumps({"version": STATE_VERSION, "buckets": self._buckets},
                              sort_keys=True, indent=2).encode()
         fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
@@ -572,9 +671,91 @@ class QuotaState:
             raise ProviderRoutingError("provider quota state did not persist")
 
     @staticmethod
-    def bucket(provider: str, model: str, now: float) -> str:
-        day = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d")
-        return f"{provider}:{model}:{day}"
+    def bucket(provider: str, model: str, now: float,
+               reset_tz: str | None = "UTC") -> str:
+        """The daily bucket key, graded in the row's own `reset_tz` (BUG-A12).
+
+        `reset_tz` was parsed and validated but never used: every provider's
+        day rolled over at UTC midnight even when the owner stated otherwise.
+        Absent/blank/UTC keeps the historical key shape, so existing state
+        files load unchanged.
+        """
+        return f"{provider}:{model}:{window_stamp(now, reset_tz, 'tpd')}"
+
+    @staticmethod
+    def window_bucket(provider: str, model: str, unit: str, now: float,
+                      reset_tz: str | None = "UTC") -> str:
+        """A short-window bucket (`rpm`/`tpm`/`tpd`) for one provider model."""
+        return (f"{provider}:{model}:{unit}:"
+                f"{window_stamp(now, reset_tz, unit)}")
+
+    # -- reservations ------------------------------------------------------
+    def reserve_many(self, claims, now: float | None = None) -> None:
+        """Reserve every claim atomically, or none of them (BUG-A12).
+
+        The daily request/neuron budget and the short windows (`rpm`, `tpm`,
+        `tpd`) are one decision: a call that is inside its day budget but
+        outside its minute budget must consume NOTHING. All claims are checked
+        against the freshly-read state first, then applied and saved once; a
+        failed save rolls every one of them back.
+
+        `cost` must be positive and finite. Zero is not unlimited, and a
+        non-finite cap is not a budget (BUG-A4): `inf` would make
+        `used + cost > cap` permanently False, i.e. unmetered calls.
+        """
+        items = tuple(claims)
+        if not items:
+            raise ProviderRoutingError("reserve_many needs at least one claim")
+        cleaned: list[tuple[str, float, float]] = []
+        for claim in items:
+            bucket, cap, cost = claim.bucket, claim.cap, claim.cost
+            if (isinstance(cap, bool) or not isinstance(cap, (int, float))
+                    or not math.isfinite(float(cap)) or float(cap) <= 0):
+                raise ProviderUnavailable(
+                    f"bucket {bucket!r} has no positive finite cap; 0 is NOT "
+                    "unlimited and inf/nan are not budgets")
+            if (isinstance(cost, bool) or not isinstance(cost, (int, float))
+                    or not math.isfinite(float(cost)) or float(cost) <= 0):
+                raise ProviderUnavailable(
+                    f"bucket {bucket!r} reservation cost must be a positive "
+                    "finite number; zero-cost reservations would smuggle "
+                    "unlimited calls")
+            cleaned.append((str(bucket), float(cap), float(cost)))
+        with self._lock, self._exclusive():
+            now = self.clock() if now is None else now
+            if now + 1 < self._last_now:
+                raise ProviderRoutingError(
+                    "clock moved backwards; refusing quota spend")
+            self._last_now = now
+            # Adopt whatever other instances have committed since we last
+            # looked, so a delta is applied to the truth, not to a stale copy.
+            self._refresh()
+            previous = {bucket: dict(self._buckets[bucket])
+                        for bucket, _cap, _cost in cleaned if bucket in self._buckets}
+            for bucket, cap, cost in cleaned:
+                entry = self._buckets.setdefault(
+                    bucket, {"used": 0.0, "cooldown_until": 0.0})
+                if entry["cooldown_until"] > now:
+                    raise ProviderUnavailable(
+                        f"bucket {bucket!r} is in cooldown until "
+                        f"{entry['cooldown_until']:.0f}")
+                if float(entry["used"]) + cost > cap:
+                    raise ProviderUnavailable(
+                        f"bucket {bucket!r} exhausted "
+                        f"({entry['used']:.1f}/{cap:.1f})")
+            for bucket, _cap, cost in cleaned:
+                self._buckets[bucket]["used"] = float(
+                    self._buckets[bucket]["used"]) + cost
+            self._prune(now)
+            try:
+                self._save()
+            except Exception:
+                for bucket, entry in previous.items():
+                    self._buckets[bucket] = entry
+                for bucket, _cap, _cost in cleaned:
+                    if bucket not in previous:
+                        self._buckets.pop(bucket, None)
+                raise
 
     def reserve(self, bucket: str, cap: float, now: float | None = None,
                 *, cost: float = 1.0) -> None:
@@ -584,65 +765,108 @@ class QuotaState:
         it is the declared per-call neuron estimate; for request-billed
         providers it defaults to 1. Zero is NOT unlimited, ever.
         """
-        if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
-            raise ProviderUnavailable(
-                f"bucket {bucket!r} has no positive cap; 0 is NOT unlimited")
-        if (not isinstance(cost, (int, float)) or isinstance(cost, bool)
-                or not math.isfinite(float(cost)) or cost <= 0):
-            raise ProviderUnavailable(
-                f"bucket {bucket!r} reservation cost must be a positive finite "
-                "number; zero-cost reservations would smuggle unlimited calls")
-        cost = float(cost)
-        with self._lock:
-            now = self.clock() if now is None else now
-            if now + 1 < self._last_now:
-                raise ProviderRoutingError("clock moved backwards; refusing quota spend")
-            self._last_now = now
-            entry = self._buckets.get(bucket, {"used": 0.0, "cooldown_until": 0.0})
-            if entry["cooldown_until"] > now:
-                raise ProviderUnavailable(
-                    f"bucket {bucket!r} is in cooldown until {entry['cooldown_until']:.0f}")
-            if float(entry["used"]) + cost > float(cap):
-                raise ProviderUnavailable(
-                    f"bucket {bucket!r} exhausted ({entry['used']:.1f}/{float(cap):.1f})")
-            previous = dict(entry)
-            entry["used"] = float(entry["used"]) + cost
-            self._buckets[bucket] = entry
-            try:
-                self._save()
-            except Exception:
-                self._buckets[bucket] = previous
-                raise
+        self.reserve_many((QuotaClaim(bucket=bucket, cap=cap, cost=cost),), now=now)
 
     def release(self, bucket: str, *, cost: float = 1.0) -> None:
-        if not isinstance(cost, (int, float)) or isinstance(cost, bool) or cost <= 0:
-            raise ProviderRoutingError("release cost must be positive")
-        cost = float(cost)
-        with self._lock:
-            entry = self._buckets.get(bucket)
-            if entry is not None and float(entry["used"]) > 0:
-                entry["used"] = max(0.0, float(entry["used"]) - cost)
-                self._save()
+        self.release_many(((bucket, cost),))
 
-    def cooldown(self, bucket: str, seconds: float, now: float | None = None) -> None:
-        now = self.clock() if now is None else now
-        with self._lock:
+    def release_many(self, releases) -> None:
+        """Give back reservations whose call never reached the wire."""
+        items = []
+        for bucket, cost in releases:
+            if (isinstance(cost, bool) or not isinstance(cost, (int, float))
+                    or not math.isfinite(float(cost)) or float(cost) <= 0):
+                raise ProviderRoutingError("release cost must be positive")
+            items.append((str(bucket), float(cost)))
+        if not items:
+            return
+        with self._lock, self._exclusive():
+            self._refresh()
+            for bucket, cost in items:
+                entry = self._buckets.get(bucket)
+                if entry is not None and float(entry["used"]) > 0:
+                    entry["used"] = max(0.0, float(entry["used"]) - cost)
+            self._save()
+
+    def settle(self, bucket: str, delta: float, now: float | None = None) -> None:
+        """Record MEASURED usage against a window after the call returned.
+
+        Token windows can only be measured after the response, so a call is
+        admitted on the input estimate and settled with the real figure. The
+        cap may therefore be exceeded by at most the last call's tokens —
+        exactly how the provider itself behaves — and the next admission
+        refuses. Settling never refuses and never raises on a cap overrun.
+        """
+        if (isinstance(delta, bool) or not isinstance(delta, (int, float))
+                or not math.isfinite(float(delta))):
+            raise ProviderRoutingError("settle delta must be a finite number")
+        if float(delta) == 0.0:
+            return
+        with self._lock, self._exclusive():
+            self._refresh()
             entry = self._buckets.setdefault(
                 bucket, {"used": 0.0, "cooldown_until": 0.0})
-            entry["cooldown_until"] = max(float(entry["cooldown_until"]), now + seconds)
+            entry["used"] = max(0.0, float(entry["used"]) + float(delta))
+            self._prune(self.clock() if now is None else now)
+            self._save()
+
+    def cooldown(self, bucket: str, seconds: float, now: float | None = None) -> None:
+        seconds = float(seconds)
+        if not math.isfinite(seconds) or seconds <= 0:
+            seconds = 300.0
+        with self._lock, self._exclusive():
+            now = self.clock() if now is None else now
+            self._refresh()
+            entry = self._buckets.setdefault(
+                bucket, {"used": 0.0, "cooldown_until": 0.0})
+            entry["cooldown_until"] = max(float(entry["cooldown_until"]),
+                                          now + seconds)
             self._save()
 
     def snapshot(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
         with self._lock:
+            try:
+                self._refresh()
+            except ProviderRoutingError:
+                # A read must not invent a clean slate; report what we have and
+                # let the mutation path refuse routing on the corrupt file.
+                pass
             return {key: {"used": float(value["used"]),
                           "cooldown_until": float(value["cooldown_until"]),
                           "in_cooldown": value["cooldown_until"] > now}
                     for key, value in sorted(self._buckets.items())}
 
     def used(self, bucket: str) -> float:
+        """Spend for `bucket` as the FILE says, not as this instance remembers.
+
+        A read that answers from one process's memory is how the owner was told
+        five organiser calls were one: another router (the daemon's pointer
+        lane) writes the same buckets. Reads therefore re-read; a corrupt file
+        is reported as zero here and refused by the mutation paths.
+        """
         with self._lock:
+            try:
+                self._refresh()
+            except ProviderRoutingError:
+                return 0.0
             return float(self._buckets.get(bucket, {}).get("used", 0.0))
+
+
+def _window_stamp_of(bucket: str) -> float | None:
+    """Epoch seconds encoded in an `rpm`/`tpm` window key, else None."""
+    parts = str(bucket).split(":")
+    if len(parts) < 3 or parts[0] == PERSONALITY_PROVIDER:
+        return None
+    stamp = parts[-1]
+    try:
+        if "T" in stamp:  # minute window
+            moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M")
+        else:  # day window
+            moment = datetime.strptime(stamp, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=UTC).timestamp()
 
 
 _GEMINI_BUCKET_MODEL = {CHAT_INTENT: "flash-lite", ESCALATION: "flash"}
@@ -670,6 +894,19 @@ class ProviderRouter:
             data_dir = getattr(config, "data_dir", None)
             state_path = Path(data_dir) / STATE_FILE if data_dir is not None else None
         self.state = QuotaState(state_path, self.clock)
+
+    def _ledger_mode(self, mode: str | None) -> str:
+        """The mode a routed ledger row is stamped with.
+
+        BUG-A12: `mode` defaulted to the literal `"mock"`, so a REAL diverted
+        call in a live install could be journaled as a fixture replay — and
+        `Store.calls_since` (which the Gemini cap and every "today" counter
+        share) skips mock rows. The default is now the configured mode.
+        """
+        if mode:
+            return str(mode)
+        configured = getattr(self.config, "gemini_mode", None) if self.config else None
+        return str(configured or "mock")
 
     # -- code-owned budget tables ----------------------------------------
     def _gemini_cap(self, model: str) -> int | None:
@@ -714,6 +951,31 @@ class ProviderRouter:
             candidates.append(("default", CHAT_INTENT))
         return candidates
 
+    def _gemini_used(self, model: str, now: float, snapshot: dict | None = None) -> float:
+        """Today's Gemini usage as ENFORCED — the stricter of two ledgers.
+
+        BUG-A3 #4: `assist cost` printed "G0 — both pinned Gemini routes
+        available" while `GeminiClient._check_daily_cap` was refusing every
+        call, because the ladder read only `provider-router-state.json` (where
+        daemon chat turns never appear) and the client read only the SQLite
+        ledger. Two accounting sources, one owner. The ladder now takes the
+        maximum: either gate can refuse, so a rung that claims "available"
+        must clear both.
+        """
+        bucket = QuotaState.bucket(PERSONALITY_PROVIDER, model, now)
+        entry = (snapshot or {}).get(bucket, {})
+        from_state = float(entry.get("used", 0.0))
+        from_ledger = 0.0
+        if self.store is not None:
+            try:
+                from_ledger = float(gemini_calls_since(
+                    self.store,
+                    day_start_iso(datetime.fromtimestamp(now, UTC)),
+                    model=model))
+            except Exception:  # a ledger read must not make the ladder lie
+                from_ledger = 0.0
+        return max(from_state, from_ledger)
+
     def ladder_state(self, now: float | None = None) -> dict:
         now = self.clock() if now is None else now
         flash_cap = self._gemini_cap(ESCALATION)
@@ -725,7 +987,8 @@ class ProviderRouter:
                 return False
             bucket = QuotaState.bucket(PERSONALITY_PROVIDER, model, now)
             entry = snapshot.get(bucket, {"used": 0, "in_cooldown": False})
-            return not entry["in_cooldown"] and entry["used"] < cap
+            return (not entry["in_cooldown"]
+                    and self._gemini_used(model, now, snapshot) < cap)
 
         flash, lite = ready(ESCALATION, flash_cap), ready(CHAT_INTENT, lite_cap)
         diverted = False
@@ -757,10 +1020,8 @@ class ProviderRouter:
                     break
             if diverted:
                 break
-        flash_used = snapshot.get(
-            QuotaState.bucket(PERSONALITY_PROVIDER, ESCALATION, now), {}).get("used", 0.0)
-        lite_used = snapshot.get(
-            QuotaState.bucket(PERSONALITY_PROVIDER, CHAT_INTENT, now), {}).get("used", 0.0)
+        flash_used = self._gemini_used(ESCALATION, now, snapshot)
+        lite_used = self._gemini_used(CHAT_INTENT, now, snapshot)
         flash_cap_s = flash_cap if flash_cap is not None else "unverified"
         lite_cap_s = lite_cap if lite_cap is not None else "unverified"
         if not flash and not lite:
@@ -781,6 +1042,15 @@ class ProviderRouter:
             reason = (f"flash escalation exhausted or in cooldown "
                       f"({flash_used:.0f}/{flash_cap_s}); flash-lite workhorse still available — "
                       "escalation degraded, personality unchanged")
+        elif not lite:
+            # BUG-A3: this rung used to fall through to G0 ("both pinned Gemini
+            # routes available") while `GeminiClient._check_daily_cap` refused
+            # every workhorse call. A rung may only claim availability the
+            # enforcer would honour, so an exhausted flash-lite is degradation.
+            level = "G1"
+            reason = (f"flash-lite workhorse exhausted or in cooldown "
+                      f"({lite_used:.0f}/{lite_cap_s}); flash escalation still available — "
+                      "replies stay short until the quota window resets")
         else:
             level = "G0"
             reason = "both pinned Gemini routes available"
@@ -794,18 +1064,41 @@ class ProviderRouter:
         }
 
     # -- journaled dispatch ----------------------------------------------
+    def _policy_row(self, req: ProviderRequest):
+        """The policy row for this dispatch: attribution, never a bypass.
+
+        BUG-A12: `_dispatch` hardcoded `is_user_turn=False`, so a phone draft
+        in the owner's own words was ledgered as housekeeping. Attribution now
+        comes from `cost.QUOTA_PATHS` like every other path; a purpose with no
+        row is attributed housekeeping (and is still charged its bucket).
+        """
+        row = classify_purpose(req.purpose)
+        if row.key.startswith("unclassified"):
+            log_event("provider.route", level="warn",
+                      session_id=str(req.correlation_id)[:8],
+                      verdict="unclassified_purpose",
+                      detail=f"purpose={req.purpose!r} is not in the quota "
+                             "policy table; attributed housekeeping")
+        return row
+
     def _dispatch(self, req: ProviderRequest, *, adapter: ProviderAdapter,
-                  mode: str = "mock") -> ProviderResult:
+                  mode: str | None = None) -> ProviderResult:
         if self.store is None:
             raise ProviderRoutingError("no ledger store: refusing a cloud dispatch")
+        policy = self._policy_row(req)
+        mode = self._ledger_mode(mode)
+        # The ledger keeps the CALLER's specific purpose string (errand step
+        # numbers, tiers, phone.draft...) — the policy row only contributes
+        # the attribution class, never a coarser label.
+        ledger_purpose = str(req.purpose or policy.purpose)
         row_id = reserve_provider_call(
             self.store, provider=req.provider, capability=req.capability.value,
-            role=req.role, model=req.model, purpose=req.purpose,
+            role=req.role, model=req.model, purpose=ledger_purpose,
             correlation_id=req.correlation_id, quota_bucket=req.quota_bucket,
-            mode=mode)
+            mode=mode, is_user_turn=policy.is_user_turn)
         started = time.monotonic()
         detail = (f"provider={req.provider}; model={req.model}; "
-                  f"capability={req.capability.value}; purpose={req.purpose}; "
+                  f"capability={req.capability.value}; purpose={ledger_purpose}; "
                   f"bucket={req.quota_bucket}")
         try:
             with provider_boundary(provider=req.provider,
@@ -814,14 +1107,24 @@ class ProviderRouter:
                 result = adapter.generate(req)
             if not isinstance(result, ProviderResult):
                 raise AdapterFailure("adapter returned no ProviderResult")
+            tokens_in = int((result.usage or {}).get("tokens_in", 0))
+            tokens_out = int((result.usage or {}).get("tokens_out", 0))
+            # BUG-A12: a routed call is priced at the SAME shadow rates as the
+            # rest of the ledger (`cost.rates_for`; unknown model ids fall back
+            # to flash-class, visibly). Nothing here is a billing claim — the
+            # free tier bills nothing and `billing_amount` stays whatever the
+            # provider reported (unknown is NULL, never guessed).
+            cost_usd = (0.0 if result.records_own_cost
+                        else shadow_cost_usd(req.model, tokens_in, tokens_out))
             finalize_provider_call(
                 self.store, row_id, ok=True,
-                tokens_in=int((result.usage or {}).get("tokens_in", 0)),
-                tokens_out=int((result.usage or {}).get("tokens_out", 0)),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
                 latency_ms=(time.monotonic() - started) * 1000,
                 provider_request_id=result.request_id,
                 billing_unit=result.billing_unit,
-                billing_amount=result.billing_amount)
+                billing_amount=result.billing_amount,
+                cost_usd=cost_usd)
             log_event("provider.route", session_id=req.correlation_id[:8],
                       verdict="routed", detail=detail)
             return result
@@ -840,8 +1143,15 @@ class ProviderRouter:
     # -- PERSONALITY ------------------------------------------------------
     def personality(self, role: str, contents: object, *, purpose: str = "user_turn",
                     correlation_id: str | None = None,
-                    mode: str = "mock") -> PersonalityResponse | QuietStatus:
-        """Generate Elaria's own words: Gemini only, no provider failover."""
+                    mode: str | None = None) -> PersonalityResponse | QuietStatus:
+        """Generate Elaria's own words: Gemini only, no provider failover.
+
+        BUG-A3: every failure between `reserve()` and a delivered reply now
+        gives the reservation BACK (and a 429 additionally parks the bucket in
+        cooldown). The previous asymmetry meant one network timeout burned a
+        slot of the owner's 20/day flash escalation budget for good, while
+        `material()` released on the same failure.
+        """
         candidates = self._personality_candidates(str(role))
         correlation_id = correlation_id or uuid.uuid4().hex[:12]
         now = self.clock()
@@ -868,10 +1178,14 @@ class ProviderRouter:
                                             Capability.PERSONALITY)
                 result = self._dispatch(req, adapter=adapter, mode=mode)
             except RateLimited as exc:
+                # A 429 is a refusal, not a spend: release AND park the bucket
+                # so the next caller does not hammer the same limit (A3 #2).
+                self.state.release(bucket)
                 self.state.cooldown(bucket, exc.retry_after, now=now)
                 continue
             except (ProviderRoutingError, LedgerWriteError) as exc:
                 failure_code = "unavailable"
+                self.state.release(bucket)
                 log_event("provider.route", level="error",
                           session_id=correlation_id[:8], verdict="failed",
                           detail=f"provider=gemini; model={model}; "
@@ -899,7 +1213,7 @@ class ProviderRouter:
     # -- MATERIAL ---------------------------------------------------------
     def material(self, provider: str, model: str, purpose: str,
                  contents: object, *, correlation_id: str | None = None,
-                 mode: str = "mock",
+                 mode: str | None = None,
                  attachments=None) -> MaterialEnvelope:
         """Return untrusted raw material, or refuse. Never owner-facing text.
 
@@ -909,6 +1223,13 @@ class ProviderRouter:
         must declare positive `neurons_per_day` and `neurons_per_request`;
         every other provider must declare a positive `rpd`. Zero/absent caps
         are unavailable, never unlimited.
+
+        BUG-A12: `rpm` / `tpm` / `tpd` were parsed, validated and then never
+        enforced. They are now reserved ATOMICALLY with the day budget: a call
+        outside its minute window consumes nothing at all (all-or-nothing
+        `reserve_many`), and the token windows are settled with the measured
+        usage once the response is in. `reset_tz` grades every window in the
+        owner's stated zone instead of a hardcoded UTC day.
         """
         name = str(provider)
         if name == PERSONALITY_PROVIDER:
@@ -941,8 +1262,26 @@ class ProviderRouter:
                     f"provider {name!r} model {model!r} has no positive RPD cap")
         adapter = self.adapters.get(name, Capability.MATERIAL)
         now = self.clock()
-        bucket = QuotaState.bucket(name, model, now)
-        self.state.reserve(bucket, day_cap, now=now, cost=unit_cost)
+        reset_tz = cap_row.reset_tz or "UTC"
+        bucket = QuotaState.bucket(name, model, now, reset_tz)
+        windows = cap_row.windows()
+        claims = [QuotaClaim(bucket=bucket, cap=day_cap, cost=unit_cost)]
+        token_estimate = 0
+        if windows:
+            # Tokens can only be measured after the call, so the request is
+            # admitted against the input estimate and settled with the real
+            # figures below. The estimate is never zero: a zero-cost
+            # reservation would be an unmetered call.
+            token_estimate = max(1, estimate_tokens(str(contents)))
+            for unit, cap in windows.items():
+                if unit == "rpm":
+                    cost = 1.0
+                else:  # tpm / tpd are token-denominated
+                    cost = float(token_estimate)
+                claims.append(QuotaClaim(
+                    bucket=QuotaState.window_bucket(name, model, unit, now, reset_tz),
+                    cap=cap, cost=cost))
+        self.state.reserve_many(claims, now=now)
         correlation_id = correlation_id or uuid.uuid4().hex[:12]
         req = ProviderRequest(
             capability=Capability.MATERIAL, role="material", provider=name,
@@ -951,9 +1290,28 @@ class ProviderRouter:
             attachments=tuple(attachments or ()))
         try:
             result = self._dispatch(req, adapter=adapter, mode=mode)
-        except Exception:
-            self.state.release(bucket, cost=unit_cost)
+        except RateLimited as exc:
+            # BUG-A3 #2: `material()` swallowed a 429 into a bare release, so
+            # the cooldown never landed and every queued caller immediately
+            # hammered the same rate-limited provider again.
+            self.state.release_many([(claim.bucket, claim.cost) for claim in claims])
+            for claim in claims:
+                self.state.cooldown(claim.bucket, exc.retry_after, now=now)
             raise
+        except Exception:
+            self.state.release_many([(claim.bucket, claim.cost) for claim in claims])
+            raise
+        if windows:
+            # Settle the token windows with the measured usage: replace the
+            # input estimate with (prompt + completion) tokens.
+            measured = int((result.usage or {}).get("tokens_in", 0)) + int(
+                (result.usage or {}).get("tokens_out", 0))
+            delta = measured - token_estimate
+            for unit in ("tpm", "tpd"):
+                if unit in windows:
+                    self.state.settle(
+                        QuotaState.window_bucket(name, model, unit, now, reset_tz),
+                        delta, now=now)
         return MaterialEnvelope(
             provider=name, model=str(model), purpose=purpose,
             content=str(result.text or ""),
@@ -964,6 +1322,8 @@ class ProviderRouter:
                 "billing_unit": result.billing_unit,
                 "billing_amount": result.billing_amount,
                 "reserved_cost": unit_cost,
+                "window_caps": dict(windows),
+                "reset_tz": reset_tz,
             }, untrusted=True)
 
     async def material_async(self, *args, **kwargs) -> MaterialEnvelope:

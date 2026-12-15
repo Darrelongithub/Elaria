@@ -13,8 +13,10 @@ shape. Audio bills at 25 tokens/second (§7).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import Enum
 from types import MappingProxyType
 
 # (input, output) USD per 1M tokens. Matched by substring, cheapest first.
@@ -63,6 +65,252 @@ def month_start_iso(now: datetime | None = None) -> str:
 def day_start_iso(now: datetime | None = None) -> str:
     now = now or datetime.now(UTC)
     return now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+
+
+# -- the ONE quota classification table (BUG-A3/A4/A8/A12) -------------------
+# Every path that can spend provider capacity is classified here, once, and
+# both enforcement seams read this table instead of re-deriving attribution:
+#
+#   * `GeminiClient` (chat, ack/warm, cleanup, organise, guest turns, queue
+#     drain, Live + batch transcription, native-audio speech) is admitted by
+#     `GATE_GEMINI_DAILY` — the ledger-counted free-tier daily/per-model cap.
+#   * `ProviderRouter` (diverted material, planner tiers, REACH, pointer
+#     grounding, errand analysis) is admitted by `GATE_PROVIDER_BUCKET` — the
+#     owner-verified `[quota.providers.*]` reservation.
+#
+# Two facts are deliberately encoded here rather than in prose:
+#
+# 1. HOUSEKEEPING IS NOT A DISCOUNT. On the free tier the provider counts
+#    every request whatever its purpose, so housekeeping rows are charged to
+#    the same cap as user turns. `QuotaClass` exists for attribution and for
+#    `assist cost`; it is never an exemption (the old cost report claimed
+#    "housekeeping does not count toward quota" while the enforcer charged it).
+# 2. A PURPOSE MAY BE SERVED BY EITHER GATE, NEVER BY NEITHER. Errand
+#    `content.analyze` is routed to a diverted provider when the owner has
+#    verified one and falls back to Gemini otherwise, so its row lists both
+#    gates. A caller that does not find its own gate in the row refuses the
+#    call loudly instead of spending unmetered capacity.
+#
+# Adding a new model call path means adding a row here (and a
+# `WIRE_STUBS`/`_admit` call in `gemini_client.py`) — `tests/test_a_quota_paths.py`
+# asserts that every method in the client that reaches the transport is both
+# registered and gated, so a new path cannot silently escape accounting.
+GATE_GEMINI_DAILY = "gemini_daily_cap"
+GATE_PROVIDER_BUCKET = "provider_bucket"
+
+
+class QuotaClass(str, Enum):
+    """Attribution class of a call. Never an exemption (see the table above)."""
+
+    USER_TURN = "user_turn"
+    HOUSEKEEPING = "housekeeping"
+    PROVIDER_BUCKET = "provider_bucket"
+
+
+class QuotaPolicyError(RuntimeError):
+    """A call path is not classified, or is gated by the wrong seam."""
+
+
+@dataclass(frozen=True)
+class QuotaPath:
+    """One row of the policy table: purpose -> attribution + required gate(s)."""
+
+    key: str
+    quota_class: QuotaClass
+    purpose: str
+    is_user_turn: bool
+    gates: frozenset[str]
+    prefix: bool = False
+    note: str = ""
+
+    def matches(self, purpose: str) -> bool:
+        text = str(purpose or "")
+        return text.startswith(self.purpose) if self.prefix else text == self.purpose
+
+    @property
+    def gemini_gated(self) -> bool:
+        return GATE_GEMINI_DAILY in self.gates
+
+    @property
+    def provider_gated(self) -> bool:
+        return GATE_PROVIDER_BUCKET in self.gates
+
+
+_GEMINI = frozenset({GATE_GEMINI_DAILY})
+_PROVIDER = frozenset({GATE_PROVIDER_BUCKET})
+_EITHER = frozenset({GATE_GEMINI_DAILY, GATE_PROVIDER_BUCKET})
+
+#: Path ids are the stable names callers pass to `quota_path()`.
+_QUOTA_PATH_ROWS: tuple[QuotaPath, ...] = (
+    # -- Gemini: user turns -------------------------------------------------
+    QuotaPath("chat_turn", QuotaClass.USER_TURN, "user_turn", True, _GEMINI,
+              note="daemon chat reply; per-model RPD + global daily cap"),
+    QuotaPath("revoice_material", QuotaClass.USER_TURN, "revoice:material", True,
+              _GEMINI, note="the owner-facing re-voice of untrusted material"),
+    QuotaPath("phone_draft", QuotaClass.USER_TURN, "phone.draft", True, _GEMINI,
+              note="SMS draft in Elaria's own words; owner-facing"),
+    # -- Gemini: housekeeping ----------------------------------------------
+    QuotaPath("ack_warm", QuotaClass.HOUSEKEEPING, "housekeeping:ack_warm", False,
+              _GEMINI, note="ack/cache warming; charged like any other request"),
+    QuotaPath("voice_catalogue", QuotaClass.HOUSEKEEPING,
+              "housekeeping:voice_catalogue", False, _GEMINI),
+    QuotaPath("cleanup", QuotaClass.HOUSEKEEPING, "housekeeping:cleanup", False,
+              _GEMINI),
+    QuotaPath("organise", QuotaClass.HOUSEKEEPING, "housekeeping:organise", False,
+              _GEMINI, prefix=True,
+              note="Gemini organise/planner fallback; diverted tiers are "
+                   "`organise_tier` below"),
+    QuotaPath("guest_turn", QuotaClass.HOUSEKEEPING, "housekeeping:guest_turn",
+              False, _GEMINI, note="show-off demo turn: still a real request"),
+    QuotaPath("drain_chat", QuotaClass.HOUSEKEEPING, "housekeeping:drain_chat",
+              False, _GEMINI),
+    QuotaPath("transcribe_live", QuotaClass.HOUSEKEEPING,
+              "housekeeping:transcribe_live", False, _GEMINI,
+              note="dictation Live session; per-session model quota"),
+    QuotaPath("transcribe_batch", QuotaClass.HOUSEKEEPING,
+              "housekeeping:transcribe_batch", False, _GEMINI,
+              note="saved-audio pass, INCLUDING the SDK Files upload legs — "
+                   "the pre-A8 bypass"),
+    QuotaPath("voice_speech", QuotaClass.HOUSEKEEPING,
+              "housekeeping:voice_speech", False, _GEMINI,
+              note="native-audio render (TTS). Deliberately counted exactly "
+                   "like a chat request against the global daily cap: the "
+                   "free tier gives TTS no separate allowance, and inventing "
+                   "one would be a pricing claim. It has no per-model RPD row, "
+                   "so only the global cap and the RPM limiter apply"),
+    # -- diverting paths (either gate, never neither) -----------------------
+    QuotaPath("organise_tier", QuotaClass.PROVIDER_BUCKET,
+              "housekeeping:organise:tier", False, _PROVIDER, prefix=True,
+              note="planner Tier 1/2 classification on a diverted provider"),
+    QuotaPath("reach_summarise", QuotaClass.PROVIDER_BUCKET, "reach:summarise",
+              False, _PROVIDER),
+    QuotaPath("pointer_grounding", QuotaClass.PROVIDER_BUCKET,
+              "nus_pointer.grounding", False, _PROVIDER,
+              note="VLM grounding; never Gemini, never the personality tier"),
+    QuotaPath("errand_analyze", QuotaClass.HOUSEKEEPING, "errand:", False, _EITHER,
+              prefix=True,
+              note="errand analysis runs on a diverted provider when one is "
+                   "verified and on Gemini otherwise; both gates are legal and "
+                   "the caller proves the one it used"),
+)
+
+QUOTA_PATHS: MappingProxyType[str, QuotaPath] = MappingProxyType(
+    {row.key: row for row in _QUOTA_PATH_ROWS})
+
+
+def quota_path(key: str) -> QuotaPath:
+    """The policy row for a path id. Unknown ids are a refusal, not a default."""
+    try:
+        return QUOTA_PATHS[str(key)]
+    except KeyError:
+        raise QuotaPolicyError(
+            f"call path {key!r} is not in the quota policy table "
+            f"(known: {', '.join(sorted(QUOTA_PATHS))}) — classify it in "
+            "cost.QUOTA_PATHS before it may spend provider capacity") from None
+
+
+def quota_path_for_purpose(purpose: str | None) -> QuotaPath | None:
+    """The row whose purpose matches, longest/most specific first."""
+    text = str(purpose or "")
+    best: QuotaPath | None = None
+    for row in _QUOTA_PATH_ROWS:
+        if not row.matches(text):
+            continue
+        if best is None or len(row.purpose) > len(best.purpose):
+            best = row
+    return best
+
+
+def classify_purpose(purpose: str | None, *, role: str | None = None,
+                     is_user_turn: bool | None = None,
+                     default: QuotaPath | None = None) -> QuotaPath:
+    """Attribution for a ledger row: `(purpose, is_user_turn)` from the table.
+
+    A purpose with no row is attributed to HOUSEKEEPING with `is_user_turn=0`.
+    That fallback is safe in the only way that matters: the call is still
+    charged to its gate by the caller (`_admit` / `reserve`), so nothing is
+    exempted — the class only decides how the owner's report groups it. The
+    strictness test (`tests/test_a_quota_paths.py`) walks the source for
+    purpose literals and fails when one is not in the table.
+    """
+    row = quota_path_for_purpose(purpose)
+    if row is not None:
+        return row
+    if default is not None:
+        return default
+    text = str(purpose or role or "unknown")
+    if is_user_turn is True:
+        return QuotaPath(key="unclassified_user_turn",
+                         quota_class=QuotaClass.USER_TURN, purpose=text,
+                         is_user_turn=True, gates=_GEMINI,
+                         note="purpose not in the policy table: caller said "
+                              "user turn")
+    return QuotaPath(key="unclassified_housekeeping",
+                     quota_class=QuotaClass.HOUSEKEEPING, purpose=text,
+                     is_user_turn=False, gates=_GEMINI,
+                     note="purpose not in the policy table: charged as "
+                          "housekeeping")
+
+
+def gemini_calls_since(store, since_iso: str, model: str | None = None) -> int:
+    """Count Gemini wire calls since `since_iso` — the daily-cap grain.
+
+    `Store.calls_since` is the ledger's definition of a live call, but it
+    counts *every* row: a diverted GROQ/OpenRouter/Cloudflare row must not be
+    charged against the owner's Gemini allowance (BUG-A3: the ladder and the
+    enforcer disagreed because they counted different things). Rows land with
+    `provider` set explicitly by the router; Gemini rows are tagged `gemini`
+    by the `llm_calls_tag_gemini` trigger, and legacy/unknown rows stay in the
+    Gemini bucket because that is all they can have been.
+
+    A store without a ledger connection (older test doubles) keeps the plain
+    `calls_since` contract so the seam stays substitutable.
+    """
+    conn = getattr(store, "_conn", None)
+    counter = getattr(store, "calls_since", None)
+    if conn is None:
+        if not callable(counter):
+            # Fail closed: a store that cannot count must not be read as
+            # "zero calls so far" (that is how a cap silently becomes
+            # unlimited). Test doubles get `calls_since` like the real Store.
+            raise QuotaPolicyError(
+                f"{type(store).__name__} cannot count Gemini calls; refusing to "
+                "admit a wire call it cannot account for")
+        return int(counter(since_iso, model=model))
+    lock = getattr(store, "_lock", None)
+
+    def read() -> int:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(llm_calls)")}
+        if "provider" not in columns:
+            raise LookupError("no provider column")
+        query = ("SELECT COUNT(*) AS n FROM llm_calls WHERE ts >= ? "
+                 "AND mode != 'mock' "
+                 "AND COALESCE(provider, 'unknown') IN ('gemini', 'unknown', '')")
+        params: list = [since_iso]
+        if model:
+            query += " AND model = ?"
+            params.append(model)
+        return int(conn.execute(query, tuple(params)).fetchone()["n"])
+
+    try:
+        if lock is not None:
+            with lock:
+                return read()
+        return read()
+    except LookupError:
+        # No provider column yet (pre-migration ledger): the store's own counter
+        # is the only truthful one, and it counts every live row.
+        if callable(counter):
+            return int(counter(since_iso, model=model))
+        raise
+    except QuotaPolicyError:
+        raise
+    except Exception:
+        # A ledger that cannot answer keeps the pre-existing counter: an
+        # unreadable count must not become an *unlimited* count.
+        if callable(counter):
+            return int(counter(since_iso, model=model))
+        raise
 
 
 # Failure categories, matched in order. The point is not taxonomy for its own
@@ -188,7 +436,13 @@ def format_cost_report(month: dict, today: dict, quota: dict, tier: str = "free"
                          "(no error detail recorded — pre-BUG6 ledger rows)")
     # Explicit user vs housekeeping split
     if "user_turn_calls" in today:
-        lines.append(f"Today breakdown: {today.get('user_turn_calls',0)} user turn(s) · {today.get('housekeeping_calls',0)} housekeeping call(s) (housekeeping does not count toward quota)")
+        # A3 accounting truth: housekeeping is attribution, NOT an exemption.
+        # The provider counts every request, and so does the enforcer; the old
+        # line claimed the opposite while `_check_daily_cap` charged both.
+        lines.append(
+            f"Today breakdown: {today.get('user_turn_calls',0)} user turn(s) · "
+            f"{today.get('housekeeping_calls',0)} housekeeping call(s) "
+            "(both count against the same daily cap — the split is attribution)")
     # Bug 8: generated replies that never reached the user must be VISIBLE —
     # silent replacement hid the canned-fallback bug behind a working ledger.
     substitutions = today.get("reply_substitutions") or []
@@ -290,16 +544,42 @@ class ProviderModelCap:
     neurons_per_request: int | float | None = None
 
     def cap(self, unit: str) -> int | None:
+        """A positive, FINITE cap; anything else is unavailable (BUG-A4).
+
+        `inf` and `nan` are hostile config values, not budgets: `inf` would
+        make `used + cost > cap` permanently False (unlimited calls) and
+        `nan` makes every comparison False as well. `INVARIANTS.md` I3
+        requires hostile values to fail closed, so they do — here and again
+        in `QuotaState.reserve()`.
+        """
         value = getattr(self, unit, None)
-        return value if isinstance(value, (int, float)) and value > 0 else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(float(value)) or value <= 0:
+            return None
+        return value
 
     def neuron_day_cap(self) -> float | None:
         value = self.neurons_per_day
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+        return _finite_positive(value)
 
     def neuron_cost(self) -> float | None:
         value = self.neurons_per_request
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+        return _finite_positive(value)
+
+    #: The short-window caps that are enforced per reservation (BUG-A12).
+    WINDOW_UNITS = ("rpm", "tpm", "tpd")
+
+    def window(self, unit: str) -> float | None:
+        """A positive finite `rpm`/`tpm`/`tpd` window, else None (unset)."""
+        if unit not in self.WINDOW_UNITS:
+            return None
+        return self.cap(unit)
+
+    def windows(self) -> dict[str, float]:
+        """Only the windows the owner actually declared positive and finite."""
+        return {unit: value for unit in self.WINDOW_UNITS
+                if (value := self.cap(unit)) is not None}
 
 
 @dataclass(frozen=True)
@@ -357,13 +637,64 @@ _CAP_KEYS = ("rpm", "tpm", "rpd", "tpd")
 _NEURON_KEYS = ("neurons_per_day", "neurons_per_request")
 
 
+def reset_zone(reset_tz: str | None):
+    """`reset_tz` as a tzinfo; UTC for absent/blank; None for an unknown zone."""
+    text = str(reset_tz or "").strip()
+    if not text or text.upper() == "UTC":
+        return UTC
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(text)
+    except Exception:
+        return None
+
+
+def valid_reset_tz(reset_tz: str | None) -> bool:
+    return reset_zone(reset_tz) is not None
+
+
+def window_stamp(now: float, reset_tz: str | None, unit: str) -> str:
+    """The window label a `reset_tz`-graded cap is counted in (BUG-A12).
+
+    `unit` is `tpd` (one day) or `rpm`/`tpm` (one minute). The stamp is the
+    bucket suffix, so the router's day bucket and its rpm/tpm/tpd windows all
+    roll over at the OWNER's stated zone instead of a hardcoded UTC midnight.
+    """
+    zone = reset_zone(reset_tz) or UTC
+    moment = datetime.fromtimestamp(float(now), zone)
+    if unit == "tpd" or unit == "day":
+        return moment.strftime("%Y-%m-%d")
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def _finite_positive(value) -> float | None:
+    """`value` as a positive finite float, else None (bool is not a number)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
 def _positive_cap(value, label: str, errors: list[str]) -> int | None:
-    """Zero, absent, negative, 'unlimited' and bool are NOT positive caps."""
+    """Zero, absent, negative, 'unlimited', bool, inf and nan are NOT caps.
+
+    `inf` and `nan` arrive from TOML verbatim (TOML 1.0 parses bare `inf` /
+    `nan` floats), so they are the shape a hostile config actually takes
+    (BUG-A4). They are reported as errors and never stored as a cap.
+    """
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         errors.append(f"{label}={value!r} must be a positive number or absent; "
                       "0 is unavailable, not unlimited")
+        return None
+    if not math.isfinite(float(value)):
+        errors.append(f"{label}={value!r} must be a FINITE positive number; "
+                      "inf/nan are not budgets (they would grant unlimited "
+                      "calls)")
         return None
     return int(value) if float(value).is_integer() else float(value)
 
@@ -437,6 +768,13 @@ def parse_provider_quota_rows(quota: dict) -> tuple[dict[str, ProviderQuotaRow],
             if not isinstance(billing_unit, str) or not isinstance(reset_tz, str):
                 local_errors.append(f"{mlabel} billing_unit/reset_tz must be strings")
                 billing_unit, reset_tz = "", "UTC"
+            elif not valid_reset_tz(reset_tz):
+                # A window we cannot compute is not a window: refuse the row
+                # rather than silently grading it in UTC (BUG-A12).
+                local_errors.append(
+                    f"{mlabel} reset_tz={reset_tz!r} must be an IANA zone name "
+                    "such as 'UTC' or 'America/Los_Angeles'")
+                reset_tz = "UTC"
             models[str(model_name)] = ProviderModelCap(
                 **caps, billing_unit=billing_unit.strip(), reset_tz=reset_tz.strip() or "UTC",
                 neurons_per_day=neurons["neurons_per_day"],
