@@ -136,6 +136,8 @@
   ],
   "E": [
     "reports/RPT-E-*",
+    "src/alive/**",
+    "src/assistant/alive_sync.py",
     "src/assistant/drafts.py",
     "src/assistant/phone_link.py",
     "tests/test_drafts.py",
