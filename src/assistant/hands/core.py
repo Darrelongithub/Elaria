@@ -562,3 +562,416 @@ class FakeTransport:
         if reassemble(tuple(self.deliveries[-len(portions):])) != relay.text:
             return coordinator.send_result(relay, confirmed=False, now=last_now)
         return coordinator.send_result(relay, confirmed=True, now=last_now)
+
+# O orchestration contract for Z's isolated browser transport. This protocol
+# intentionally requires richer row metadata than the #222 mock's current
+# ReadOutcome provides; adapters lacking it are refused, never guessed.
+from typing import Protocol
+
+
+class ScopedRelayTransport(Protocol):
+    def designate(self, session_id: str, tab_id: int, *, expected_origin: str,
+                  expected_conversation_key: str, ttl_seconds: float): ...
+    def read(self, binding, after_node_id: int = 0): ...
+    def send(self, binding, text: str, *, attempt_id: str,
+             deadline_seconds: float = 10.0, portion_consent: bool = False): ...
+    def reconcile(self, binding, attempt_id: str): ...
+    def recover_inflight(self, session_id: str) -> list[str]: ...
+    def stop(self, session_id: str, reason: str = "owner_stop") -> None: ...
+    def status(self, session_id: str) -> dict: ...
+
+
+@dataclass(frozen=True)
+class ConversationTarget:
+    tab_id: int
+    origin: str
+    conversation_key: str
+
+
+@dataclass(frozen=True)
+class RelayPolicy:
+    """Bounded deterministic owner rules; not a semantic/model judgment prompt."""
+    ttl_seconds: float
+    max_messages: int = 20
+    max_per_minute: int = 10
+    max_message_chars: int = 200_000
+    allow_continuations: bool = False
+    continuation_protocol_id: str = ""
+    max_read_pages: int = 20
+    send_deadline_seconds: float = 10.0
+
+    def __post_init__(self):
+        if (type(self.ttl_seconds) not in (int, float) or not math.isfinite(self.ttl_seconds)
+                or not 0 < self.ttl_seconds <= 8 * 3600):
+            raise ValueError("relay TTL outside bounds")
+        if type(self.max_messages) is not int or not 1 <= self.max_messages <= 500:
+            raise ValueError("max_messages outside bounds")
+        if type(self.max_per_minute) is not int or not 1 <= self.max_per_minute <= 120:
+            raise ValueError("max_per_minute outside bounds")
+        if type(self.max_message_chars) is not int or not 1 <= self.max_message_chars <= 200_000:
+            raise ValueError("max_message_chars outside bounds")
+        if type(self.allow_continuations) is not bool:
+            raise ValueError("continuation authorization must be a literal bool")
+        if self.allow_continuations and (type(self.continuation_protocol_id) is not str
+                                         or not self.continuation_protocol_id.strip()):
+            raise ValueError("multi-message relay requires an explicit receiver continuation protocol")
+        if not self.allow_continuations and self.continuation_protocol_id:
+            raise ValueError("protocol id without continuation authorization")
+        if type(self.max_read_pages) is not int or not 1 <= self.max_read_pages <= 100:
+            raise ValueError("max_read_pages outside bounds")
+        if (type(self.send_deadline_seconds) not in (int, float)
+                or not math.isfinite(self.send_deadline_seconds)
+                or not 0 < self.send_deadline_seconds <= 60):
+            raise ValueError("send deadline outside bounds")
+
+
+@dataclass(frozen=True)
+class RelayTick:
+    status: str
+    processed: int = 0
+    detail: str = ""
+
+
+class OwnerScopedRelay:
+    """Runnable deterministic orchestration over a scoped transport protocol.
+
+    Start is explicit and fixture arming is not owner-seat authentication.
+    Content is never interpreted as authority. Semantic AI judgment is not
+    implemented; the only supported judgment is fixed alternating relay of
+    complete assistant messages under `RelayPolicy` caps.
+    """
+    semantic_judgment_available = False
+    transport_mode = "injected-protocol-fixture"
+
+    def __init__(self, transport: ScopedRelayTransport, session_id: str,
+                 bindings: tuple, policy: RelayPolicy, clock):
+        self.transport = transport
+        self.session_id = session_id
+        self.bindings = bindings
+        self.policy = policy
+        self.clock = clock
+        self.started_at = clock()
+        self.expires_at = min(b.expires_at for b in bindings)
+        tabs = tuple(TabIdentity(str(b.tab_id), b.binding_id) for b in bindings)
+        rules = SessionRules(session_id, tabs, policy.max_messages,
+                             policy.max_per_minute, self.expires_at)
+        self.core = Coordinator.start(rules, owner_armed=True, now=self.started_at)
+        self.cursors = [0, 0]
+        self.active = True
+        self.status_reason = "armed"
+
+    @classmethod
+    def start(cls, transport: ScopedRelayTransport, session_id: str,
+              targets: tuple[ConversationTarget, ConversationTarget],
+              policy: RelayPolicy, *, owner_armed: bool, clock=time.time) -> "OwnerScopedRelay":
+        if owner_armed is not True:
+            raise PermissionError("explicit fixture arming requires literal True")
+        if (type(session_id) is not str or not session_id or len(session_id) > 128
+                or type(policy) is not RelayPolicy or not callable(clock)):
+            raise ValueError("invalid session, policy, or clock")
+        try:
+            inflight = transport.recover_inflight(session_id)
+        except Exception as exc:
+            transport.stop(session_id, "restart_state_unknown")
+            raise PermissionError("cannot establish restart/send state") from exc
+        if type(inflight) is not list or any(type(item) is not str or not item for item in inflight):
+            transport.stop(session_id, "restart_state_unknown")
+            raise PermissionError("transport did not provide a valid in-flight attempt inventory")
+        if inflight:
+            transport.stop(session_id, "restart_reconciliation_required")
+            raise PermissionError("in-flight sends require read-only reconciliation before a new session")
+        try:
+            initial_status = transport.status(session_id)
+        except Exception as exc:
+            transport.stop(session_id, "session_state_unknown")
+            raise PermissionError("cannot establish initial session state") from exc
+        if not isinstance(initial_status, dict) or initial_status.get("state") != "UNBOUND":
+            raise PermissionError("session is not unbound; explicit fresh-session setup is required")
+        if type(targets) is not tuple or len(targets) != 2:
+            raise ValueError("exactly two explicitly designated conversation targets are required")
+        if targets[0].tab_id == targets[1].tab_id or targets[0].conversation_key == targets[1].conversation_key:
+            raise ValueError("two distinct tabs and conversations are required")
+        now = clock()
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise ValueError("invalid session clock")
+        if any(type(t.tab_id) is not int or t.tab_id < 0 or not isinstance(t.origin, str)
+               or not t.origin or not isinstance(t.conversation_key, str) or not t.conversation_key
+               for t in targets):
+            raise ValueError("target identity must be explicit and well-formed")
+        bindings = []
+        for target in targets:
+            try:
+                outcome = transport.designate(
+                    session_id, target.tab_id, expected_origin=target.origin,
+                    expected_conversation_key=target.conversation_key,
+                    ttl_seconds=policy.ttl_seconds,
+                )
+            except Exception as exc:
+                transport.stop(session_id, "designation_outcome_unknown")
+                raise PermissionError("transport designation outcome is unknown") from exc
+            binding = getattr(outcome, "binding", None)
+            if (getattr(outcome, "ok", False) is not True or binding is None
+                    or binding.session_id != session_id or binding.tab_id != target.tab_id
+                    or binding.origin != target.origin
+                    or binding.conversation_key != target.conversation_key
+                    or not isinstance(binding.binding_id, str) or not binding.binding_id
+                    or type(binding.expires_at) not in (int, float)
+                    or not math.isfinite(binding.expires_at) or binding.expires_at <= now
+                    or binding.expires_at > now + policy.ttl_seconds + 1):
+                transport.stop(session_id, "binding_invalid")
+                raise PermissionError("transport did not confirm exact scoped binding")
+            bindings.append(binding)
+        if bindings[0].binding_id == bindings[1].binding_id:
+            transport.stop(session_id, "binding_collision")
+            raise PermissionError("transport returned duplicate binding identities")
+        try:
+            relay = cls(transport, session_id, tuple(bindings), policy, clock)
+        except Exception as exc:
+            transport.stop(session_id, "session_initialization_failed")
+            raise PermissionError("cannot safely initialize session") from exc
+        if not relay._transport_state_ready():
+            relay.stop("transport_not_armed")
+            raise PermissionError("transport status does not confirm both immutable bindings")
+        # Baseline existing conversation history. Never replay old messages.
+        for index, binding in enumerate(relay.bindings):
+            cursor = 0
+            for _ in range(policy.max_read_pages):
+                try:
+                    page = transport.read(binding, after_node_id=cursor)
+                except Exception as exc:
+                    relay.stop("bootstrap_read_outcome_unknown")
+                    raise PermissionError("cannot establish baseline read state") from exc
+                if getattr(page, "ok", False) is not True:
+                    relay.stop("bootstrap_read_failed")
+                    raise PermissionError("cannot establish a complete read baseline")
+                messages = getattr(page, "messages", None)
+                next_cursor = getattr(page, "next_cursor", None)
+                if not isinstance(messages, tuple) or type(next_cursor) is not int or next_cursor < cursor:
+                    relay.stop("bootstrap_schema_invalid")
+                    raise PermissionError("invalid transport read contract")
+                prior_id = cursor
+                for row in messages:
+                    if (not relay._valid_row(row, allow_incomplete=False)
+                            or row["node_id"] <= prior_id):
+                        relay.stop("bootstrap_metadata_unverified")
+                        raise PermissionError("read adapter lacks verified complete message metadata")
+                    prior_id = row["node_id"]
+                if messages and next_cursor != prior_id:
+                    relay.stop("bootstrap_cursor_invalid")
+                    raise PermissionError("read cursor does not match last stable message ID")
+                cursor = next_cursor
+                if not messages:
+                    break
+            else:
+                relay.stop("bootstrap_page_cap")
+                raise PermissionError("history baseline exceeded bounded pagination")
+            relay.cursors[index] = cursor
+        return relay
+
+    def stop(self, reason: str = "owner_stop") -> None:
+        if self.active:
+            self.active = False
+            self.status_reason = reason
+            self.core.stop()
+        self.transport.stop(self.session_id, reason)
+
+    def status(self) -> dict:
+        """Visible privacy-safe status; never returns conversation text."""
+        try:
+            remote = self.transport.status(self.session_id)
+        except Exception:
+            remote = {}
+        now = self.clock()
+        valid_clock = type(now) in (int, float) and math.isfinite(now)
+        expired = valid_clock and now >= self.expires_at
+        live = self.active and isinstance(remote, dict) and self._transport_state_ready() and valid_clock and not expired
+        if live:
+            reason = self.status_reason
+        elif expired:
+            reason = "session_expired"
+        elif not self.active:
+            reason = self.status_reason
+        elif isinstance(remote, dict):
+            remote_state = remote.get("state")
+            reason = remote.get("reason", str(remote_state).lower() if remote_state else "transport_not_armed")
+        else:
+            reason = "transport_status_unavailable"
+        return {
+            "session_id": self.session_id,
+            "state": "ARMED" if live else ("EXPIRED" if expired else "STOPPED"),
+            "reason": reason,
+            "expires_at": self.expires_at,
+            "processed_messages": self.core.count,
+            "pending_proposals": sum(1 for key in self.core.proposals if key not in self.core.sent),
+            "semantic_judgment_available": False,
+        }
+
+    def _valid_row(self, row, *, allow_incomplete: bool) -> bool:
+        if not isinstance(row, dict):
+            return False
+        # This is the required O/Z contract. #222's current fake row does not
+        # provide complete/identity_stable/role_verified/relay_echo fields.
+        if (type(row.get("node_id")) is not int or row["node_id"] < 1
+                or type(row.get("text")) is not str
+                or type(row.get("role")) is not str or row["role"] not in {"assistant", "own"}
+                or row.get("role_verified") is not True
+                or row.get("identity_stable") is not True
+                or type(row.get("complete")) is not bool
+                or type(row.get("truncated")) is not bool
+                or type(row.get("relay_echo")) is not bool):
+            return False
+        if row["truncated"] or len(row["text"]) > self.policy.max_message_chars:
+            return False
+        return allow_incomplete or row["complete"]
+
+    def _transport_state_ready(self) -> bool:
+        try:
+            status = self.transport.status(self.session_id)
+        except Exception:
+            return False
+        if (not isinstance(status, dict) or status.get("session_id") != self.session_id
+                or status.get("state") != "ARMED"):
+            return False
+        if status.get("binding_count") != 2:
+            return False
+        expected = {(b.tab_id, b.conversation_key) for b in self.bindings}
+        actual = {(row.get("tab_id"), row.get("conversation_key"))
+                  for row in status.get("bindings", ()) if isinstance(row, dict)}
+        return actual == expected
+
+    def poll_once(self) -> RelayTick:
+        if not self.active:
+            return RelayTick("stopped", detail=self.status_reason)
+        now = self.clock()
+        if type(now) not in (int, float) or not math.isfinite(now) or now < self.core.last_clock:
+            self.stop("invalid_clock")
+            return RelayTick("paused", detail="invalid_clock")
+        if now >= self.expires_at:
+            self.stop("expired")
+            return RelayTick("expired")
+        if not self._transport_state_ready():
+            self.stop("transport_not_armed")
+            return RelayTick("paused", detail="transport_not_armed")
+        processed = 0
+        for source_index, binding in enumerate(self.bindings):
+            cursor = self.cursors[source_index]
+            for _ in range(self.policy.max_read_pages):
+                try:
+                    page = self.transport.read(binding, after_node_id=cursor)
+                except Exception:
+                    self.stop("read_outcome_unknown")
+                    return RelayTick("paused", processed, "read_outcome_unknown")
+                if getattr(page, "ok", False) is not True:
+                    self.stop("read_failed")
+                    return RelayTick("paused", processed, "read_failed")
+                rows, next_cursor = getattr(page, "messages", None), getattr(page, "next_cursor", None)
+                if not isinstance(rows, tuple) or type(next_cursor) is not int or next_cursor < cursor:
+                    self.stop("read_schema_invalid")
+                    return RelayTick("paused", processed, "read_schema_invalid")
+                if not rows:
+                    if next_cursor != cursor:
+                        self.stop("cursor_without_rows")
+                        return RelayTick("paused", processed, "cursor_without_rows")
+                    break
+                row_ids = [row.get("node_id") if isinstance(row, dict) else None for row in rows]
+                if (any(type(node_id) is not int for node_id in row_ids)
+                        or row_ids != sorted(row_ids) or next_cursor != row_ids[-1]
+                        or row_ids[0] <= cursor):
+                    self.stop("cursor_or_identity_invalid")
+                    return RelayTick("paused", processed, "cursor_or_identity_invalid")
+                for row in rows:
+                    if not self._valid_row(row, allow_incomplete=True):
+                        self.stop("untrusted_or_truncated_message")
+                        return RelayTick("paused", processed, "untrusted_or_truncated_message")
+                    if row["node_id"] <= cursor:
+                        self.stop("nonmonotonic_message_id")
+                        return RelayTick("paused", processed, "nonmonotonic_message_id")
+                    if not row["complete"]:
+                        # Keep cursor before this row so the next read can observe
+                        # its completed version; never dispatch partial content.
+                        self.cursors[source_index] = cursor
+                        return RelayTick("waiting", processed, "source_streaming")
+                    observation_now = self.clock()
+                    if (type(observation_now) not in (int, float) or not math.isfinite(observation_now)
+                            or observation_now < self.core.last_clock):
+                        self.stop("invalid_clock")
+                        return RelayTick("paused", processed, "invalid_clock")
+                    observed = Observation(
+                        tab=self.core.rules.tabs[source_index], text=row["text"],
+                        observed_at=observation_now, message_id=str(row["node_id"]),
+                        speaker="assistant" if row["role"] == "assistant" else "owner",
+                        complete=True, state="ready", relay_echo=row["relay_echo"],
+                        metadata_verified=True, identity_stable=True,
+                    )
+                    decision = self.core.observe(observed, now=observation_now)
+                    cursor = row["node_id"]
+                    self.cursors[source_index] = cursor
+                    if decision.status == "paused":
+                        self.stop(decision.pause.value if decision.pause else "judgment_pause")
+                        return RelayTick("paused", processed, self.status_reason)
+                    processed += 1
+                    if decision.status != "relay-ready":
+                        continue  # owner messages and exact echoes are non-routing data
+                    relay = decision.relay
+                    if len(relay.text) > self.policy.max_message_chars:
+                        self.stop("message_cap")
+                        return RelayTick("paused", processed, "message_cap")
+                    too_long = len(relay.text) > 2000
+                    if too_long and not self.policy.allow_continuations:
+                        self.stop("continuation_protocol_missing")
+                        return RelayTick("paused", processed, "continuation_protocol_missing")
+                    destination_index = 1 - source_index
+                    attempt_id = relay.proposal_id
+                    if not self._transport_state_ready():
+                        self.stop("transport_changed_before_send")
+                        return RelayTick("paused", processed, "transport_changed_before_send")
+                    if not self.core.claim_send(relay, now=self.clock(), state="ready"):
+                        self.stop("claim_refused")
+                        return RelayTick("paused", processed, "claim_refused")
+                    try:
+                        outcome = self.transport.send(
+                            self.bindings[destination_index], relay.text,
+                            attempt_id=attempt_id,
+                            deadline_seconds=self.policy.send_deadline_seconds,
+                            portion_consent=bool(too_long and self.policy.allow_continuations),
+                        )
+                    except Exception:
+                        self.core.fail_claim(relay)
+                        self.stop("send_outcome_unknown")
+                        return RelayTick("paused", processed, "send_outcome_unknown")
+                    state = getattr(getattr(outcome, "state", None), "value", None)
+                    if getattr(outcome, "attempt_id", None) != attempt_id:
+                        self.core.fail_claim(relay)
+                        self.stop("send_receipt_identity_mismatch")
+                        return RelayTick("paused", processed, "send_receipt_identity_mismatch")
+                    if state != "confirmed":
+                        if state == "uncertain":
+                            self.core.send_result(relay, confirmed=False, now=now)
+                        else:
+                            self.core.fail_claim(relay)
+                            self.stop("send_not_confirmed")
+                        if self.active:
+                            self.stop("send_not_confirmed")
+                        return RelayTick("paused", processed, "send_not_confirmed")
+                    total = getattr(outcome, "parts_total", 1)
+                    confirmed = getattr(outcome, "parts_confirmed", total)
+                    if type(total) is not int or type(confirmed) is not int or confirmed != total:
+                        self.core.fail_claim(relay)
+                        self.stop("partial_batch_not_complete")
+                        return RelayTick("paused", processed, "partial_batch_not_complete")
+                    confirmed_at = self.clock()
+                    if (type(confirmed_at) not in (int, float) or not math.isfinite(confirmed_at)
+                            or confirmed_at >= self.expires_at or not self._transport_state_ready()):
+                        self.core.fail_claim(relay)
+                        self.stop("confirmation_state_changed")
+                        return RelayTick("paused", processed, "confirmation_state_changed")
+                    receipt = self.core.send_result(relay, confirmed=True, now=confirmed_at)
+                    if receipt.status != "sent":
+                        self.stop("confirmation_rejected")
+                        return RelayTick("paused", processed, "confirmation_rejected")
+                # A short page may still be followed by more rows; request next page
+                # until empty, but all cursors advance only over validated rows.
+            else:
+                self.stop("read_page_cap")
+                return RelayTick("paused", processed, "read_page_cap")
+        return RelayTick("processed" if processed else "idle", processed)

@@ -81,14 +81,16 @@ It never attaches adapters to the legacy Kitty mount or the owner's daily termin
 `core.py` coordinator section is a deterministic, local fixture-only policy core. It requires `owner_armed is True` for fixture session start and binds
 exactly two immutable opaque tab identities to expiring session rules. This
 Python boolean is a test precondition, not owner-seat authentication. Incoming
-text is treated as untrusted data and cannot mutate those rules,
-select a destination, authorize costs, or cause unrelated actions. The core only
-returns an explicit relay proposal, and `FakeTransport` is a test double, not a
-browser or network integration. State changes, ambiguous identity, prompts,
-unknown tabs, caps, and uncertain sends fail closed. A send is claimed once
-before transport; an unconfirmed result is never retried. Restart is always
-paused pending explicit reconciliation. In-memory records contain event names
-and truncated content hashes only, not message content.
+text is untrusted data and cannot mutate policy, select a destination, authorize
+costs, or cause unrelated actions. `OwnerScopedRelay.start()` explicitly calls
+`designate()` for two targets and establishes bounded read cursors without
+replaying history; `poll_once()` relays only complete, verified assistant rows
+to the other bound tab. `status()` exposes metadata only and `stop()` is
+session-wide. Routing/judgment is deterministic forwarding only; there is no
+semantic model judgment. The transport is injected and no production adapter,
+CLI, browser, or network integration ships here. Ambiguous identity, incomplete
+metadata, stale state, caps, expiry, and uncertain sends fail closed. In-memory
+records contain event names and truncated hashes only, not message text.
 
 [TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
 text is never semantically classified to grant or deny authority; `Please review
@@ -108,6 +110,39 @@ batch and nothing advances or retries. This is not proof of live adapter
 metadata integrity, real composer/readback, durable recovery, browser behavior,
 laptop controls, or unattended operation. There is no live adapter, cost-bearing
 integration, or external action path.
+
+### O-owned end-to-end orchestration contract (#225/#226)
+
+`OwnerScopedRelay` and `ScopedRelayTransport` live in the O-owned `core.py`.
+Inject a transport; explicitly arm with literal `owner_armed=True`; designate
+exactly two distinct tab/conversation targets; the session baselines existing
+history and only processes messages arriving after start. Each read row must
+include stable integer `node_id`, `role` (`assistant` or `own`), `role_verified`,
+`identity_stable`, boolean `complete`, `truncated`, and `relay_echo`. Missing
+or malformed fields fail closed. Incomplete rows hold the cursor until a later
+complete read; they are never relayed. Own messages/echoes advance the cursor
+as data and cannot trigger a loop. Transport status, binding count and identities
+are checked before each poll and send; send receipt attempt ID and full batch
+completion are required before confirmation. Restart with any recovered
+in-flight attempt pauses for reconciliation.
+
+`RelayPolicy` supports bounded time, turn/rate/message/page limits. A message
+within 2,000 characters is sent as one full message. Longer content stops by
+default; separate portions are allowed only with explicit owner configuration
+of both `allow_continuations=True` and a nonempty receiver-protocol ID, then the
+transport must confirm every ordered portion. The identifier is a declaration,
+not proof that a receiving AI follows it. No semantic/model judgment or
+unbounded free-form policy execution is implemented; unsupported judgment
+must be handled outside this fixture and is not silently guessed.
+
+The current #222 Z mock's `ReadOutcome` rows do not carry the O-required
+completion/provenance fields, so this orchestrator refuses that adapter shape
+at bootstrap/read. Contract alignment with Z #223 is a required follow-up;
+this PR builds and tests independently against an O-local faithful fake and
+includes a regression proving missing Z fields do not cause dispatch. This is
+a protocol mismatch/handoff, not a reason to infer real page semantics. No
+actual Arena/browser integration, owner seat proof, live model judgment, or
+laptop pilot was performed.
 
 ### IF-6 observation boundary
 
