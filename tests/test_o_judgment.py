@@ -9,7 +9,7 @@ authentication.
 import hashlib
 
 import pytest
-from test_o_orchestrator import Clock, FakeScopedTransport, z_world
+from test_o_orchestrator import Clock, FakeScopedTransport, SendOutcome, SendState, z_world
 
 from assistant.hands.core import (
     BoundedInstructionJudge,
@@ -340,7 +340,9 @@ def test_multi_turn_bounded_judgment_both_directions():
 def test_status_reports_judgment_metadata_without_content():
     _, transport, app, ins = world(engine=BoundedInstructionJudge())
     status = app.status()
-    assert status["judgment_mode"] is True
+    assert status["judgment_mode"] == "fixture-lexical"
+    assert status["semantic_judgment_available"] is False
+    assert status["semantic_judgment_status"] == "unavailable-fixture-lexical"
     assert status["judgment_engine_available"] is True
     assert status["owner_instructions_id"] == "owner-build-project"
     assert status["owner_instructions_sha256"] == ins.digest
@@ -351,11 +353,35 @@ def test_status_reports_judgment_metadata_without_content():
     assert "secret-bearing progress" not in repr(app.status())
 
 
-def test_semantic_flag_only_when_trusted_setup_requires_it():
+def test_semantic_requirement_never_arms_in_fixture_build():
+    # Neither the known lexical judge nor an arbitrary injected engine may
+    # arm a semantic-required session or claim semantic availability: this
+    # build has no verified semantic component / trusted owner setup.
+    from assistant.hands.core import ConversationTarget
+    for engine in (BoundedInstructionJudge(),
+                   ScriptedJudge(lambda ctx: JudgmentDecision("relay"))):
+        clock = Clock()
+        transport = FakeScopedTransport(clock)
+        transport.add_page(11, "conv-a")
+        transport.add_page(22, "conv-b")
+        targets = (ConversationTarget(11, "https://arena.ai", "conv-a"),
+                   ConversationTarget(22, "https://arena.ai", "conv-b"))
+        policy = RelayPolicy(60, require_semantic_judgment=True,
+                             owner_instructions=bundle(),
+                             judgment_engine=engine)
+        with pytest.raises(PermissionError, match="semantic judgment component unavailable"):
+            OwnerScopedRelay.start(transport, "semantic-refused", targets, policy,
+                                   owner_armed=True, clock=clock)
+        assert transport.bindings == {}
+    # Non-semantic-required injected engines arm only as visibly unverified.
     judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
-    _, _, app, _ = world(engine=judge, policy_kw={"require_semantic_judgment": True})
-    assert app.status()["semantic_judgment_available"] is True
+    _, _, app, _ = world(engine=judge)
+    status = app.status()
+    assert status["judgment_mode"] == "injected-engine-unverified"
+    assert status["semantic_judgment_available"] is False
+    assert status["semantic_judgment_status"] == "injected-unverified"
     _, _, legacy, _ = world(engine=BoundedInstructionJudge())
+    assert legacy.status()["judgment_mode"] == "fixture-lexical"
     assert legacy.status()["semantic_judgment_available"] is False
 
 
@@ -461,6 +487,81 @@ def test_owner_instructions_from_dict_is_strict_setup_boundary():
     ):
         with pytest.raises(ValueError):
             OwnerInstructions.from_dict(bad)
+
+
+@pytest.mark.parametrize("text", [
+    "Build update: Can you pick between A and B?",
+    "Build green — could you decide which option to use?",
+    "Tests pass. Would you prefer option A or B?",
+    "Build done. What should I do next?",
+    "Build update: pick one, A or B?",
+])
+def test_bounded_judge_holds_paraphrased_owner_questions(text):
+    # Review reproduction: lexical relay terms must not override
+    # paraphrased decision asks directed at the owner/you.
+    _, transport, app, _ = world(engine=BoundedInstructionJudge(),
+                                 clauses=BUILD_CLAUSES[:1])
+    transport.append(11, role="assistant", text=text)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "owner_input_required")
+    assert not transport.sent_portions
+
+
+def test_from_dict_optional_clauses_and_terms_defaults():
+    bare = OwnerInstructions.from_dict(
+        {"instruction_id": "test", "text": "do the work"})
+    assert bare.clauses == ()
+    tuple_form = OwnerInstructions.from_dict({
+        "instruction_id": "tuple-form", "text": "hold everything",
+        "clauses": ({"source_conversation_key": "conv-a",
+                     "condition": "always", "action": "hold"},),
+    })
+    assert tuple_form.clauses[0].terms == ()
+    list_form = OwnerInstructions.from_dict({
+        "instruction_id": "list-form", "text": "relay build",
+        "clauses": [{"source_conversation_key": "conv-a",
+                     "condition": "always", "action": "hold", "terms": []}],
+    })
+    assert list_form.clauses[0].terms == ()
+
+
+def test_over_capacity_refused_without_verified_continuation_evidence():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    transport.append(11, role="assistant", text="Build " + "x" * 5000)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
+def test_invalid_single_draft_capacity_refuses_sends():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(engine=judge)
+    transport.single_draft_max_chars = "2000"
+    transport.append(11, role="assistant", text="Build passed")
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == (
+        "paused", "single_draft_capacity_unverified")
+    assert not transport.sent_portions
+
+
+def test_single_draft_evidence_mismatch_holds():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(engine=judge)
+
+    def fake_send(binding, text, attempt_id, deadline_seconds, portion_consent):
+        assert portion_consent is False
+        return SendOutcome(SendState.CONFIRMED, "readback_confirmed",
+                           attempt_id, parts_total=3, parts_confirmed=3)
+
+    transport.send = fake_send
+    transport.append(11, role="assistant", text="Build passed")
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == (
+        "paused", "single_draft_evidence_invalid")
 
 
 def test_oversized_source_message_id_holds_instead_of_crashing_poll():

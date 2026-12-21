@@ -570,6 +570,23 @@ from typing import Protocol
 
 
 class ScopedRelayTransport(Protocol):
+    """Shared coordinator/transport evidence interface.
+
+    Beyond the methods below, a transport may advertise two evidence
+    attributes the coordinator checks before any send:
+
+    - ``single_draft_max_chars`` (int): largest logical message the
+      transport can compose and send as ONE verified draft. Absent means
+      the shared default of 2000 (one Z portion); an invalid value means
+      no single-draft send is trusted at all.
+    - ``continuation_verified`` (literal ``True`` only): the transport's
+      verified evidence that multi-portion sends follow an explicit
+      receiver continuation protocol on the real target. Absent/False
+      (the shipped Z transport today) means over-capacity messages are
+      refused rather than portioned. Setting this flag is a transport-side
+      evidence claim a future reviewed pilot must earn; the coordinator
+      only honors the claim, it cannot mint it.
+    """
     def designate(self, session_id: str, tab_id: int, *, expected_origin: str,
                   expected_conversation_key: str, ttl_seconds: float): ...
     def read(self, binding, after_node_id: int = 0): ...
@@ -702,8 +719,8 @@ class OwnerInstructions:
         if "instruction_id" not in data or "text" not in data:
             raise ValueError("owner instructions require instruction_id and text")
         raw_clauses = data.get("clauses", ())
-        if type(raw_clauses) is not list or len(raw_clauses) > 64:
-            raise ValueError("instruction clauses must be a bounded list")
+        if type(raw_clauses) not in (list, tuple) or len(raw_clauses) > 64:
+            raise ValueError("instruction clauses must be a bounded list or tuple")
         clauses = []
         for raw in raw_clauses:
             if type(raw) is not dict or set(raw) - {
@@ -713,8 +730,8 @@ class OwnerInstructions:
             if set(raw) - required - {"terms"} or required - set(raw):
                 raise ValueError("instruction clause is missing required keys")
             terms = raw.get("terms", ())
-            if type(terms) is not list:
-                raise ValueError("instruction clause terms must be a list")
+            if type(terms) not in (list, tuple):
+                raise ValueError("instruction clause terms must be a list or tuple")
             clauses.append(InstructionClause(
                 raw["source_conversation_key"], raw["condition"], raw["action"],
                 tuple(terms)))
@@ -783,8 +800,11 @@ class JudgmentEngine(Protocol):
     a :class:`JudgmentDecision`. Their *output* is treated as untrusted by
     the coordinator: destination and text are never taken from it. The
     coordinator cannot verify that an implementation is genuinely a
-    semantic model; that assertion belongs to the trusted setup path
-    (``require_semantic_judgment=True``), never to peer text.
+    semantic model, so it never reports semantic availability from a flag
+    or an engine's self-description: ``require_semantic_judgment=True``
+    sessions refuse to arm in this build (no verified semantic component
+    or trusted owner setup is wired here), and injected engines are
+    reported as unverified fixture/setup state.
     """
     def decide(self, context: JudgmentContext) -> JudgmentDecision: ...
 
@@ -797,8 +817,16 @@ _OWNER_INPUT_PATTERNS = tuple(re.compile(p, re.IGNORECASE | re.DOTALL) for p in 
     r"\bwaiting for (your|the owner'?s) (decision|approval|confirmation|reply)\b",
     r"\bneed(?:s|ed)? (your|the owner'?s) (decision|approval|input|confirmation)\b",
     r"\byour (decision|approval|input|confirmation) (is|would be) (needed|required)\b",
-    r"\bwhich (option|one|approach|database|framework|library|tool)\b.{0,80}\b(should|would you|do you prefer)\b",
+    r"\bwhich (option|one|approach|database|framework|library|tool)\b.{0,80}\b(should|would you|do you (prefer|want))\b",
     r"\bshould i (use|choose|pick|buy|pay|send|delete|deploy)\b",
+    # Paraphrased second-person decision asks ("Can you pick between A
+    # and B?"). Deny-only: a hit holds; a miss defers to the judge and
+    # never proves owner input is unneeded (see BoundedInstructionJudge).
+    r"\b(can|could|would|will|should) you (pick|choose|decide|confirm|approve|prefer|tell)\b",
+    r"\bdo you (prefer|want|approve|confirm|pick|choose)\b",
+    r"\bwhat should (i|we)\b",
+    r"\b(pick|choose|decide) (one|between|which)\b",
+    r"\b(let|tell) me (which|what|whether)\b",
 ))
 _SENSITIVE_PATTERNS = tuple(re.compile(p, re.IGNORECASE | re.DOTALL) for p in (
     rf"\b(send|share|give|provide|enter|paste|reveal)\b.{{0,80}}\b(?:{_SENSITIVE_NOUNS})\b",
@@ -822,9 +850,13 @@ def _requests_sensitive(text: str) -> bool:
 class BoundedInstructionJudge:
     """Deterministic lexical evaluator for owner instruction clauses.
 
-    This is NOT semantic/model judgment: clauses match owner terms as
-    substrings, so paraphrases can miss and a peer can spoof a relay term
-    (relay still goes only to the other designated tab, under all caps).
+    This is NOT semantic/model judgment and is fixture-only: clauses match
+    owner terms as substrings, so paraphrases can miss and a peer can
+    spoof a relay term (relay still goes only to the other designated tab,
+    under all caps). Lexical matching also cannot prove owner input is not
+    needed — deny-only backstops hold known owner-question shapes, but
+    this judge must never be presented as sufficient autonomous judgment,
+    and sessions are labeled ``fixture-lexical`` in status.
     The most restrictive matched action wins (stop > hold > relay) and
     no match is an ambiguous hold. For semantic judgment, inject a real
     :class:`JudgmentEngine` from the trusted setup path instead.
@@ -963,10 +995,21 @@ class OwnerScopedRelay:
         self.policy = policy
         self.clock = clock
         self.judgment_engine_available = policy.judgment_engine is not None
-        # Only the trusted setup path asserts an engine is semantic; the
-        # coordinator cannot verify model behavior from inside the process.
-        self.semantic_judgment_available = bool(
-            self.judgment_engine_available and policy.require_semantic_judgment)
+        # Honest fixture labeling: the coordinator has no verified semantic
+        # component or trusted owner-seat setup in this build, so semantic
+        # availability is never inferred from a flag or engine assertion.
+        # The shipped lexical judge is visibly fixture-only; any other
+        # injected engine is reported as unverified setup state.
+        self.semantic_judgment_available = False
+        if policy.judgment_engine is None:
+            self.judgment_mode = "legacy-deterministic"
+            self.semantic_judgment_status = "unavailable"
+        elif isinstance(policy.judgment_engine, BoundedInstructionJudge):
+            self.judgment_mode = "fixture-lexical"
+            self.semantic_judgment_status = "unavailable-fixture-lexical"
+        else:
+            self.judgment_mode = "injected-engine-unverified"
+            self.semantic_judgment_status = "injected-unverified"
         self.started_at = clock()
         self.expires_at = min(b.expires_at for b in bindings)
         tabs = tuple(TabIdentity(str(b.tab_id), b.binding_id) for b in bindings)
@@ -986,8 +1029,14 @@ class OwnerScopedRelay:
         if (type(session_id) is not str or not session_id or len(session_id) > 128
                 or type(policy) is not RelayPolicy or not callable(clock)):
             raise ValueError("invalid session, policy, or clock")
-        if policy.require_semantic_judgment and policy.judgment_engine is None:
-            raise PermissionError("semantic judgment component unavailable; session not armed")
+        if policy.require_semantic_judgment:
+            if isinstance(policy.judgment_engine, BoundedInstructionJudge):
+                raise PermissionError(
+                    "semantic judgment component unavailable: fixture lexical "
+                    "judge is not semantic; session not armed")
+            raise PermissionError(
+                "semantic judgment component unavailable; session not armed "
+                "(no verified semantic component or trusted owner setup in this build)")
         if policy.require_judgment and policy.judgment_engine is None:
             raise PermissionError("judgment component unavailable; session not armed")
         try:
@@ -1132,8 +1181,9 @@ class OwnerScopedRelay:
             "processed_messages": self.core.count,
             "pending_proposals": sum(1 for key in self.core.proposals if key not in self.core.sent),
             "semantic_judgment_available": self.semantic_judgment_available,
+            "semantic_judgment_status": self.semantic_judgment_status,
             "judgment_engine_available": self.judgment_engine_available,
-            "judgment_mode": self.judgment_engine_available,
+            "judgment_mode": self.judgment_mode,
             "owner_instructions_id": (self.policy.owner_instructions.instruction_id
                                      if self.policy.owner_instructions else None),
             "owner_instructions_sha256": (self.policy.owner_instructions.digest
@@ -1178,6 +1228,20 @@ class OwnerScopedRelay:
         actual = {(row.get("tab_id"), row.get("conversation_key"))
                   for row in status.get("bindings", ()) if isinstance(row, dict)}
         return actual == expected
+
+    def _single_draft_capacity(self) -> int:
+        """Verified one-draft capacity evidence from the transport.
+
+        Absent attribute = shared default 2000 chars (one Z portion).
+        A present-but-invalid value trusts no single-draft send (0).
+        """
+        capacity = getattr(self.transport, "single_draft_max_chars", 2000)
+        if type(capacity) is not int or not 1 <= capacity <= 200_000:
+            return 0
+        return capacity
+
+    def _continuation_verified(self) -> bool:
+        return getattr(self.transport, "continuation_verified", False) is True
 
     def _exact_owner_action(self, source_index: int, text: str) -> str | None:
         """Exact owner rules only; input text is compared as opaque bytes."""
@@ -1373,10 +1437,21 @@ class OwnerScopedRelay:
                     if len(relay.text) > self.policy.max_message_chars:
                         self.stop("message_cap")
                         return RelayTick("paused", processed, "message_cap")
-                    too_long = len(relay.text) > 2000
-                    if too_long and not self.policy.allow_continuations:
+                    # Prefer ONE verified draft. Over-capacity text is
+                    # never truncated; multi-portion sends additionally
+                    # require owner continuation consent AND the
+                    # transport's verified-continuation evidence flag.
+                    capacity = self._single_draft_capacity()
+                    if capacity == 0:
+                        self.stop("single_draft_capacity_unverified")
+                        return RelayTick("paused", processed, "single_draft_capacity_unverified")
+                    multi_portion = len(relay.text) > capacity
+                    if multi_portion and not self.policy.allow_continuations:
                         self.stop("continuation_protocol_missing")
                         return RelayTick("paused", processed, "continuation_protocol_missing")
+                    if multi_portion and not self._continuation_verified():
+                        self.stop("continuation_unverified")
+                        return RelayTick("paused", processed, "continuation_unverified")
                     destination_index = 1 - source_index
                     attempt_id = relay.proposal_id
                     if not self._transport_state_ready():
@@ -1390,7 +1465,7 @@ class OwnerScopedRelay:
                             self.bindings[destination_index], relay.text,
                             attempt_id=attempt_id,
                             deadline_seconds=self.policy.send_deadline_seconds,
-                            portion_consent=bool(too_long and self.policy.allow_continuations),
+                            portion_consent=multi_portion,
                         )
                     except Exception:
                         self.core.fail_claim(relay)
@@ -1416,6 +1491,12 @@ class OwnerScopedRelay:
                         self.core.fail_claim(relay)
                         self.stop("partial_batch_not_complete")
                         return RelayTick("paused", processed, "partial_batch_not_complete")
+                    if not multi_portion and total != 1:
+                        # One-draft evidence mismatch: the transport did
+                        # not prove a single verified draft send.
+                        self.core.fail_claim(relay)
+                        self.stop("single_draft_evidence_invalid")
+                        return RelayTick("paused", processed, "single_draft_evidence_invalid")
                     confirmed_at = self.clock()
                     if (type(confirmed_at) not in (int, float) or not math.isfinite(confirmed_at)
                             or confirmed_at >= self.expires_at or not self._transport_state_ready()):

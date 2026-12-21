@@ -323,6 +323,7 @@ def test_owner_authorized_continuation_protocol_preserves_long_message_exactly()
                          continuation_protocol_id="receiver-waits-for-ordered-parts-v1",
                          default_action="relay")
     _, transport, app = setup(policy=policy)
+    transport.continuation_verified = True  # fixture evidence flag (see coordinator contract)
     text = ("Māua 🚀\n" * 900) + "終わり"
     transport.append(11, role="assistant", text=text)
     assert app.poll_once().status == "processed"
@@ -337,6 +338,7 @@ def test_long_send_uncertain_part_stops_without_retry_or_next_part():
                          allow_continuations=True, continuation_protocol_id="receiver-v1",
                          default_action="relay")
     _, transport, app = setup(policy=policy)
+    transport.continuation_verified = True  # fixture evidence flag (see coordinator contract)
     transport.fail_send = 2
     text = "x" * 5000
     transport.append(11, role="assistant", text=text)
@@ -538,11 +540,28 @@ def test_combined_z_transport_wrong_conversation_stop_expiry_and_uncertain():
     assert transport.status("o-z-combined")["state"] == "STOPPED"
 
 
+def test_combined_z_transport_refuses_long_message_without_verified_continuation():
+    # Shipped Z transport exposes no continuation_verified evidence, so
+    # over-capacity text refuses (never truncated, never portioned) even
+    # with owner continuation consent + protocol id.
+    policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
+                         default_action="relay", allow_continuations=True,
+                         continuation_protocol_id="receiver-ordered-parts-v1")
+    _, _, page_a, page_b, transport, app = z_world(policy)
+    assert getattr(transport, "continuation_verified", False) is not True
+    text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
+    page_a.seed("assistant", text)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert page_b.click_count == 0
+
+
 def test_combined_z_transport_preserves_long_unicode_with_owner_continuation():
     policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
                          default_action="relay", allow_continuations=True,
                          continuation_protocol_id="receiver-ordered-parts-v1")
-    _, _, page_a, page_b, _, app = z_world(policy)
+    _, _, page_a, page_b, transport, app = z_world(policy)
+    transport.continuation_verified = True  # evidence flag under test; Z pilot must earn it
     text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
     page_a.seed("assistant", text)
     assert app.poll_once().status == "processed"

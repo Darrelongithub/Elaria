@@ -134,3 +134,57 @@ files shows only the 4 pre-existing `core.py` findings that also exist on
   completion/readback, background-tab behavior, laptop pilot, or live
   sends follows from them. No live sends were made; PR is for review, no
   merge requested.
+
+## Review round — PR #229 feedback addressed
+
+Responding to the independent combined review (O `1c88154` + Z `270bae8`,
+PR #229 comment 7924022305). All four reproduced cases fixed in-lane:
+
+1. **Paraphrased owner questions relayed by the lexical judge.** The
+   reviewer's exact case (`Build update: Can you pick between A and B?`
+   relayed under a build relay clause) plus four paraphrase/adversarial
+   variants now hold via expanded deny-only backstops
+   (`test_bounded_judge_holds_paraphrased_owner_questions`). Lexical
+   matching is no longer presented as sufficient autonomous judgment:
+   the bounded judge is fixture-only, labeled `fixture-lexical` in
+   status, and its docstring/README state it cannot prove owner input
+   is unneeded.
+2. **Semantic availability inferred from a flag.**
+   `require_semantic_judgment=True` now always refuses to arm in this
+   build — with the shipped `BoundedInstructionJudge` (bespoke refusal)
+   and with any injected engine — because no verified semantic component
+   or trusted owner setup is wired here.
+   `semantic_judgment_available` is always `False`;
+   `semantic_judgment_status` / `judgment_mode`
+   (`legacy-deterministic` | `fixture-lexical` |
+   `injected-engine-unverified`) expose the honest state. No production
+   claim is made without actual wiring.
+3. **`from_dict` optional defaults.** Omitted `clauses` and omitted
+   clause `terms` now default correctly, and list *or* tuple containers
+   are accepted for both (`test_from_dict_optional_clauses_and_terms_defaults`
+   covers the reviewer's exact bare dict).
+4. **Long messages / continuation evidence.** Explicit shared interface
+   documented on `ScopedRelayTransport`: transport-advertised
+   `single_draft_max_chars` (default 2000; invalid → no trusted send) and
+   `continuation_verified is True`. Over-capacity text now requires
+   owner continuation consent + protocol id **and** that evidence flag,
+   is never truncated, and pauses `continuation_unverified` otherwise.
+   Single-draft receipts must prove `parts_total == 1`
+   (`single_draft_evidence_invalid`). The shipped Z transport advertises
+   neither flag, so combined tests now assert refusal with zero clicks
+   over the actual `ScopedTabTransport`, and portion preservation only
+   when the evidence flag is set on the instance. Shared final SHAs for
+   this combined run: O `core.py`
+   `5ba496311acc4583d6d43200149f3465da2c17c62422e52dd32ad86e6b8fa880`;
+   Z `transport.py`
+   `2907b7359ab7e66a2233296483a0e4ee692005cce1e8256b535a4e95cd7d764a`;
+   Z `contract.py`
+   `b3d5bd8845f948338992289f3c6b26d5f399beee9c3bd563536e95b8c5365582`
+   (Z files unmodified).
+
+Updated validation: `tests/test_o_judgment.py` → **46 passed**; O/hands
+target set → **410 passed**; Z suites (read-only) → **101 passed,
+1 skipped**. Ruff on touched files: only pre-existing main findings
+(verified identical set on the base versions). No real browser, owner
+authentication, or unattended enablement is claimed; fail-closed
+behavior on error/expiry/stop is unchanged and covered above.

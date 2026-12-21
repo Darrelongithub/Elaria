@@ -138,11 +138,14 @@ source conversation. A SHA-256 digest narrows a rule to an exact message body.
 Digest-free `hold`/`stop` rules apply conversation-wide; digest-free `relay` is
 ignored to prevent broad forwarding. The message body is opaque data and cannot
 alter policy or destination. Default action is `hold`; owner must explicitly opt
-into relay. A message within 2,000 characters is sent as one full message.
-Longer content stops by default; separate portions require explicit
-`allow_continuations=True` and a nonempty receiver-protocol ID, then every
-ordered portion must be confirmed. That ID is a declaration, not proof the
-receiver follows the continuation protocol.
+into relay. Sends prefer ONE verified draft within the transport's
+advertised `single_draft_max_chars` capacity (shared default 2,000). Longer
+content is never truncated and stops by default; separate portions require
+all of: explicit `allow_continuations=True`, a nonempty receiver-protocol
+ID, and the transport's `continuation_verified is True` evidence flag —
+the shipped Z transport sets no such flag today, so over-capacity messages
+refuse (`continuation_unverified`) until a reviewed pilot earns it. Every
+ordered portion must then be confirmed.
 
 The O tests now exercise the actual Z `ScopedTabTransport`/fake-page seam when
 `assistant.browser_link` is available, plus the O-local protocol fake. The
@@ -177,16 +180,21 @@ per-message approval. The owner supplies, at setup time only:
 
 Both must be supplied together in `RelayPolicy` (or neither, for legacy
 deterministic mode). `require_judgment=True` refuses session start before
-any tab is designated when no engine was injected;
-`require_semantic_judgment=True` likewise refuses without an engine and
-marks the session's status `semantic_judgment_available` — that flag is the
-trusted setup path's assertion about its engine, which the coordinator
-cannot verify from inside the process. `BoundedInstructionJudge` is a
-runnable deterministic reference engine over the clauses (lexical substring
-matching, most-restrictive action wins, no match = ambiguous hold). It is
-explicitly **not** semantic judgment: paraphrases can miss, and a peer can
-spoof a relay term — relay still goes only to the other designated tab
-under all caps.
+any tab is designated when no engine was injected.
+`require_semantic_judgment=True` always refuses in this build — including
+with the shipped lexical judge or any injected engine — because no
+verified semantic component or trusted owner setup is wired here;
+semantic availability is never inferred from a flag or self-description.
+Status therefore reports `semantic_judgment_available=False` always, with
+`judgment_mode` visibly one of `legacy-deterministic`,
+`fixture-lexical` (the shipped `BoundedInstructionJudge`), or
+`injected-engine-unverified`. The bounded judge is a deterministic
+reference engine over the clauses (lexical substring matching,
+most-restrictive action wins, no match = ambiguous hold), explicitly
+**not** semantic judgment and not sufficient for autonomous judgment:
+paraphrased owner questions can miss the backstops, and a peer can spoof
+a relay term — relay still goes only to the other designated tab under
+all caps.
 
 Decision precedence in `poll_once` (after all row/proposal hard gates):
 
@@ -206,16 +214,21 @@ Decision precedence in `poll_once` (after all row/proposal hard gates):
 `hold` pauses/stops the session like the exact rules do (the held message
 stays intact in its source tab; a fresh session baselines history and will
 not replay it — resolving a hold is a human decision, not a coordinator
-retry). `status()` adds content-free `judgment_mode`,
-`judgment_engine_available`, `semantic_judgment_available`, and the
-instruction id/digest only. Coordinator records hold the judgment reason
-code (truncated), never message or instruction text.
+retry). `status()` adds content-free `judgment_mode` (string above),
+`judgment_engine_available`, `semantic_judgment_available` (always false
+in this build), `semantic_judgment_status`, and the instruction id/digest
+only. Coordinator records hold the judgment reason code (truncated),
+never message or instruction text.
 
 **Z coordination:** no Z wire change is needed. Judgment sits above the
 transport: it consumes only the canonical validated rows Z already emits,
 and `send` is called with the original text and the other designated
-binding after a relay decision. Optional future Z surfacing (extension
-popup) should carry only the same content-free status fields above.
+binding after a relay decision. Long-message evidence is the shared
+interface in `ScopedRelayTransport`'s docstring (`single_draft_max_chars`,
+`continuation_verified`, one-draft `parts_total==1` receipt evidence);
+the shipped Z transport advertises neither extra flag, so it is used
+single-draft-only. Optional future Z surfacing (extension popup) should
+carry only the same content-free status fields above.
 
 **Limitations:** the engine is synchronous trusted code — there is no safe
 preemption, only a post-return clock-delta timeout; an injected engine
