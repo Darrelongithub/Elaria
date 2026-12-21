@@ -81,14 +81,16 @@ It never attaches adapters to the legacy Kitty mount or the owner's daily termin
 `core.py` coordinator section is a deterministic, local fixture-only policy core. It requires `owner_armed is True` for fixture session start and binds
 exactly two immutable opaque tab identities to expiring session rules. This
 Python boolean is a test precondition, not owner-seat authentication. Incoming
-text is treated as untrusted data and cannot mutate those rules,
-select a destination, authorize costs, or cause unrelated actions. The core only
-returns an explicit relay proposal, and `FakeTransport` is a test double, not a
-browser or network integration. State changes, ambiguous identity, prompts,
-unknown tabs, caps, and uncertain sends fail closed. A send is claimed once
-before transport; an unconfirmed result is never retried. Restart is always
-paused pending explicit reconciliation. In-memory records contain event names
-and truncated content hashes only, not message content.
+text is untrusted data and cannot mutate policy, select a destination, authorize
+costs, or cause unrelated actions. `OwnerScopedRelay.start()` explicitly calls
+`designate()` for two targets and establishes bounded read cursors without
+replaying history; `poll_once()` relays only complete, verified assistant rows
+to the other bound tab. `status()` exposes metadata only and `stop()` is
+session-wide. Routing/judgment is deterministic forwarding only; there is no
+semantic model judgment. The transport is injected and no production adapter,
+CLI, browser, or network integration ships here. Ambiguous identity, incomplete
+metadata, stale state, caps, expiry, and uncertain sends fail closed. In-memory
+records contain event names and truncated hashes only, not message text.
 
 [TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
 text is never semantically classified to grant or deny authority; `Please review
@@ -108,6 +110,44 @@ batch and nothing advances or retries. This is not proof of live adapter
 metadata integrity, real composer/readback, durable recovery, browser behavior,
 laptop controls, or unattended operation. There is no live adapter, cost-bearing
 integration, or external action path.
+
+### O-owned end-to-end orchestration contract (#225/#226)
+
+`OwnerScopedRelay` and `ScopedRelayTransport` live in the O-owned `core.py`.
+Inject a transport; explicitly arm with literal `owner_armed=True`; designate
+exactly two distinct tab/conversation targets; the session baselines existing
+history and only processes messages arriving after start. Each read row follows the canonical public schema: stable integer `node_id`,
+stable string `message_id`, `speaker` (`assistant`, `owner`, or `user`),
+`metadata_verified`, `identity_stable`, `completion_state` (`complete`,
+`streaming`, or `unknown`), a consistent boolean `complete`, `state`,
+`truncated`, and `relay_echo`. Missing or malformed fields fail closed.
+Explicit streaming rows hold their cursor for a later complete read; unknown
+completion/identity pauses.
+Own messages/echoes advance as data and cannot trigger a loop. Transport status,
+binding count and identities are checked before each poll and send; receipt
+attempt ID and complete batch confirmation are required. Restart with recovered
+in-flight attempts pauses for reconciliation.
+
+`RelayPolicy` supports bounded time, turn/rate/message/page limits and immutable
+owner decision rules: `relay`, `hold`, or `stop`, each bound to one designated
+source conversation. A SHA-256 digest narrows a rule to an exact message body.
+Digest-free `hold`/`stop` rules apply conversation-wide; digest-free `relay` is
+ignored to prevent broad forwarding. The message body is opaque data and cannot
+alter policy or destination. Default action is `hold`; owner must explicitly opt
+into relay. These exact deterministic rules do not provide
+semantic/model judgment. Setting `require_semantic_judgment=True` rejects
+session start because no such component is available; the coordinator does not
+pretend exact-match rules are semantic judgment. A message within 2,000 characters is sent as one full message.
+Longer content stops by default; separate portions require explicit
+`allow_continuations=True` and a nonempty receiver-protocol ID, then every
+ordered portion must be confirmed. That ID is a declaration, not proof the
+receiver follows the continuation protocol.
+
+The O tests now exercise the actual Z `ScopedTabTransport`/fake-page seam when
+`assistant.browser_link` is available, plus the O-local protocol fake. The
+combined tests assert that unknown/stale metadata never dispatches. This still
+proves fake-only adapter behavior, not actual Arena DOM/owner authentication,
+semantic model judgment, or the laptop pilot.
 
 ### IF-6 observation boundary
 
