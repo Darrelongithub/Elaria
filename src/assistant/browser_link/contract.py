@@ -85,15 +85,33 @@ def validate_text(text) -> str | None:
     return None
 
 
-def validate_portion(portion) -> str | None:
+def check_single_draft_capacity(value) -> int:
+    """Validate a VERIFIED single-draft capacity claim (pilot evidence).
+
+    This is the measured maximum characters the real composer accepted
+    in ONE exact-verified draft during the owner-supervised draft
+    drill (see pilot.py). It is evidence, not a guess: callers may only
+    pass it after that drill. Booleans and non-integers are hostile.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("single_draft_capacity_chars must be an integer")
+    if not 1 <= value <= MAX_TOTAL_CHARS:
+        raise ValueError("single_draft_capacity_chars outside allowed range")
+    return value
+
+
+def validate_portion(portion, cap: int = PORTION_CHARS) -> str | None:
     """One ordered portion of an already-validated logical message.
 
     Deliberately NOT strip-based: a whitespace-only portion is exact,
-    legitimate content when it is part of a larger message.
+    legitimate content when it is part of a larger message. ``cap``
+    defaults to PORTION_CHARS; a single-draft send verified by pilot
+    evidence passes its measured capacity instead (one draft, one
+    click — never a silent truncation to the cap).
     """
     if not isinstance(portion, str) or len(portion) == 0:
         return "text_rejected"
-    if len(portion) > PORTION_CHARS:
+    if len(portion) > cap:
         return "text_rejected"
     for ch in portion:
         code = ord(ch)
@@ -253,13 +271,23 @@ class BrowserHost(Protocol):
     adapter: origin, conversationKey, pageInstanceId, loginWall,
     composerPresent, sendPresent, streaming, pageStreaming,
     lastNodeId, manualOwnSends (int, or None when the site cannot
-    supply it). Read rows (adapter wire shapes) use: nodeId (cursor
+    supply it), and the pilot read-only observations composerKind
+    ("textarea"/"input"/"contenteditable"/"other"/None),
+    composerEmpty (True/False/None — emptiness only, never draft
+    content), composerCount, sendCount, messageNodeCount. Read rows
+    (adapter wire shapes) use: nodeId (cursor
     id, pagination only), messageId (stable DOM id or None),
     identityStable, role ("assistant"/"own"/None), roleVerified,
     text, truncated, complete, completionState
     ("complete"/"streaming"/"unknown"), pageStreaming. The transport
     maps these onto the coordinator row contract documented in this
     module's docstring; unverified evidence stays unverified.
+
+    The read-only site survey (survey.py, adapter ``survey()``) is
+    deliberately NOT part of this daemon seam: it is owner-clicked in
+    the extension popup on the active tab, before any binding can
+    exist, and is never forwarded over the native port. The daemon
+    therefore cannot trigger a survey of an unattended tab.
     """
 
     def probe(self, tab_id: int) -> dict:

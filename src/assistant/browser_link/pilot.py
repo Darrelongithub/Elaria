@@ -1,0 +1,108 @@
+"""Phase gates for the owner-supervised browser-link pilot.
+
+Pure, content-free gate logic walked by the owner (hand on keyboard,
+test profile) in the order documented in
+``browser/elaria-arena-link/README.md``. No gate opens on a guess:
+
+* a read-only survey alone never authorizes a send;
+* continuation (multi-message) sends need BOTH the draft drill and
+  observed receiver-waiting semantics — otherwise single-draft only;
+* a stopped session or an uncertain pending attempt blocks every
+  later step until a human reconciles by reading the page.
+
+``next_authorized_step`` returns the single next step the evidence
+supports; ``authorize_long_send`` maps that evidence onto the exact
+``ScopedTabTransport.send`` kwargs for long messages.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .contract import MAX_TOTAL_CHARS, check_single_draft_capacity
+
+
+@dataclass(frozen=True)
+class PilotEvidence:
+    """Owner-attested pilot facts (booleans set by observing the laptop)."""
+
+    mapping_ready: bool = False  # survey assessed + owner visually confirmed
+    background_readonly_passed: bool = False  # probe/read on background tab, no focus theft
+    draft_preservation_passed: bool = False  # owner draft survived survey + refused send
+    supervised_send_passed: bool = False  # one supervised send, readback exactly once
+    stop_drill_passed: bool = False
+    navigation_drill_passed: bool = False
+    uncertain_send_drill_passed: bool = False
+    single_draft_capacity_chars: int | None = None  # measured in the draft drill
+    continuation_verified: bool = False  # receiver observed waiting for portions
+    session_stopped: bool = False
+    uncertain_pending: bool = False
+
+    def __post_init__(self) -> None:
+        if self.single_draft_capacity_chars is not None:
+            check_single_draft_capacity(self.single_draft_capacity_chars)
+
+
+def next_authorized_step(evidence: PilotEvidence) -> dict:
+    """The one step the evidence authorizes. Content-free verdict."""
+    if evidence.session_stopped or evidence.uncertain_pending:
+        return {
+            "step": "stop_and_reconcile_manually",
+            "reason": "uncertain_pending" if evidence.uncertain_pending else "session_stopped",
+            "send_authorized": False,
+        }
+    if not evidence.mapping_ready:
+        return {"step": "read_only_survey", "reason": "mapping_not_ready",
+                "send_authorized": False}
+    if not evidence.background_readonly_passed:
+        return {"step": "background_readonly_checks", "reason": "background_unverified",
+                "send_authorized": False}
+    if not evidence.draft_preservation_passed:
+        return {"step": "draft_preservation_drill", "reason": "draft_guard_unverified",
+                "send_authorized": False}
+    if not evidence.supervised_send_passed:
+        return {"step": "supervised_single_send", "reason": "send_path_unverified",
+                "send_authorized": True}
+    if not (
+        evidence.stop_drill_passed
+        and evidence.navigation_drill_passed
+        and evidence.uncertain_send_drill_passed
+    ):
+        return {"step": "failure_drills", "reason": "drills_incomplete",
+                "send_authorized": True}
+    return {"step": "pilot_complete_for_single_draft", "reason": "ok",
+            "send_authorized": True}
+
+
+def authorize_long_send(evidence: PilotEvidence, text_len: int) -> dict:
+    """Send kwargs for a long message, or a blocked verdict.
+
+    Preference order: (1) one verified single draft, (2) ordered
+    portions only with verified continuation semantics. NEVER
+    truncate; uncertainty (missing evidence) always blocks.
+    """
+    if type(text_len) is not int or not 1 <= text_len <= MAX_TOTAL_CHARS:
+        return {"authorized": False, "reason": "text_len_invalid"}
+    step = next_authorized_step(evidence)
+    if not step["send_authorized"]:
+        return {"authorized": False, "reason": step["reason"], "step": step["step"]}
+    capacity = evidence.single_draft_capacity_chars
+    if capacity is not None and text_len <= capacity:
+        return {
+            "authorized": True,
+            "strategy": "single_draft",
+            "send_kwargs": {"single_draft_capacity_chars": capacity},
+        }
+    if evidence.continuation_verified:
+        return {
+            "authorized": True,
+            "strategy": "portions_verified_continuation",
+            "send_kwargs": {
+                "portion_consent": True,
+                "continuation_verified": True,
+                "require_verified_continuation": True,
+            },
+        }
+    if capacity is None:
+        return {"authorized": False, "reason": "single_draft_capacity_unverified"}
+    return {"authorized": False, "reason": "text_exceeds_verified_single_draft_capacity"}

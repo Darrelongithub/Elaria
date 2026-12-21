@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, replace
 from .contract import (
     AUDIT_RING,
     MAX_DEADLINE_SECONDS,
+    PORTION_CHARS,
     MAX_READ_BATCH,
     MAX_TTL_SECONDS,
     POLL_INTERVAL_SECONDS,
@@ -38,6 +39,7 @@ from .contract import (
     check_attempt_id,
     check_reason,
     check_seconds,
+    check_single_draft_capacity,
     split_portions,
     text_hash,
     valid_conversation_key,
@@ -566,37 +568,93 @@ class ScopedTabTransport:
         attempt_id: str,
         deadline_seconds: float = 10.0,
         portion_consent: bool = False,
+        single_draft_capacity_chars: int | None = None,
+        continuation_verified: bool = False,
+        require_verified_continuation: bool = False,
     ) -> SendOutcome:
         """One logical message: prefer ONE exact-verified draft/send.
 
-        Portions only with explicit `portion_consent` (visible
-        continuation). Whole message and every portion are preflighted
-        and the logical batch is reserved before the first dispatch.
+        Strategy, in order (long messages are NEVER truncated):
+
+        1. **Single draft (preferred).** When the caller supplies
+           pilot-measured ``single_draft_capacity_chars`` evidence
+           (the real composer accepted one exact draft of at least
+           that size in the supervised draft drill) and it covers the
+           whole text, the full text is assembled into ONE draft and
+           submitted with ONE click — no portions, no continuation
+           semantics assumed, no ``portion_consent`` needed.
+        2. **Portions (fallback).** Otherwise the text is split at
+           PORTION_CHARS only with explicit ``portion_consent``.
+           In pilot/real mode the caller must also set
+           ``require_verified_continuation=True`` and may pass
+           ``continuation_verified=True`` ONLY after observing that
+           the receiving AI waits for later portions; without that
+           evidence the send refuses ``continuation_unverified``.
+           The defaults preserve the fixture/O-coordinator behavior
+           (``portion_consent`` alone) so the shared protocol and
+           O's ``OwnerScopedRelay`` are unchanged.
+
+        Whole message and every portion are preflighted and the
+        logical batch is reserved before the first dispatch. Any
+        uncertainty mid-batch stops the session without retry.
         """
         deadline = check_seconds(
             deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
         )
         check_attempt_id(attempt_id)
+        capacity = (
+            None
+            if single_draft_capacity_chars is None
+            else check_single_draft_capacity(single_draft_capacity_chars)
+        )
+        if type(continuation_verified) is not bool or type(
+            require_verified_continuation
+        ) is not bool:
+            raise TypeError("continuation flags must be literal booleans")
         bad_text = validate_text(text)
         if bad_text is not None:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
-        portions = split_portions(text)
-        for portion in portions:
-            bad_portion = validate_portion(portion)
-            if bad_portion is not None:
+        single_draft = capacity is not None and len(text) <= capacity
+        if single_draft:
+            portions = [text]
+            for portion in portions:
+                bad_portion = validate_portion(portion, cap=capacity)
+                if bad_portion is not None:
+                    return SendOutcome(
+                        SendState.REFUSED,
+                        bad_portion,
+                        attempt_id,
+                        parts_total=len(portions),
+                    )
+        else:
+            portions = split_portions(text)
+            for portion in portions:
+                bad_portion = validate_portion(portion)
+                if bad_portion is not None:
+                    return SendOutcome(
+                        SendState.REFUSED,
+                        bad_portion,
+                        attempt_id,
+                        parts_total=len(portions),
+                    )
+            if len(portions) > 1 and not portion_consent:
                 return SendOutcome(
                     SendState.REFUSED,
-                    bad_portion,
+                    "portion_consent_required",
                     attempt_id,
                     parts_total=len(portions),
                 )
-        if len(portions) > 1 and not portion_consent:
-            return SendOutcome(
-                SendState.REFUSED,
-                "portion_consent_required",
-                attempt_id,
-                parts_total=len(portions),
-            )
+            if (
+                len(portions) > 1
+                and require_verified_continuation
+                and not continuation_verified
+            ):
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "continuation_unverified",
+                    attempt_id,
+                    parts_total=len(portions),
+                )
         full_hash = text_hash(text)
         self._drain_host_events(binding.session_id)
         state = self._load()
@@ -704,7 +762,11 @@ class ScopedTabTransport:
                 self._save(state)
                 continue
             outcome = self._send_one(
-                binding, portion, attempt_id=part_id, deadline_seconds=deadline
+                binding,
+                portion,
+                attempt_id=part_id,
+                deadline_seconds=deadline,
+                capacity_chars=capacity if single_draft else None,
             )
             if outcome.state is SendState.CONFIRMED:
                 confirmed = index + 1
@@ -760,6 +822,7 @@ class ScopedTabTransport:
         *,
         attempt_id: str,
         deadline_seconds: float,
+        capacity_chars: int | None = None,
     ) -> SendOutcome:
         deadline = check_seconds(
             deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
@@ -792,7 +855,12 @@ class ScopedTabTransport:
         ]
         if pending:
             return SendOutcome(SendState.REFUSED, "uncertain_pending", attempt_id)
-        bad_portion = validate_portion(text)
+        # Single-draft sends carry pilot-measured capacity evidence;
+        # portion sends keep the PORTION_CHARS cap. The whole text must
+        # fit the cap — an over-cap attempt refuses, never truncates.
+        bad_portion = validate_portion(
+            text, cap=capacity_chars if capacity_chars is not None else PORTION_CHARS
+        )
         if bad_portion is not None:
             return SendOutcome(SendState.REFUSED, bad_portion, attempt_id)
         try:
@@ -800,6 +868,11 @@ class ScopedTabTransport:
         except HostError as exc:
             return self._mark_uncertain_precheck(binding, attempt_id, exc.reason)
         pre_cursor = int(probe.get("lastNodeId") or 0)
+        # Snapshot only (emptiness bool, never draft content): an
+        # explicitly non-empty composer at probe time refuses before
+        # dispatch below. The adapter's synchronous in-page guard
+        # remains the atomic authority for edits after this snapshot.
+        probe_composer_empty = probe.get("composerEmpty")
         manual = probe.get("manualOwnSends")
         external = manual if isinstance(manual, int) else 0
         entry = _Attempt(
@@ -844,6 +917,19 @@ class ScopedTabTransport:
             )
             self._save(state)
             return SendOutcome(SendState.STOPPED, problem, attempt_id)
+        if probe_composer_empty is False:
+            # The probe snapshot proved a non-empty composer (an owner
+            # draft, whitespace included) before dispatch: refuse
+            # WITHOUT composing, and stop the session so no retry can
+            # race the owner's typing. Only the reason atom is kept —
+            # draft content never enters outcomes/audit. If the field
+            # is absent/None (older host), the adapter's synchronous
+            # in-page guard below remains the authority.
+            outcome = self._mark_refused(binding, attempt_id, "composer_not_empty")
+            state = self._load()
+            self._stop_locked(state, binding.session_id, "composer_not_empty")
+            self._save(state)
+            return outcome
         identity = {
             "origin": binding.origin,
             "conversationKey": binding.conversation_key,
