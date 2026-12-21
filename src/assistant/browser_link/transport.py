@@ -1,0 +1,1167 @@
+"""Scoped tab transport: the coordinator-side browser-link client.
+
+Implements the #222 protocol (as amended by both manager reviews)
+against the `BrowserHost` seam in `contract.py`: explicit owner
+designation, immutable session-scoped bindings (multiple tabs per
+session), trusted-storage identity validation enforced from the stored
+binding, write-ahead attempt/batch ledgers, complete-scan readback,
+ambiguity → UNCERTAIN + session stop, ordered portions with logical
+batch reservation, and hash/length-only audit records. The transport
+has no activate/focus/keyboard operation; all page effects go through
+the host seam's probe/read/compose operations in the designated tab.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import asdict, dataclass, replace
+
+from .contract import (
+    AUDIT_RING,
+    MAX_DEADLINE_SECONDS,
+    MAX_READ_BATCH,
+    MAX_TTL_SECONDS,
+    POLL_INTERVAL_SECONDS,
+    AckLost,
+    BindOutcome,
+    BrowserHost,
+    Clock,
+    DictStorage,
+    HostError,
+    PreDispatchRefused,
+    ReadOutcome,
+    RealClock,
+    SendOutcome,
+    SendState,
+    SessionStorage,
+    TabBinding,
+    check_attempt_id,
+    check_reason,
+    check_seconds,
+    split_portions,
+    text_hash,
+    valid_conversation_key,
+    validate_portion,
+    validate_text,
+)
+
+
+@dataclass
+class _Attempt:
+    attempt_id: str
+    session_id: str
+    binding_id: str
+    text_hash: str
+    state: str  # dispatched|confirmed|refused|uncertain
+    reason: str = ""
+    node_id: int | None = None
+    pre_cursor: int = 0
+    page_instance_id: str = ""
+    external_own_at_dispatch: int = 0
+    dispatch_evidence: str = ""
+
+
+class ScopedTabTransport:
+    """Policy owner for designated-tab reads/sends.
+
+    State lives in session storage and is re-read on every operation,
+    so a host-process restart loses nothing except an in-flight poll
+    (which becomes UNCERTAIN, never retried).
+    """
+
+    def __init__(
+        self,
+        host: BrowserHost,
+        *,
+        clock: Clock | None = None,
+        storage: SessionStorage | None = None,
+    ) -> None:
+        self._host = host
+        self._clock = clock or RealClock()
+        self._storage = storage or DictStorage()
+
+    # -- storage ---------------------------------------------------------------
+
+    def _load(self) -> dict:
+        state = self._storage.get("state")
+        if state is None:
+            state = {
+                "bindings": {},
+                "batches": {},
+                "stopped": {},
+                "ledger": {},
+                "audit": [],
+            }
+        state.setdefault("batches", {})
+        return state
+
+    def _save(self, state: dict) -> None:
+        # Monotonic stop latch: a stale snapshot must never drop a stop.
+        current = self._storage.get("state")
+        if current:
+            merged = dict(current.get("stopped", {}))
+            for key, value in state.get("stopped", {}).items():
+                merged.setdefault(key, value)
+            state = {**state, "stopped": merged}
+        self._storage.set("state", state)
+
+    def _audit(self, state: dict, event: str, **fields) -> None:
+        row = {"event": event, "ts": int(self._clock.now())}
+        row.update(fields)
+        state["audit"] = (state["audit"] + [row])[-AUDIT_RING:]
+
+    def audit_log(self) -> list[dict]:
+        return list(self._load()["audit"])
+
+    # -- visible status ----------------------------------------------------------
+
+    def status(self, session_id: str) -> dict:
+        state = self._load()
+        owned = [
+            b for b in state["bindings"].values() if b["session_id"] == session_id
+        ]
+        owned.sort(key=lambda b: b["tab_id"])
+        active = [b for b in owned if self._clock.now() <= b["expires_at"]]
+        if session_id in state["stopped"]:
+            visible, reason = "STOPPED", state["stopped"][session_id]
+        elif not owned:
+            visible, reason = "UNBOUND", "no_binding"
+        elif not active:
+            visible, reason = "EXPIRED", "session_expired"
+        else:
+            visible, reason = "ARMED", "ok"
+        attempts = [
+            a for a in state["ledger"].values() if a["session_id"] == session_id
+        ]
+        first = (active or owned or [None])[0]
+        return {
+            "session_id": session_id,
+            "state": visible,
+            "reason": reason,
+            "tab_id": first["tab_id"] if first else None,
+            "origin": first["origin"] if first else None,
+            "conversation_key": first["conversation_key"] if first else None,
+            "binding_count": len(owned),
+            "bindings": [
+                {
+                    "tab_id": b["tab_id"],
+                    "origin": b["origin"],
+                    "conversation_key": b["conversation_key"],
+                }
+                for b in owned
+            ],
+            "attempts": {
+                s: sum(1 for a in attempts if a["state"] == s)
+                for s in ("confirmed", "refused", "uncertain", "dispatched")
+            },
+        }
+
+    def batch_status(self, attempt_id: str) -> dict:
+        """Protocol-level completion: complete only when `confirmed`."""
+        batch = self._load()["batches"].get(attempt_id)
+        if batch is None:
+            return {
+                "known": False,
+                "attempt_id": attempt_id,
+                "state": "unknown",
+                "complete": False,
+                "parts_confirmed": 0,
+                "parts_total": 0,
+            }
+        return {
+            "known": True,
+            "attempt_id": attempt_id,
+            "state": batch["state"],
+            "complete": batch["state"] == "confirmed",
+            "parts_confirmed": batch["parts_confirmed"],
+            "parts_total": batch["parts_total"],
+            "session_id": batch["session_id"],
+        }
+
+    # -- stop latch ---------------------------------------------------------------
+
+    def stop(self, session_id: str, reason: str = "owner_stop") -> None:
+        check_reason(reason)
+        state = self._load()
+        state["stopped"][session_id] = reason
+        self._audit(state, "stop", session_id=session_id, reason=reason)
+        self._save(state)
+        notify = getattr(self._host, "stop_session", None)
+        if callable(notify):
+            try:
+                notify(session_id)
+            except (HostError, OSError):
+                pass  # local latch already set; host sync is best-effort
+
+    def _stop_locked(self, state: dict, session_id: str, reason: str) -> None:
+        if session_id not in state["stopped"]:
+            state["stopped"][session_id] = reason
+            self._audit(state, "stop", session_id=session_id, reason=reason)
+
+    # -- binding validation (before EVERY operation) ------------------------------
+
+    def _validate(self, state: dict, binding: TabBinding) -> str | None:
+        """None if live, else the stop reason. Every presented field —
+        including expiry — must equal the trusted stored binding, and
+        expiry is enforced from the STORED value."""
+        stored = state["bindings"].get(binding.binding_id)
+        if (
+            stored is None
+            or stored["session_id"] != binding.session_id
+            or stored["tab_id"] != binding.tab_id
+            or stored["origin"] != binding.origin
+            or stored["conversation_key"] != binding.conversation_key
+            or stored["page_instance_id"] != binding.page_instance_id
+            or stored["expires_at"] != binding.expires_at
+        ):
+            return "wrong_tab" if stored is not None else "binding_unknown"
+        if binding.session_id in state["stopped"]:
+            return state["stopped"][binding.session_id]
+        if self._clock.now() > stored["expires_at"]:
+            return "session_expired"
+        try:
+            origin = self._host.tab_origin(binding.tab_id)
+        except HostError as exc:
+            return exc.reason
+        if origin is None:
+            # URL not visible for this tab (e.g. navigated away without
+            # the broad `tabs` permission): fail closed, never guess.
+            return "origin_unverifiable"
+        if origin != binding.origin:
+            return "origin_mismatch"
+        try:
+            probe = self._host.probe(binding.tab_id)
+        except HostError as exc:
+            return exc.reason
+        if probe.get("origin") != binding.origin:
+            return "origin_mismatch"
+        if probe.get("conversationKey") != binding.conversation_key:
+            return "conversation_mismatch"
+        if probe.get("pageInstanceId") != binding.page_instance_id:
+            return "stale_page"
+        if probe.get("loginWall"):
+            return "login_wall"
+        fresh = self._load()
+        if binding.session_id in fresh["stopped"]:
+            return fresh["stopped"][binding.session_id]
+        return None
+
+    def _fail(self, state: dict, binding: TabBinding, problem: str) -> None:
+        self._stop_locked(state, binding.session_id, problem)
+        self._save(state)
+
+    # -- designate ------------------------------------------------------------------
+
+    def designate(
+        self,
+        session_id: str,
+        tab_id: int,
+        *,
+        expected_origin: str,
+        expected_conversation_key: str,
+        ttl_seconds: float,
+    ) -> BindOutcome:
+        ttl = check_seconds(ttl_seconds, name="ttl_seconds", maximum=MAX_TTL_SECONDS)
+        if not valid_conversation_key(expected_conversation_key):
+            return BindOutcome(False, None, "conversation_key_invalid")
+        state = self._load()
+        if session_id in state["stopped"]:
+            return BindOutcome(False, None, "session_stopped")
+        for existing in state["bindings"].values():
+            if (
+                existing["session_id"] == session_id
+                and existing["conversation_key"] == expected_conversation_key
+                and self._clock.now() <= existing["expires_at"]
+            ):
+                return BindOutcome(False, None, "binding_exists")
+        try:
+            probe = self._host.probe(tab_id)
+        except HostError as exc:
+            return BindOutcome(False, None, exc.reason)
+        if probe.get("origin") != expected_origin:
+            return BindOutcome(False, None, "origin_mismatch")
+        if probe.get("conversationKey") != expected_conversation_key:
+            return BindOutcome(False, None, "conversation_mismatch")
+        if probe.get("loginWall"):
+            return BindOutcome(False, None, "login_wall")
+        if not probe.get("composerPresent") or not probe.get("sendPresent"):
+            return BindOutcome(False, None, "composer_missing")
+        binding = TabBinding(
+            binding_id=uuid.uuid4().hex,
+            session_id=session_id,
+            tab_id=tab_id,
+            origin=probe["origin"],
+            conversation_key=probe["conversationKey"],
+            page_instance_id=probe["pageInstanceId"],
+            expires_at=self._clock.now() + ttl,
+        )
+        register = getattr(self._host, "register_binding", None)
+        if callable(register):
+            try:
+                register(
+                    {
+                        "bindingId": binding.binding_id,
+                        "sessionId": binding.session_id,
+                        "tabId": binding.tab_id,
+                        "origin": binding.origin,
+                        "conversationKey": binding.conversation_key,
+                        "pageInstanceId": binding.page_instance_id,
+                        "expiresAt": binding.expires_at,
+                    }
+                )
+            except HostError as exc:
+                return BindOutcome(False, None, exc.reason)
+        state = self._load()
+        state["bindings"][binding.binding_id] = asdict(binding)
+        self._audit(
+            state,
+            "bind",
+            session_id=session_id,
+            tab_id=tab_id,
+            origin=binding.origin,
+            conversation_key=binding.conversation_key,
+        )
+        self._save(state)
+        return BindOutcome(True, binding, "ok")
+
+    # -- read -------------------------------------------------------------------------
+
+    def _host_read(self, binding: TabBinding, after: int, limit: int) -> list[dict]:
+        fn = getattr(self._host, "read_for_binding", None)
+        if callable(fn):
+            return fn(binding.binding_id, after, limit)
+        return self._host.read_messages(binding.tab_id, after, limit)
+
+    def _host_compose(
+        self, binding: TabBinding, text: str, attempt_id: str, identity: dict
+    ) -> dict:
+        fn = getattr(self._host, "send_for_binding", None)
+        if callable(fn):
+            return fn(binding.binding_id, text, attempt_id)
+        return self._host.compose_and_send(binding.tab_id, text, attempt_id, identity)
+
+    def _sent_node_ids(self, state: dict, binding: TabBinding) -> set[int]:
+        return {
+            a["node_id"]
+            for a in state["ledger"].values()
+            if a["binding_id"] == binding.binding_id
+            and a["state"] == "confirmed"
+            and a["node_id"] is not None
+        }
+
+    def _drain_host_events(self, session_id: str) -> None:
+        """Adopt worker-originated stops (e.g. popup STOP) promptly.
+
+        Best-effort: the worker re-validates its latch on every op, so a
+        failed drain never weakens safety - it only delays this local
+        mirror. Hosts without poll support are skipped.
+        """
+        fn = getattr(self._host, "poll_events", None)
+        if not callable(fn):
+            return
+        try:
+            events = fn()
+        except HostError:
+            return
+        if not isinstance(events, list) or not events:
+            return
+        state = self._load()
+        changed = False
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            if (
+                event.get("event") == "session_stopped"
+                and event.get("sessionId") == session_id
+                and session_id not in state["stopped"]
+            ):
+                reason = event.get("reason") or "owner_stop"
+                state["stopped"][session_id] = reason
+                self._audit(state, "stop", session_id=session_id, reason=reason)
+                changed = True
+        if changed:
+            self._save(state)
+
+    def read(self, binding: TabBinding, after_node_id: int = 0) -> ReadOutcome:
+        self._drain_host_events(binding.session_id)
+        state = self._load()
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._fail(state, binding, problem)
+            return ReadOutcome(False, (), after_node_id, problem)
+        try:
+            rows = self._host_read(binding, after_node_id, MAX_READ_BATCH)
+        except HostError as exc:
+            state = self._load()
+            self._fail(state, binding, exc.reason)
+            return ReadOutcome(False, (), after_node_id, exc.reason)
+        sent_nodes = self._sent_node_ids(self._load(), binding)
+        enriched = []
+        previous_id = after_node_id
+        for row in rows:
+            raw_id = row.get("nodeId") if isinstance(row, dict) else None
+            if type(raw_id) is not int or raw_id <= previous_id:
+                # Cursor/order evidence is broken; never emit rows a
+                # coordinator could misread as a monotonic stream.
+                state = self._load()
+                self._fail(state, binding, "read_order_invalid")
+                return ReadOutcome(
+                    False, (), after_node_id, "read_order_invalid"
+                )
+            previous_id = raw_id
+            node_id = raw_id
+            relay_echo = node_id in sent_nodes
+            # Normalize the adapter's internal role vocabulary to the
+            # canonical bundle-v1 public schema at this boundary.
+            adapter_role = row.get("role")
+            if adapter_role == "assistant":
+                speaker: str | None = "assistant"
+                speaker_verified = row.get("roleVerified") is True
+            elif adapter_role == "own":
+                speaker = "owner"
+                speaker_verified = row.get("roleVerified") is True
+            else:
+                speaker = None
+                speaker_verified = False
+            if relay_echo:
+                # Ledger-confirmed node: we dispatched it, so own-ness is
+                # proven unless the page positively attributes the node
+                # to the assistant (contradictory evidence -> unverified).
+                speaker = "owner"
+                speaker_verified = adapter_role != "assistant"
+            adapter_message_id = row.get("messageId")
+            identity_stable = bool(
+                row.get("identityStable") is True
+                and isinstance(adapter_message_id, str)
+                and adapter_message_id
+            )
+            page_streaming = row.get("pageStreaming")
+            if row.get("complete") is True and page_streaming is False:
+                completion_state = "complete"
+            elif page_streaming is True or row.get("completionState") == "streaming":
+                completion_state = "streaming"
+            else:
+                completion_state = "unknown"
+            complete = completion_state == "complete"
+            # metadata_verified bundles every provenance check the
+            # coordinator requires: speaker attribution positively
+            # verified, stable identity present, and completion
+            # evidence determinate. Unknown completion therefore fails
+            # closed (metadata unverified -> coordinator pauses) while
+            # known-streaming rows wait. Positive completion evidence
+            # and stable identity are never weakened.
+            metadata_verified = bool(
+                speaker_verified
+                and identity_stable
+                and completion_state != "unknown"
+            )
+            raw_text = row.get("text")
+            enriched.append(
+                {
+                    "node_id": node_id,
+                    "message_id": adapter_message_id if identity_stable else None,
+                    "text": raw_text if isinstance(raw_text, str) else "",
+                    "speaker": speaker,
+                    "metadata_verified": metadata_verified,
+                    "identity_stable": identity_stable,
+                    "complete": complete,
+                    "completion_state": completion_state,
+                    "state": "ready" if complete else "streaming",
+                    "truncated": bool(row.get("truncated")),
+                    "relay_echo": relay_echo,
+                }
+            )
+        cursor = enriched[-1]["node_id"] if enriched else after_node_id
+        state = self._load()
+        self._audit(
+            state, "read", session_id=binding.session_id, count=len(rows), cursor=cursor
+        )
+        self._save(state)
+        return ReadOutcome(True, tuple(enriched), cursor, "ok")
+
+    # -- readback scan / evaluation ----------------------------------------------------
+
+    def _scan_candidates(
+        self, binding: TabBinding, after: int, text_hash: str
+    ) -> tuple[list[int], bool, str]:
+        """Post-cursor candidates; complete=False on ANY page failure.
+
+        An incomplete scan never confirms: stop/identity/failure takes
+        precedence over candidate evidence collected so far.
+        """
+        found: list[int] = []
+        cursor = after
+        for _ in range(20):
+            outcome = self.read(binding, cursor)
+            if not outcome.ok:
+                return found, False, outcome.reason
+            for row in outcome.messages:
+                # Own-side messages only: our relayed sends and messages
+                # the owner typed by hand in the tab.
+                if (row["relay_echo"] or row["speaker"] in ("owner", "user")) and (
+                    _hash(row["text"]) == text_hash
+                ):
+                    found.append(row["node_id"])
+            if not outcome.messages or outcome.next_cursor == cursor:
+                return found, True, "ok"
+            cursor = outcome.next_cursor
+        return found, True, "ok"
+
+    def _evaluate_readback(
+        self, binding: TabBinding, attempt_id: str, confirm_reason: str = "readback_found"
+    ) -> SendOutcome | None:
+        """None = no (complete) candidate yet. Ambiguity (multiple
+        candidates or a concurrent manual own-send in the window) is
+        UNCERTAIN + session STOP: DOM cannot attribute the node."""
+        state = self._load()
+        entry = state["ledger"][attempt_id]
+        nodes, complete, _reason = self._scan_candidates(
+            binding, entry["pre_cursor"], entry["text_hash"]
+        )
+        if not complete:
+            return None
+        if not nodes:
+            return None
+        ambiguous = len(nodes) > 1
+        if not ambiguous:
+            try:
+                probe = self._host.probe(binding.tab_id)
+                manual = probe.get("manualOwnSends")
+                ambiguous = isinstance(manual, int) and (
+                    manual > entry["external_own_at_dispatch"]
+                )
+            except HostError:
+                ambiguous = True
+        if ambiguous:
+            state = self._load()
+            entry = state["ledger"][attempt_id]
+            entry["state"] = "uncertain"
+            entry["reason"] = "ambiguous_readback"
+            self._audit(
+                state,
+                "send_uncertain",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                reason="ambiguous_readback",
+                candidates=len(nodes),
+            )
+            self._stop_locked(state, binding.session_id, "ambiguous_identity")
+            self._save(state)
+            return SendOutcome(SendState.UNCERTAIN, "ambiguous_readback", attempt_id)
+        return self._mark_confirmed(
+            binding, attempt_id, nodes[0], reason=confirm_reason
+        )
+
+    # -- send ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _part_attempt_id(attempt_id: str, index: int, total: int) -> str:
+        return attempt_id if total == 1 else f"{attempt_id}-p{index}"
+
+    def send(
+        self,
+        binding: TabBinding,
+        text: str,
+        *,
+        attempt_id: str,
+        deadline_seconds: float = 10.0,
+        portion_consent: bool = False,
+    ) -> SendOutcome:
+        """One logical message: prefer ONE exact-verified draft/send.
+
+        Portions only with explicit `portion_consent` (visible
+        continuation). Whole message and every portion are preflighted
+        and the logical batch is reserved before the first dispatch.
+        """
+        deadline = check_seconds(
+            deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
+        )
+        check_attempt_id(attempt_id)
+        bad_text = validate_text(text)
+        if bad_text is not None:
+            return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
+        portions = split_portions(text)
+        for portion in portions:
+            bad_portion = validate_portion(portion)
+            if bad_portion is not None:
+                return SendOutcome(
+                    SendState.REFUSED,
+                    bad_portion,
+                    attempt_id,
+                    parts_total=len(portions),
+                )
+        if len(portions) > 1 and not portion_consent:
+            return SendOutcome(
+                SendState.REFUSED,
+                "portion_consent_required",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        full_hash = text_hash(text)
+        self._drain_host_events(binding.session_id)
+        state = self._load()
+        batch = state["batches"].get(attempt_id)
+        if batch is not None:
+            if batch["binding_id"] != binding.binding_id or (
+                batch["text_hash"] != full_hash
+            ):
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "duplicate_attempt",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                )
+            if batch["state"] in ("confirmed", "uncertain", "stopped"):
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "duplicate_attempt",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._fail(state, binding, problem)
+            return SendOutcome(
+                SendState.STOPPED, problem, attempt_id, parts_total=len(portions)
+            )
+        inflight = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "dispatched"
+        ]
+        if inflight:
+            return SendOutcome(
+                SendState.REFUSED,
+                "send_in_progress",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        uncertain = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "uncertain"
+        ] + [
+            b
+            for b in state["batches"].values()
+            if b["session_id"] == binding.session_id and b["state"] == "uncertain"
+        ]
+        if uncertain:
+            return SendOutcome(
+                SendState.REFUSED,
+                "uncertain_pending",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        part_ids = [
+            self._part_attempt_id(attempt_id, i, len(portions))
+            for i in range(len(portions))
+        ]
+        if batch is None:
+            batch = {
+                "attempt_id": attempt_id,
+                "session_id": binding.session_id,
+                "binding_id": binding.binding_id,
+                "text_hash": full_hash,
+                "state": "active",
+                "parts_total": len(portions),
+                "parts_confirmed": 0,
+                "part_attempt_ids": part_ids,
+            }
+            state["batches"][attempt_id] = batch
+            self._audit(
+                state,
+                "batch_reserve",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                text_sha256=full_hash[:16],
+                parts_total=len(portions),
+            )
+        else:
+            batch["state"] = "active"
+            if batch["parts_confirmed"] > 0 and all(
+                state["ledger"].get(pid, {}).get("state") != "confirmed"
+                for pid in part_ids[: batch["parts_confirmed"]]
+            ):
+                batch["parts_confirmed"] = 0
+        confirmed = batch["parts_confirmed"]
+        self._save(state)
+        last_node: int | None = None
+        last_reason = "readback_found"
+        for index, portion in enumerate(portions):
+            part_id = part_ids[index]
+            if index < confirmed:
+                entry = self._load()["ledger"].get(part_id)
+                if entry is not None:
+                    last_node = entry["node_id"]
+                continue
+            entry = self._load()["ledger"].get(part_id)
+            if entry is not None and entry["state"] == "confirmed":
+                confirmed = index + 1
+                last_node = entry["node_id"]
+                state = self._load()
+                state["batches"][attempt_id]["parts_confirmed"] = confirmed
+                self._save(state)
+                continue
+            outcome = self._send_one(
+                binding, portion, attempt_id=part_id, deadline_seconds=deadline
+            )
+            if outcome.state is SendState.CONFIRMED:
+                confirmed = index + 1
+                last_node = outcome.message_node_id
+                last_reason = outcome.reason
+                state = self._load()
+                state["batches"][attempt_id]["parts_confirmed"] = confirmed
+                self._save(state)
+                continue
+            state = self._load()
+            live = state["batches"][attempt_id]
+            live["parts_confirmed"] = confirmed
+            if outcome.state is SendState.REFUSED:
+                live["state"] = "refused" if confirmed == 0 else "active"
+            elif outcome.state is SendState.UNCERTAIN:
+                live["state"] = "uncertain"
+            else:
+                live["state"] = "stopped"
+            self._save(state)
+            return replace(
+                outcome,
+                attempt_id=attempt_id,
+                part_index=index,
+                parts_total=len(portions),
+                parts_confirmed=confirmed,
+                message_node_id=last_node,
+            )
+        state = self._load()
+        state["batches"][attempt_id]["state"] = "confirmed"
+        state["batches"][attempt_id]["parts_confirmed"] = confirmed
+        self._audit(
+            state,
+            "batch_confirmed",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            parts_total=len(portions),
+        )
+        self._save(state)
+        return SendOutcome(
+            SendState.CONFIRMED,
+            last_reason,
+            attempt_id,
+            last_node,
+            part_index=len(portions) - 1,
+            parts_total=len(portions),
+            parts_confirmed=confirmed,
+        )
+
+    def _send_one(
+        self,
+        binding: TabBinding,
+        text: str,
+        *,
+        attempt_id: str,
+        deadline_seconds: float,
+    ) -> SendOutcome:
+        deadline = check_seconds(
+            deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
+        )
+        portion_hash = text_hash(text) if isinstance(text, str) else ""
+        state = self._load()
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._fail(state, binding, problem)
+            return SendOutcome(SendState.STOPPED, problem, attempt_id)
+        entry = state["ledger"].get(attempt_id)
+        if entry is not None:
+            if entry["text_hash"] != portion_hash or (
+                entry["binding_id"] != binding.binding_id
+            ):
+                return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
+            if entry["state"] in ("dispatched", "confirmed", "uncertain"):
+                return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
+        inflight = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "dispatched"
+        ]
+        if inflight:
+            return SendOutcome(SendState.REFUSED, "send_in_progress", attempt_id)
+        pending = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "uncertain"
+        ]
+        if pending:
+            return SendOutcome(SendState.REFUSED, "uncertain_pending", attempt_id)
+        bad_portion = validate_portion(text)
+        if bad_portion is not None:
+            return SendOutcome(SendState.REFUSED, bad_portion, attempt_id)
+        try:
+            probe = self._host.probe(binding.tab_id)
+        except HostError as exc:
+            return self._mark_uncertain_precheck(binding, attempt_id, exc.reason)
+        pre_cursor = int(probe.get("lastNodeId") or 0)
+        manual = probe.get("manualOwnSends")
+        external = manual if isinstance(manual, int) else 0
+        entry = _Attempt(
+            attempt_id=attempt_id,
+            session_id=binding.session_id,
+            binding_id=binding.binding_id,
+            text_hash=portion_hash,
+            state="dispatched",
+            reason="dispatching",
+            pre_cursor=pre_cursor,
+            page_instance_id=binding.page_instance_id,
+            external_own_at_dispatch=external,
+            dispatch_evidence="dispatching",
+        )
+        state = self._load()
+        state["ledger"][attempt_id] = asdict(entry)
+        self._audit(
+            state,
+            "send_dispatch",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            text_sha256=portion_hash[:16],
+            text_len=len(text),
+            pre_cursor=pre_cursor,
+        )
+        self._save(state)
+        # Re-validate identity/stop immediately before dispatch; failure
+        # here is still proven pre-click (attempt REFUSED, session STOPPED).
+        state = self._load()
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._stop_locked(state, binding.session_id, problem)
+            entry = state["ledger"][attempt_id]
+            entry["state"] = "refused"
+            entry["reason"] = problem
+            self._audit(
+                state,
+                "send_refused",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                reason=problem,
+            )
+            self._save(state)
+            return SendOutcome(SendState.STOPPED, problem, attempt_id)
+        identity = {
+            "origin": binding.origin,
+            "conversationKey": binding.conversation_key,
+            "pageInstanceId": binding.page_instance_id,
+        }
+        try:
+            result = self._host_compose(binding, text, attempt_id, identity)
+        except AckLost:
+            state = self._load()
+            if attempt_id in state["ledger"]:
+                state["ledger"][attempt_id]["dispatch_evidence"] = "ack_lost"
+                self._save(state)
+            return self._after_possible_dispatch(binding, attempt_id)
+        except PreDispatchRefused as exc:
+            # Host proved refusal before any page effect (e.g. the
+            # worker's stop latch decided while our local mirror had
+            # not drained the stop event yet). This is proven
+            # pre-dispatch: clean STOPPED, zero clicks - never
+            # UNCERTAIN. (An already-in-flight dispatch that later
+            # meets STOP still lands UNCERTAIN via readback polling.)
+            self._mark_refused(binding, attempt_id, exc.reason)
+            state = self._load()
+            self._stop_locked(state, binding.session_id, exc.reason)
+            self._save(state)
+            return SendOutcome(SendState.STOPPED, exc.reason, attempt_id)
+        except HostError as exc:
+            return self._mark_uncertain(
+                binding, attempt_id, f"host_error:{exc.reason}"
+            )
+        if not result.get("clicked"):
+            reason = result.get("reason", "refused")
+            outcome = self._mark_refused(binding, attempt_id, reason)
+            if reason in ("composer_not_empty", "draft_mismatch"):
+                # Ambiguous manual activity in the designated tab
+                # (an owner draft exists the adapter must not
+                # overwrite, or the written draft did not verify).
+                # Stop the session rather than let any coordinator
+                # retry into the owner's draft. Reason codes only —
+                # draft content never enters outcomes or audit.
+                state = self._load()
+                self._stop_locked(state, binding.session_id, reason)
+                self._save(state)
+            return outcome
+        if result.get("stoppedDuringFlight") is True:
+            # The click dispatched, but STOP was processed before the
+            # worker evaluated the outcome. Delivery may or may not be
+            # visible in readback; never confirm after an owner stop
+            # and never retry. Mirror the stop locally, ledger UNCERTAIN.
+            state = self._load()
+            if attempt_id in state["ledger"]:
+                state["ledger"][attempt_id]["dispatch_evidence"] = (
+                    "clicked_stopped_during_flight"
+                )
+            self._stop_locked(state, binding.session_id, "owner_stop")
+            self._save(state)
+            return self._mark_uncertain(binding, attempt_id, "stopped_during_flight")
+        state = self._load()
+        state["ledger"][attempt_id]["dispatch_evidence"] = "clicked"
+        self._save(state)
+        return self._poll_readback(binding, attempt_id, deadline)
+
+    def _mark_uncertain_precheck(
+        self, binding: TabBinding, attempt_id: str, reason: str
+    ) -> SendOutcome:
+        # Probe failed before any ledger write: proven pre-dispatch, but
+        # the platform is gone — stop the session rather than guess.
+        state = self._load()
+        self._stop_locked(state, binding.session_id, reason)
+        self._save(state)
+        return SendOutcome(SendState.STOPPED, reason, attempt_id)
+
+    def _poll_readback(
+        self, binding: TabBinding, attempt_id: str, deadline: float
+    ) -> SendOutcome:
+        started = self._clock.monotonic()
+        while True:
+            # A worker-side STOP arriving during readback must flip the
+            # outcome to UNCERTAIN, never CONFIRMED: drain host events
+            # before trusting the local stopped set.
+            self._drain_host_events(binding.session_id)
+            state = self._load()
+            if binding.session_id in state["stopped"]:
+                entry = state["ledger"].get(attempt_id)
+                if entry and entry["state"] == "dispatched":
+                    return self._mark_uncertain(
+                        binding, attempt_id, "stopped_during_readback"
+                    )
+                return SendOutcome(
+                    SendState.STOPPED,
+                    state["stopped"][binding.session_id],
+                    attempt_id,
+                )
+            outcome = self._evaluate_readback(binding, attempt_id)
+            if outcome is not None:
+                return outcome
+            if self._clock.monotonic() - started >= deadline:
+                return self._mark_uncertain(
+                    binding, attempt_id, "readback_timeout"
+                )
+            self._clock.sleep(POLL_INTERVAL_SECONDS)
+
+    def _after_possible_dispatch(
+        self, binding: TabBinding, attempt_id: str
+    ) -> SendOutcome:
+        outcome = self._evaluate_readback(binding, attempt_id)
+        if outcome is not None:
+            if outcome.state is SendState.CONFIRMED:
+                return replace(outcome, reason="ack_lost")
+            return outcome
+        return self._mark_uncertain(binding, attempt_id, "ack_lost")
+
+    # -- outcome markers -------------------------------------------------------------
+
+    def _mark_confirmed(
+        self,
+        binding: TabBinding,
+        attempt_id: str,
+        node_id: int,
+        reconciled: bool = False,
+        reason: str = "readback_found",
+    ) -> SendOutcome:
+        state = self._load()
+        entry = state["ledger"][attempt_id]
+        entry["state"] = "confirmed"
+        entry["reason"] = reason
+        entry["node_id"] = node_id
+        self._audit(
+            state,
+            "send_confirmed",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            node_id=node_id,
+            reconciled=reconciled,
+        )
+        self._save(state)
+        return SendOutcome(SendState.CONFIRMED, reason, attempt_id, node_id)
+
+    def _mark_refused(
+        self, binding: TabBinding, attempt_id: str, reason: str
+    ) -> SendOutcome:
+        state = self._load()
+        entry = state["ledger"][attempt_id]
+        entry["state"] = "refused"
+        entry["reason"] = reason
+        self._audit(
+            state,
+            "send_refused",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            reason=reason,
+        )
+        self._save(state)
+        return SendOutcome(SendState.REFUSED, reason, attempt_id)
+
+    def _mark_uncertain(
+        self, binding: TabBinding, attempt_id: str, reason: str
+    ) -> SendOutcome:
+        state = self._load()
+        entry = state["ledger"][attempt_id]
+        entry["state"] = "uncertain"
+        entry["reason"] = reason
+        self._audit(
+            state,
+            "send_uncertain",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            reason=reason,
+        )
+        self._save(state)
+        return SendOutcome(SendState.UNCERTAIN, reason, attempt_id)
+
+    # -- reconciliation / recovery ------------------------------------------------------
+
+    def _refresh_batch(self, state: dict, batch: dict) -> None:
+        confirmed = 0
+        for pid in batch["part_attempt_ids"]:
+            entry = state["ledger"].get(pid)
+            if entry is not None and entry["state"] == "confirmed":
+                confirmed += 1
+            else:
+                break
+        batch["parts_confirmed"] = confirmed
+        if confirmed >= batch["parts_total"]:
+            batch["state"] = "confirmed"
+
+    def reconcile(self, binding: TabBinding, attempt_id: str) -> SendOutcome:
+        """Read-only resolution of an UNCERTAIN attempt or batch."""
+        state = self._load()
+        batch = state["batches"].get(attempt_id)
+        if batch is not None:
+            if batch["binding_id"] != binding.binding_id:
+                return SendOutcome(
+                    SendState.REFUSED, "attempt_unknown", attempt_id
+                )
+            if batch["state"] == "confirmed":
+                last = state["ledger"].get(batch["part_attempt_ids"][-1], {})
+                return SendOutcome(
+                    SendState.CONFIRMED,
+                    "reconciled",
+                    attempt_id,
+                    last.get("node_id"),
+                    part_index=batch["parts_total"] - 1,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_total"],
+                )
+            if batch["state"] not in ("uncertain", "active"):
+                return SendOutcome(
+                    SendState.REFUSED, "not_reconcilable", attempt_id
+                )
+            self._refresh_batch(state, batch)
+            target_id = None
+            target_index = None
+            for index in range(batch["parts_confirmed"], batch["parts_total"]):
+                pid = batch["part_attempt_ids"][index]
+                entry = state["ledger"].get(pid)
+                if entry is not None and entry["state"] in ("uncertain", "dispatched"):
+                    target_id, target_index = pid, index
+                    break
+            if target_id is None:
+                return SendOutcome(
+                    SendState.UNCERTAIN,
+                    "still_uncertain",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+            problem = self._validate(state, binding)
+            if problem is not None:
+                self._fail(state, binding, problem)
+                return SendOutcome(SendState.STOPPED, problem, attempt_id)
+            outcome = self._evaluate_readback(
+                binding, target_id, confirm_reason="reconciled"
+            )
+            if outcome is None:
+                fresh = self._load()
+                latch = fresh["stopped"].get(binding.session_id)
+                if latch is not None:
+                    return SendOutcome(SendState.STOPPED, latch, attempt_id)
+                return SendOutcome(
+                    SendState.UNCERTAIN,
+                    "still_uncertain",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+            state = self._load()
+            live = state["batches"][attempt_id]
+            if outcome.state is SendState.CONFIRMED:
+                self._refresh_batch(state, live)
+                if live["state"] == "uncertain":
+                    live["state"] = "active"
+            else:
+                live["state"] = "uncertain"
+            self._save(state)
+            return replace(
+                outcome,
+                attempt_id=attempt_id,
+                part_index=target_index,
+                parts_total=live["parts_total"],
+                parts_confirmed=live["parts_confirmed"],
+            )
+        entry = state["ledger"].get(attempt_id)
+        if entry is None or entry["binding_id"] != binding.binding_id:
+            return SendOutcome(SendState.REFUSED, "attempt_unknown", attempt_id)
+        if entry["state"] == "confirmed":
+            return SendOutcome(
+                SendState.CONFIRMED, entry["reason"], attempt_id, entry["node_id"]
+            )
+        if entry["state"] not in ("uncertain", "dispatched"):
+            return SendOutcome(SendState.REFUSED, "not_reconcilable", attempt_id)
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._fail(state, binding, problem)
+            return SendOutcome(SendState.STOPPED, problem, attempt_id)
+        outcome = self._evaluate_readback(
+            binding, attempt_id, confirm_reason="reconciled"
+        )
+        if outcome is not None:
+            return outcome
+        fresh = self._load()
+        latch = fresh["stopped"].get(binding.session_id)
+        if latch is not None:
+            return SendOutcome(SendState.STOPPED, latch, attempt_id)
+        return SendOutcome(SendState.UNCERTAIN, "still_uncertain", attempt_id)
+
+    def recover_inflight(self, session_id: str) -> list[str]:
+        """After a host restart: DISPATCHED-without-confirmation becomes
+        UNCERTAIN (possibly sent), including its logical batch."""
+        state = self._load()
+        recovered = []
+        for entry in state["ledger"].values():
+            if entry["session_id"] == session_id and entry["state"] == "dispatched":
+                entry["state"] = "uncertain"
+                entry["reason"] = "host_restarted"
+                recovered.append(entry["attempt_id"])
+                self._audit(
+                    state,
+                    "send_uncertain",
+                    session_id=session_id,
+                    attempt_id=entry["attempt_id"],
+                    reason="host_restarted",
+                )
+        for batch in state["batches"].values():
+            if batch["session_id"] != session_id or batch["state"] != "active":
+                continue
+            if any(pid in recovered for pid in batch["part_attempt_ids"]):
+                batch["state"] = "uncertain"
+                self._audit(
+                    state,
+                    "batch_uncertain",
+                    session_id=session_id,
+                    attempt_id=batch["attempt_id"],
+                    reason="host_restarted",
+                )
+        if recovered:
+            self._save(state)
+        return recovered
+
+
+def _hash(text: str) -> str:
+    return text_hash(text)
