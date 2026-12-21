@@ -50,7 +50,9 @@ import pytest
 # Caps (INVARIANTS I3: deadlines/caps are total and hostile values rejected)
 # ---------------------------------------------------------------------------
 
-MAX_TEXT_CHARS = 2000
+PORTION_CHARS = 2000  # one Arena message portion; longer texts continue visibly
+MAX_TOTAL_CHARS = 200_000  # resource bound for one logical message, refusal is explicit
+MAX_TEXT_CHARS = PORTION_CHARS  # legacy alias (single-portion size)
 MAX_READ_BATCH = 50
 MAX_MESSAGE_CHARS = 20_000
 MAX_TTL_SECONDS = 8 * 3600
@@ -125,8 +127,11 @@ class FakeArenaPage:
     # Fault knobs for lifecycle/ack tests. Defaults are the happy path.
     ack_behavior: str = "ok"  # "ok" | "drop" (result lost after the click)
     drop_send: bool = False  # click happens, message silently never lands
+    corrupt_draft: bool = False  # composer value differs from intent at click time
     send_delay_seconds: float = 0.0
     read_hook: object = None  # trusted test hook: callable(page), never input
+    manual_own_sends: int = 0  # owner typed-and-sent in the page outside the transport
+    composer_value: str = ""
 
     page_instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     sent_attempt_ids: set[str] = field(default_factory=set)
@@ -142,6 +147,11 @@ class FakeArenaPage:
         self._next_node += 1
         self.messages.append(FakeMessage(self._next_node, role, text))
         return self._next_node
+
+    def simulate_user_send(self, text: str) -> int:
+        """The owner manually sends in this page (concurrent same-text risk)."""
+        self.manual_own_sends += 1
+        return self.seed("own", text)
 
     def materialize_due(self) -> None:
         now = self.clock.now()
@@ -182,6 +192,7 @@ class FakeArenaPage:
             "send_present": self.send_present and not self.login_wall,
             "streaming": self.streaming,
             "last_node_id": self._next_node,
+            "manual_own_sends": self.manual_own_sends,
         }
 
     def read_messages(self, after_node_id: int, limit: int) -> list[dict]:
@@ -205,8 +216,30 @@ class FakeArenaPage:
                 break
         return out
 
-    def compose_and_send(self, text: str, attempt_id: str) -> dict:
-        """Page-side send. Returns pre-click refusals without touching Send."""
+    def compose_and_send(
+        self,
+        text: str,
+        attempt_id: str,
+        expected_origin: str | None = None,
+        expected_conversation_key: str | None = None,
+        expected_page_instance_id: str | None = None,
+    ) -> dict:
+        """Page-side send. Identity is re-checked in-page immediately before
+        the click (the injected unit is atomic), the draft is verified
+        exactly, and only then is Send clicked once. All refusals here
+        are proven pre-click."""
+        if expected_origin is not None and self.origin != expected_origin:
+            return {"clicked": False, "reason": "identity_changed"}
+        if (
+            expected_conversation_key is not None
+            and self.conversation_key != expected_conversation_key
+        ):
+            return {"clicked": False, "reason": "identity_changed"}
+        if (
+            expected_page_instance_id is not None
+            and self.page_instance_id != expected_page_instance_id
+        ):
+            return {"clicked": False, "reason": "identity_changed"}
         if self.login_wall:
             return {"clicked": False, "reason": "login_wall"}
         if not self.composer_present or not self.send_present:
@@ -215,9 +248,14 @@ class FakeArenaPage:
             return {"clicked": False, "reason": "streaming"}
         if attempt_id in self.sent_attempt_ids:
             return {"clicked": False, "reason": "duplicate_attempt_in_page"}
+        # Compose, then verify the draft is EXACTLY the intended text.
+        self.composer_value = text[:-1] if self.corrupt_draft else text
+        if self.composer_value != text:
+            return {"clicked": False, "reason": "draft_mismatch"}
         # Write the attempt marker BEFORE the click (in-page write-ahead).
         self.sent_attempt_ids.add(attempt_id)
         self.click_count += 1
+        self.composer_value = ""
         if self.drop_send:
             return {"clicked": True, "reason": "ok"}
         self._next_node += 1
@@ -394,6 +432,10 @@ class SendOutcome:
     reason: str
     attempt_id: str
     message_node_id: int | None = None
+    # Ordered-portion accounting for long logical messages (single sends: 1/0|1).
+    part_index: int = 0
+    parts_total: int = 1
+    parts_confirmed: int = 0
 
 
 @dataclass
@@ -405,18 +447,45 @@ class _Attempt:
     state: str  # prepared|dispatched|confirmed|refused|uncertain
     reason: str = ""
     node_id: int | None = None
+    # Identity snapshot taken at dispatch. Readback may only confirm from
+    # nodes AFTER pre_cursor in this exact page instance; older identical
+    # messages can never confirm a newer send (review #222 regression).
+    pre_cursor: int = 0
+    page_instance_id: str = ""
+    external_own_at_dispatch: int = 0
+    dispatch_evidence: str = ""  # clicked|ack_lost|host_error
 
 
 def _validate_text(text) -> str | None:
     if not isinstance(text, str) or not text.strip():
         return "text_rejected"
-    if len(text) > MAX_TEXT_CHARS:
-        return "text_rejected"
+    if len(text) > MAX_TOTAL_CHARS:
+        return "text_too_long"
     for ch in text:
         code = ord(ch)
         if code == 0x7F or (code < 0x20 and ch not in "\n\t") or 0x80 <= code <= 0x9F:
             return "text_rejected"
     return None
+
+
+def _split_portions(text: str, cap: int = PORTION_CHARS) -> list[str]:
+    """Split into ordered portions whose concatenation is EXACTLY `text`.
+
+    Prefers a newline boundary in the second half of the window; falls
+    back to a code-point slice (Python strings slice by code point, so
+    astral characters are never halved). No characters are added,
+    dropped, or normalized — assembly is `"".join(portions) == text`.
+    """
+    portions: list[str] = []
+    rest = text
+    while len(rest) > cap:
+        window = rest[:cap]
+        cut = window.rfind("\n", cap // 2)
+        cut = cut + 1 if cut >= 0 else cap
+        portions.append(rest[:cut])
+        rest = rest[cut:]
+    portions.append(rest)
+    return portions
 
 
 class ScopedTabTransport:
@@ -456,25 +525,43 @@ class ScopedTabTransport:
 
     def status(self, session_id: str) -> dict:
         state = self._load()
-        binding = state["bindings"].get(session_id)
+        # One coordinator session may hold several immutable tab bindings
+        # (O #219: exactly two tabs). Stop/uncertainty are session-wide.
+        owned = [
+            b for b in state["bindings"].values() if b["session_id"] == session_id
+        ]
+        owned.sort(key=lambda b: b["tab_id"])
+        active = [
+            b for b in owned if self._clock.now() <= b["expires_at"]
+        ]
         if session_id in state["stopped"]:
             visible, reason = "STOPPED", state["stopped"][session_id]
-        elif binding is None:
+        elif not owned:
             visible, reason = "UNBOUND", "no_binding"
-        elif self._clock.now() > binding["expires_at"]:
+        elif not active:
             visible, reason = "EXPIRED", "session_expired"
         else:
             visible, reason = "ARMED", "ok"
         attempts = [
             a for a in state["ledger"].values() if a["session_id"] == session_id
         ]
+        first = (active or owned or [None])[0]
         return {
             "session_id": session_id,
             "state": visible,
             "reason": reason,
-            "tab_id": binding["tab_id"] if binding else None,
-            "origin": binding["origin"] if binding else None,
-            "conversation_key": binding["conversation_key"] if binding else None,
+            "tab_id": first["tab_id"] if first else None,
+            "origin": first["origin"] if first else None,
+            "conversation_key": first["conversation_key"] if first else None,
+            "binding_count": len(owned),
+            "bindings": [
+                {
+                    "tab_id": b["tab_id"],
+                    "origin": b["origin"],
+                    "conversation_key": b["conversation_key"],
+                }
+                for b in owned
+            ],
             "attempts": {
                 s: sum(1 for a in attempts if a["state"] == s)
                 for s in ("confirmed", "refused", "uncertain", "dispatched")
@@ -498,21 +585,28 @@ class ScopedTabTransport:
     # -- binding validation (runs before EVERY operation) ---------------------
 
     def _validate(self, state: dict, binding: TabBinding) -> str | None:
-        """Return None if the binding is live, else the stop reason."""
-        stored = state["bindings"].get(binding.session_id)
-        if stored is None or stored["binding_id"] != binding.binding_id:
-            return "binding_unknown"
-        if binding.session_id in state["stopped"]:
-            return state["stopped"][binding.session_id]
-        if self._clock.now() > binding.expires_at:
-            return "session_expired"
+        """Return None if the binding is live, else the stop reason.
+
+        Every presented field — including `expires_at` — must equal the
+        trusted stored binding, and expiry is enforced from the STORED
+        value. A forged/extended expiry therefore fails as `wrong_tab`
+        even before the stored expiry check (review #222 regression).
+        """
+        stored = state["bindings"].get(binding.binding_id)
         if (
-            stored["tab_id"] != binding.tab_id
+            stored is None
+            or stored["session_id"] != binding.session_id
+            or stored["tab_id"] != binding.tab_id
             or stored["origin"] != binding.origin
             or stored["conversation_key"] != binding.conversation_key
             or stored["page_instance_id"] != binding.page_instance_id
+            or stored["expires_at"] != binding.expires_at
         ):
-            return "wrong_tab"
+            return "wrong_tab" if stored is not None else "binding_unknown"
+        if binding.session_id in state["stopped"]:
+            return state["stopped"][binding.session_id]
+        if self._clock.now() > stored["expires_at"]:
+            return "session_expired"
         # Tab-URL check first: a navigation away from the designated origin
         # is an origin mismatch even though injection there would also be
         # denied. (Real Chrome caveat: without the broad `tabs` permission
@@ -536,6 +630,11 @@ class ScopedTabTransport:
             return "stale_page"
         if probe["login_wall"]:
             return "login_wall"
+        # Re-check the stop latch LAST, from fresh storage: a stop that
+        # lands during the probe above must still block dispatch.
+        fresh = self._load()
+        if binding.session_id in fresh["stopped"]:
+            return fresh["stopped"][binding.session_id]
         return None
 
     def _fail_stop(self, binding: TabBinding, reason: str) -> None:
@@ -560,9 +659,15 @@ class ScopedTabTransport:
         state = self._load()
         if session_id in state["stopped"]:
             return BindOutcome(False, None, "session_stopped")
-        existing = state["bindings"].get(session_id)
-        if existing is not None and self._clock.now() <= existing["expires_at"]:
-            return BindOutcome(False, None, "binding_exists")
+        # A session may designate several tabs (distinct conversations);
+        # re-designating the same conversation while active is refused.
+        for existing in state["bindings"].values():
+            if (
+                existing["session_id"] == session_id
+                and existing["conversation_key"] == expected_conversation_key
+                and self._clock.now() <= existing["expires_at"]
+            ):
+                return BindOutcome(False, None, "binding_exists")
         try:
             probe = self._host.scripting_execute(tab_id, "probe")
         except HostError as exc:
@@ -584,7 +689,7 @@ class ScopedTabTransport:
             page_instance_id=probe["page_instance_id"],
             expires_at=self._clock.now() + ttl,
         )
-        state["bindings"][session_id] = asdict(binding)
+        state["bindings"][binding.binding_id] = asdict(binding)
         self._audit(
             state,
             "bind",
@@ -627,19 +732,82 @@ class ScopedTabTransport:
 
     # -- message search (readback / reconciliation; never sends) ----------------
 
-    def _search_own(self, binding: TabBinding, after: int, text_hash: str):
+    def _scan_candidates(
+        self, binding: TabBinding, after: int, text_hash: str
+    ) -> tuple[list[int], str]:
+        """All own-message node ids matching `text_hash` STRICTLY AFTER
+        `after` (the attempt's persisted pre-dispatch cursor). Returns
+        ([], reason) when a validated read fails."""
+        found: list[int] = []
         cursor = after
-        for _ in range(20):  # bounded paging
+        for page_index in range(20):  # bounded paging
             outcome = self.read(binding, cursor)
             if not outcome.ok:
-                return None, outcome.reason
+                # A failure on a later page (e.g. stop landing mid-scan)
+                # does not erase candidates already observed; a failure
+                # on the first page proves nothing.
+                if page_index == 0 and not found:
+                    return [], outcome.reason
+                break
             for row in outcome.messages:
                 if row["role"] == "own" and _text_hash(row["text"]) == text_hash:
-                    return row["node_id"], "ok"
-            if not outcome.messages:
-                return None, "not_found"
+                    found.append(row["node_id"])
+            if not outcome.messages or outcome.next_cursor == cursor:
+                break
             cursor = outcome.next_cursor
-        return None, "not_found"
+        return found, "ok"
+
+    def _evaluate_readback(
+        self, binding: TabBinding, attempt_id: str, confirm_reason: str = "readback_found"
+    ) -> SendOutcome | None:
+        """Decide from post-cursor candidates. None = no candidate yet.
+
+        Exactly one candidate with no concurrent manual own-send in the
+        dispatch window confirms. Zero candidates proves nothing.
+        Multiple candidates, or any candidate while the owner manually
+        sent during the window, is AMBIGUOUS: DOM readback cannot
+        attribute the node, so the attempt stays UNCERTAIN and the whole
+        session stops (fail-dark) for owner resolution.
+        """
+        state = self._load()
+        entry = state["ledger"][attempt_id]
+        nodes, reason = self._scan_candidates(
+            binding, entry["pre_cursor"], entry["text_hash"]
+        )
+        if reason != "ok":
+            return None  # validation/stop handled by caller paths
+        if not nodes:
+            return None
+        ambiguous = len(nodes) > 1
+        if not ambiguous:
+            try:
+                probe = self._host.scripting_execute(binding.tab_id, "probe")
+                ambiguous = (
+                    probe["manual_own_sends"] > entry["external_own_at_dispatch"]
+                )
+            except HostError:
+                ambiguous = True
+        if ambiguous:
+            state = self._load()
+            entry = state["ledger"][attempt_id]
+            entry["state"] = "uncertain"
+            entry["reason"] = "ambiguous_readback"
+            self._audit(
+                state,
+                "send_uncertain",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                reason="ambiguous_readback",
+                candidates=len(nodes),
+            )
+            self._stop_locked(state, binding.session_id, "ambiguous_identity")
+            self._save(state)
+            return SendOutcome(
+                SendState.UNCERTAIN, "ambiguous_readback", attempt_id
+            )
+        return self._mark_confirmed(
+            binding, attempt_id, nodes[0], reason=confirm_reason
+        )
 
     # -- send ---------------------------------------------------------------------
 
@@ -651,11 +819,67 @@ class ScopedTabTransport:
         attempt_id: str,
         deadline_seconds: float = 10.0,
     ) -> SendOutcome:
+        """Send one logical message. Texts longer than one portion are
+        carried as ordered portions (see `_split_portions`): each portion
+        is draft-verified, dispatched once, and readback-confirmed before
+        the next is attempted. An UNCERTAIN or STOPPED portion stops the
+        whole logical message — no later portion is sent and the uncertain
+        portion is never retried. Concatenated confirmed portions always
+        reassemble to the exact original text."""
         deadline = _check_seconds(
             deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
         )
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attempt_id or ""):
             raise ValueError("attempt_id must be a bounded atom")
+        bad_text = _validate_text(text)
+        if bad_text is not None:
+            return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
+        portions = _split_portions(text)
+        confirmed = 0
+        last_node: int | None = None
+        for index, portion in enumerate(portions):
+            part_attempt = (
+                attempt_id if len(portions) == 1 else f"{attempt_id}-p{index}"
+            )
+            outcome = self._send_one(
+                binding,
+                portion,
+                attempt_id=part_attempt,
+                deadline_seconds=deadline,
+            )
+            if outcome.state is SendState.CONFIRMED:
+                confirmed += 1
+                last_node = outcome.message_node_id
+                continue
+            return replace(
+                outcome,
+                attempt_id=attempt_id,
+                part_index=index,
+                parts_total=len(portions),
+                parts_confirmed=confirmed,
+                message_node_id=last_node,
+            )
+        return SendOutcome(
+            SendState.CONFIRMED,
+            "readback_found",
+            attempt_id,
+            last_node,
+            part_index=len(portions) - 1,
+            parts_total=len(portions),
+            parts_confirmed=confirmed,
+        )
+
+    def _send_one(
+        self,
+        binding: TabBinding,
+        text: str,
+        *,
+        attempt_id: str,
+        deadline_seconds: float,
+    ) -> SendOutcome:
+        deadline = _check_seconds(
+            deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
+        )
         text_hash = _text_hash(text) if isinstance(text, str) else ""
         state = self._load()
         problem = self._validate(state, binding)
@@ -673,6 +897,18 @@ class ScopedTabTransport:
             if entry["state"] in ("dispatched", "confirmed", "uncertain"):
                 return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
             # refused (proven pre-dispatch): safe to re-prepare same intent.
+        # One in-flight send per session: a reentrant/concurrent send while
+        # another attempt is DISPATCHED (awaiting readback) is refused
+        # before it can write a ledger entry or click anything.
+        inflight = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "dispatched"
+        ]
+        if inflight:
+            return SendOutcome(
+                SendState.REFUSED, "send_in_progress", attempt_id
+            )
         pending = [
             a
             for a in state["ledger"].values()
@@ -687,8 +923,9 @@ class ScopedTabTransport:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
         probe = self._host.scripting_execute(binding.tab_id, "probe")
         pre_cursor = probe["last_node_id"]
-        # Write-ahead: DISPATCHED is persisted BEFORE the click can happen.
-        # A crash after this point yields UNCERTAIN, never a blind retry.
+        # Write-ahead: DISPATCHED (with the pre-dispatch cursor and page
+        # identity) is persisted BEFORE the click can happen. A crash
+        # after this point yields UNCERTAIN, never a blind retry.
         entry = _Attempt(
             attempt_id=attempt_id,
             session_id=binding.session_id,
@@ -696,6 +933,10 @@ class ScopedTabTransport:
             text_hash=text_hash,
             state="dispatched",
             reason="dispatching",
+            pre_cursor=pre_cursor,
+            page_instance_id=binding.page_instance_id,
+            external_own_at_dispatch=probe["manual_own_sends"],
+            dispatch_evidence="dispatching",
         )
         state["ledger"][attempt_id] = asdict(entry)
         self._audit(
@@ -705,26 +946,58 @@ class ScopedTabTransport:
             attempt_id=attempt_id,
             text_sha256=text_hash[:16],
             text_len=len(text),
+            pre_cursor=pre_cursor,
         )
         self._save(state)
+        # Re-validate identity/stop immediately before dispatch. Failure
+        # here is still proven pre-click, so the attempt is REFUSED (not
+        # UNCERTAIN) while the session stops fail-dark.
+        state = self._load()
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._stop_locked(state, binding.session_id, problem)
+            entry = state["ledger"][attempt_id]
+            entry["state"] = "refused"
+            entry["reason"] = problem
+            self._audit(
+                state,
+                "send_refused",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                reason=problem,
+            )
+            self._save(state)
+            return SendOutcome(SendState.STOPPED, problem, attempt_id)
         try:
             result = self._host.scripting_execute(
-                binding.tab_id, "compose_and_send", (text, attempt_id)
+                binding.tab_id,
+                "compose_and_send",
+                (
+                    text,
+                    attempt_id,
+                    binding.origin,
+                    binding.conversation_key,
+                    binding.page_instance_id,
+                ),
             )
         except AckLost:
-            return self._after_possible_dispatch(binding, attempt_id, pre_cursor)
+            state = self._load()
+            state["ledger"][attempt_id]["dispatch_evidence"] = "ack_lost"
+            self._save(state)
+            return self._after_possible_dispatch(binding, attempt_id)
         except HostError as exc:  # platform died at/before the click point
             return self._mark_uncertain(
                 binding, attempt_id, f"host_error:{exc.reason}"
             )
         if not result["clicked"]:
-            return self._mark_refused(
-                binding, attempt_id, result["reason"]
-            )
-        return self._poll_readback(binding, attempt_id, pre_cursor, deadline)
+            return self._mark_refused(binding, attempt_id, result["reason"])
+        state = self._load()
+        state["ledger"][attempt_id]["dispatch_evidence"] = "clicked"
+        self._save(state)
+        return self._poll_readback(binding, attempt_id, deadline)
 
     def _poll_readback(
-        self, binding: TabBinding, attempt_id: str, pre_cursor: int, deadline: float
+        self, binding: TabBinding, attempt_id: str, deadline: float
     ) -> SendOutcome:
         started = self._clock.now()
         while True:
@@ -733,20 +1006,17 @@ class ScopedTabTransport:
                 # Stop observed before readback evidence: never confirm.
                 entry = state["ledger"].get(attempt_id)
                 if entry and entry["state"] == "dispatched":
-                    found, _ = self._search_own(
-                        binding, pre_cursor, entry["text_hash"]
+                    return self._mark_uncertain(
+                        binding, attempt_id, "stopped_during_readback"
                     )
-                    if found is not None:
-                        return self._mark_confirmed(
-                            binding, attempt_id, found, reconciled=True
-                        )
-                return self._mark_uncertain(
-                    binding, attempt_id, "stopped_during_readback"
+                return SendOutcome(
+                    SendState.STOPPED,
+                    state["stopped"][binding.session_id],
+                    attempt_id,
                 )
-            entry = state["ledger"][attempt_id]
-            found, _ = self._search_own(binding, pre_cursor, entry["text_hash"])
-            if found is not None:
-                return self._mark_confirmed(binding, attempt_id, found)
+            outcome = self._evaluate_readback(binding, attempt_id)
+            if outcome is not None:
+                return outcome
             if self._clock.now() - started >= deadline:
                 return self._mark_uncertain(
                     binding, attempt_id, "readback_timeout"
@@ -754,18 +1024,14 @@ class ScopedTabTransport:
             self._clock.advance(POLL_INTERVAL_SECONDS)
 
     def _after_possible_dispatch(
-        self, binding: TabBinding, attempt_id: str, pre_cursor: int
+        self, binding: TabBinding, attempt_id: str
     ) -> SendOutcome:
-        state = self._load()
-        entry = state["ledger"][attempt_id]
-        found, reason = self._search_own(binding, pre_cursor, entry["text_hash"])
-        if found is not None:
-            return self._mark_confirmed(
-                binding, attempt_id, found, reconciled=True, reason="ack_lost"
-            )
-        return self._mark_uncertain(
-            binding, attempt_id, f"ack_lost:{reason}"
-        )
+        outcome = self._evaluate_readback(binding, attempt_id)
+        if outcome is not None:
+            if outcome.state is SendState.CONFIRMED:
+                return replace(outcome, reason="ack_lost")
+            return outcome
+        return self._mark_uncertain(binding, attempt_id, "ack_lost")
 
     def _mark_confirmed(
         self,
@@ -843,11 +1109,13 @@ class ScopedTabTransport:
             self._stop_locked(state, binding.session_id, problem)
             self._save(state)
             return SendOutcome(SendState.STOPPED, problem, attempt_id)
-        found, _ = self._search_own(binding, 0, entry["text_hash"])
-        if found is not None:
-            return self._mark_confirmed(
-                binding, attempt_id, found, reconciled=True, reason="reconciled"
-            )
+        # Search ONLY after the attempt's persisted pre-dispatch cursor:
+        # an older identical own-message can never confirm this send.
+        outcome = self._evaluate_readback(
+            binding, attempt_id, confirm_reason="reconciled"
+        )
+        if outcome is not None:
+            return outcome  # CONFIRMED(reconciled) or UNCERTAIN+STOPPED(ambiguous)
         return SendOutcome(
             SendState.UNCERTAIN, "still_uncertain", attempt_id
         )
@@ -990,6 +1258,8 @@ globalThis.__elariaAdapter = (() => {
     if (!composer || !button) { return { clicked: false, reason: "composer_missing" }; }
     root.setAttribute(marker, "1");
     setComposerValue(composer, text);
+    const draft = composer.isContentEditable ? composer.innerText : composer.value;
+    if (draft !== text) { return { clicked: false, reason: "draft_mismatch" }; }
     button.click();
     return { clicked: true };
   }
@@ -1056,8 +1326,10 @@ def test_correct_routing_two_designated_tabs_no_cross_leak(world):
     clock, host, _page_a, tab_a, _owner_tab, transport = world
     page_b = make_page(clock, key="conv-b")
     tab_b = host.open_tab(page_b)
-    bind_a = designate(transport, tab_a, session="sa", key="conv-main")
-    bind_b = designate(transport, tab_b, session="sb", key="conv-b")
+    # O #219 shape: exactly two tabs inside ONE coordinator session.
+    bind_a = designate(transport, tab_a, session="coord", key="conv-main")
+    bind_b = designate(transport, tab_b, session="coord", key="conv-b")
+    assert transport.status("coord")["binding_count"] == 2
     out = transport.send(bind_a, "relay for A", attempt_id="att-a1")
     assert out.state is SendState.CONFIRMED
     texts_a = [m["text"] for m in transport.read(bind_a).messages]
@@ -1363,9 +1635,14 @@ def test_refused_while_streaming_safe_to_retry_same_attempt(world):
 def test_text_validation_refuses_before_dispatch(world):
     _clock, _host, page, tab_id, _owner_tab, transport = world
     binding = designate(transport, tab_id)
-    for bad in ("", "   ", "x" * (MAX_TEXT_CHARS + 1), "bad\x00text"):
+    for bad in ("", "   ", "bad\x00text"):
         out = transport.send(binding, bad, attempt_id=f"bad-{len(bad)}")
         assert out.state is SendState.REFUSED and out.reason == "text_rejected"
+    too_long = transport.send(
+        binding, "x" * (MAX_TOTAL_CHARS + 1), attempt_id="bad-toolong"
+    )
+    assert too_long.state is SendState.REFUSED
+    assert too_long.reason == "text_too_long"
     assert page.click_count == 0
 
 
@@ -1530,6 +1807,255 @@ def test_no_message_text_in_audit_or_status(world):
 
 
 # ---------------------------------------------------------------------------
+# Review #222 regressions: readback identity, forged expiry, concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_ignores_older_identical_message(world):
+    # Exact reviewer repro: an OLD own-message with the same text must not
+    # confirm a newer send that silently never landed.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    page.seed("own", "same text X")
+    page.drop_send = True
+    binding = designate(transport, tab_id)
+    out = transport.send(
+        binding, "same text X", attempt_id="a1", deadline_seconds=2
+    )
+    assert out.state is SendState.UNCERTAIN
+    rec = transport.reconcile(binding, "a1")
+    assert rec.state is SendState.UNCERTAIN
+    assert rec.reason == "still_uncertain"
+    assert page.click_count == 1  # our click happened once, landed never
+    own = [m for m in page.messages if m.role == "own"]
+    assert len(own) == 1  # only the pre-existing old message
+
+
+def test_forged_extended_expiry_rejected_against_stored_binding(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id, ttl=2)
+    _clock.advance(3)  # genuine expiry now passed
+    forged = replace(binding, expires_at=_clock.now() + 100)
+    out = transport.send(forged, "must not send", attempt_id="a1")
+    assert out.state is SendState.STOPPED
+    assert out.reason == "wrong_tab"
+    assert page.click_count == 0
+    assert transport.status("s1")["state"] == "STOPPED"
+    genuine = transport.read(binding)
+    assert not genuine.ok  # stored expiry/latch enforced, never the presented copy
+
+
+def test_manual_same_text_candidate_ambiguous_stops_session(world):
+    # Our delayed send never lands (drop), the owner manually sends the
+    # same text: DOM readback cannot attribute that node to us.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    page.drop_send = True
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, "ambiguous", attempt_id="a1", deadline_seconds=2)
+    assert out.state is SendState.UNCERTAIN
+    page.simulate_user_send("ambiguous")
+    rec = transport.reconcile(binding, "a1")
+    assert rec.state is SendState.UNCERTAIN
+    assert rec.reason == "ambiguous_readback"
+    assert transport.status("s1")["state"] == "STOPPED"
+    assert transport.status("s1")["reason"] == "ambiguous_identity"
+
+
+def test_concurrent_manual_and_delayed_same_text_ambiguous(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    page.send_delay_seconds = 30.0
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, "both", attempt_id="a1", deadline_seconds=2)
+    assert out.state is SendState.UNCERTAIN
+    page.simulate_user_send("both")  # manual copy lands immediately after cursor
+    _clock.advance(31)  # our delayed copy lands too: two candidates
+    rec = transport.reconcile(binding, "a1")
+    assert rec.state is SendState.UNCERTAIN
+    assert rec.reason == "ambiguous_readback"
+    assert transport.status("s1")["reason"] == "ambiguous_identity"
+
+
+def test_lost_ack_with_dropped_send_stays_uncertain(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    page.ack_behavior = "drop"
+    page.drop_send = True
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, "ghost", attempt_id="a1")
+    assert out.state is SendState.UNCERTAIN
+    assert page.click_count == 1
+    rec = transport.reconcile(binding, "a1")
+    assert rec.state is SendState.UNCERTAIN
+    retry = transport.send(binding, "ghost", attempt_id="a1")
+    assert retry.state is SendState.REFUSED
+    assert retry.reason == "duplicate_attempt"
+    assert page.click_count == 1
+
+
+def test_reentrant_concurrent_send_refused_in_progress(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    captured: dict = {}
+
+    def hook(_page):
+        if "out" not in captured:
+            captured["out"] = transport.send(
+                binding, "concurrent", attempt_id="a2"
+            )
+
+    page.read_hook = hook
+    out = transport.send(binding, "first", attempt_id="a1")
+    assert out.state is SendState.CONFIRMED
+    rival = captured["out"]
+    assert rival.state is SendState.REFUSED
+    assert rival.reason == "send_in_progress"
+    assert page.click_count == 1
+
+
+def test_stop_landing_before_dispatch_blocks_click(world):
+    # Stop arrives during the pre-dispatch revalidation probe: the attempt
+    # is proven pre-click (REFUSED in the ledger) and the session stops.
+    _clock, host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    original = host.scripting_execute
+    probes = {"n": 0}
+
+    def wrapped(tab_id_, func, args=()):
+        if func == "probe":
+            probes["n"] += 1
+            if probes["n"] == 3:  # validate=1, pre-cursor probe=2, revalidate=3
+                transport.stop("s1")
+        return original(tab_id_, func, args)
+
+    host.scripting_execute = wrapped
+    try:
+        out = transport.send(binding, "blocked at dispatch", attempt_id="a1")
+    finally:
+        host.scripting_execute = original
+    assert out.state is SendState.STOPPED
+    assert out.reason == "owner_stop"
+    assert page.click_count == 0
+    assert transport.status("s1")["attempts"]["refused"] == 1
+
+
+def test_session_wide_stop_and_uncertainty_cover_both_tabs(world):
+    _clock, host, page_a, tab_a, _owner_tab, transport = world
+    page_b = make_page(_clock, key="conv-b")
+    tab_b = host.open_tab(page_b)
+    bind_a = designate(transport, tab_a, session="coord", key="conv-main")
+    bind_b = designate(transport, tab_b, session="coord", key="conv-b")
+    page_a.drop_send = True
+    stuck = transport.send(
+        bind_a, "stuck in A", attempt_id="a1", deadline_seconds=2
+    )
+    assert stuck.state is SendState.UNCERTAIN
+    blocked = transport.send(bind_b, "must wait", attempt_id="b1")
+    assert blocked.state is SendState.REFUSED
+    assert blocked.reason == "uncertain_pending"  # session-wide, not per-tab
+    assert page_b.click_count == 0
+    transport.stop("coord")
+    assert not transport.read(bind_b).ok
+    assert transport.status("coord")["state"] == "STOPPED"
+
+
+# ---------------------------------------------------------------------------
+# Ordered portions: long multiline/Unicode messages, draft verification
+# ---------------------------------------------------------------------------
+
+LONG_TEXT = (
+    "Héllo wörld — ünïcode ✓ 🚀\n"
+    "これはテストです。日本語のテキスト。\n"
+    "Combining: e\u0301 a\u0308 o\u0303 and tabs\tinside\n"
+    "Ωμέγα αλφα βήτα γάμμα δέλτα έψιλον ζήτα ήτα θήτα.\n"
+) * 40  # ~4.6k chars, newline-terminated lines
+
+
+def test_split_portions_exact_assembly_and_astral_safety():
+    tricky = "a" * (PORTION_CHARS - 1) + "🚀" + "b" * 10
+    parts = _split_portions(tricky)
+    assert "".join(parts) == tricky
+    assert all(len(p) <= PORTION_CHARS for p in parts)
+    assert parts[0].endswith("🚀")  # astral char never halved
+    lines = _split_portions(LONG_TEXT)
+    assert "".join(lines) == LONG_TEXT
+    assert all(p.endswith("\n") for p in lines[:-1])
+    assert len(lines) >= 3
+
+
+def test_long_message_sent_in_ordered_confirmed_portions(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, LONG_TEXT, attempt_id="long1")
+    assert out.state is SendState.CONFIRMED
+    assert out.parts_total >= 3
+    assert out.parts_confirmed == out.parts_total
+    own_texts = [m.text for m in page.messages if m.role == "own"]
+    assert "".join(own_texts) == LONG_TEXT  # exact multiline/Unicode fidelity
+    assert page.click_count == out.parts_total
+
+
+def test_uncertain_portion_stops_long_send_without_retry(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+
+    def hook(p):
+        if any(m.role == "own" for m in p.messages):
+            p.drop_send = True  # portion 2 will silently not land
+
+    page.read_hook = hook
+    out = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", deadline_seconds=2
+    )
+    assert out.state is SendState.UNCERTAIN
+    assert out.parts_confirmed == 1
+    assert out.parts_total >= 3
+    assert page.click_count == 2  # portion 3 was never attempted
+    own = [m for m in page.messages if m.role == "own"]
+    assert len(own) == 1
+    retry = transport.send(binding, LONG_TEXT, attempt_id="long1")
+    assert retry.state is SendState.REFUSED  # confirmed portion 1 is duplicate
+    assert page.click_count == 2
+
+
+def test_stop_between_portions_halts_logical_message(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+
+    def hook(p):
+        if any(m.role == "own" for m in p.messages):
+            transport.stop("s1")
+
+    page.read_hook = hook
+    out = transport.send(binding, LONG_TEXT, attempt_id="long1")
+    assert out.state is SendState.STOPPED
+    assert out.parts_confirmed == 1
+    assert page.click_count == 1  # no later portion dispatched after stop
+
+
+def test_draft_mismatch_refused_pre_click_then_safe_retry(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    page.corrupt_draft = True
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, "verify the draft", attempt_id="a1")
+    assert out.state is SendState.REFUSED
+    assert out.reason == "draft_mismatch"
+    assert page.click_count == 0
+    page.corrupt_draft = False
+    retry = transport.send(binding, "verify the draft", attempt_id="a1")
+    assert retry.state is SendState.CONFIRMED  # REFUSED is proven pre-click
+    assert page.click_count == 1
+
+
+def test_short_unicode_message_roundtrips_exactly(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    text = "héllo 🚀\nsecond líne\twith tab — ünïcode e\u0301"
+    out = transport.send(binding, text, attempt_id="u1")
+    assert out.state is SendState.CONFIRMED
+    assert out.parts_total == 1
+    own = [m.text for m in page.messages if m.role == "own"]
+    assert own == [text]
+
+
+# ---------------------------------------------------------------------------
 # JS skeleton checks (syntax only; behavioral proof requires a real browser)
 # ---------------------------------------------------------------------------
 
@@ -1583,18 +2109,19 @@ def test_content_adapter_skeleton_never_focuses_or_reads_storage():
 
 
 def test_real_chrome_pilot_probe():
-    """Owner-laptop pilot gate. Skips honestly without Chrome + opt-in.
-
-    Follow reports/RPT-Z-browser-transport-220-20261221.md pilot steps;
-    this probe never substitutes for them.
+    """Browser PRESENCE probe only. It never executes a pilot — not when
+    Chrome is absent, and not when Chrome plus owner opt-in are present.
+    No pilot harness exists in this lane; `ELARIA_BROWSER_PILOT` is
+    deliberately ignored below. See the RPT-Z-220 report §8 for the
+    manual owner-supervised pilot steps this probe does not perform.
     """
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     if chrome is None:
         pytest.skip(
             "no Chrome/Chromium on PATH in this environment; "
-            "real-browser pilot not run (see RPT-Z-220 report)"
+            "presence probe only — it never executes a pilot (RPT-Z-220 §8)"
         )
     pytest.skip(
-        f"Chrome found at {chrome} but ELARIA_BROWSER_PILOT=1 owner "
-        "opt-in not set; pilot intentionally not run"
+        f"Chrome found at {chrome}; presence probe only — this test "
+        "never executes a pilot, with or without ELARIA_BROWSER_PILOT=1"
     )

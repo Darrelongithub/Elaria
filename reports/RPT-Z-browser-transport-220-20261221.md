@@ -100,10 +100,32 @@ prototype implements the discipline proposed for production:
    clicking. A crash anywhere after that line yields UNCERTAIN, never
    a blind retry. (Crash *before* the click but after the ledger write
    also yields UNCERTAIN — the safe direction.)
-2. **Readback confirms.** After the click, sends are confirmed only by
-   observing a new own-message node whose normalized text hash equals
-   the sent hash, within a total deadline. "Button clicked" is never
-   confirmation.
+2. **Readback confirms — from the dispatch cursor only.** The attempt
+   ledger persists, at write-ahead time, the pre-dispatch cursor (last
+   node id), page-instance id, binding id, and a concurrent-manual-send
+   counter. Confirmation searches **strictly after that cursor**: an
+   older own-message with identical text can never confirm a newer send
+   (the manager's #222 repro: old own "X" + silently dropped new "X"
+   previously false-confirmed via cursor-0 reconcile; now UNCERTAIN).
+   Confirmation also requires attribution to be unambiguous — exactly
+   one post-cursor candidate and no manual own-send during the window.
+   Multiple candidates, or a candidate after a manual same-window send,
+   is `ambiguous_readback`: DOM cannot attribute the node, so the
+   attempt stays UNCERTAIN **and the session stops**
+   (`ambiguous_identity`) for owner resolution. "Button clicked" is
+   never confirmation.
+2a. **Identity is checked against trusted storage, around dispatch.**
+   Validation compares *every* presented binding field — including
+   `expires_at` — against the stored binding and enforces the stored
+   expiry, so a forged extended expiry fails as `wrong_tab` (second
+   #222 repro). The stop latch is re-checked last in validation (a stop
+   landing during the probe still blocks), binding identity/stop are
+   re-validated immediately before dispatch (failure there is still
+   proven pre-click → REFUSED + session STOPPED), and the in-page
+   adapter re-checks origin/conversation/page-instance inside the same
+   injected unit before clicking. One send may be in flight per
+   session; a concurrent/reentrant send is REFUSED `send_in_progress`
+   before any ledger write or click.
 3. **REFUSED vs UNCERTAIN.** Pre-dispatch refusals (streaming in
    progress, composer missing, login wall before click, invalid text)
    are REFUSED and may be retried with the same attempt id. Anything
@@ -170,6 +192,13 @@ class ArenaTabTransport(Protocol):
     def status(self, session_id) -> dict: ...  # visible state, NO content
 ```
 
+Session shape (per manager review): one coordinator session may hold
+**multiple immutable tab bindings** (O's case: exactly two tabs) —
+`designate()` refuses only re-designating the same conversation while
+active. Stop, expiry-latch visibility, in-flight exclusion, and
+UNCERTAIN blocking are **session-wide**: an uncertain attempt in tab A
+blocks sends to tab B (`uncertain_pending`) until reconciled/stopped.
+
 Contract points O must honor (all enforced/surfaced by the mock):
 
 - `attempt_id` is minted by the coordinator, binds exactly one
@@ -184,8 +213,23 @@ Contract points O must honor (all enforced/surfaced by the mock):
   silently re-bound; re-designation needs a fresh owner act after stop.
 - Time values are hostile-checked (NaN/inf/≤0/over-cap rejected);
   deadlines are total across the whole send, not per poll (I3).
-- Caps: text ≤ 2000 chars, control bytes rejected, read batch ≤ 50,
-  per-message read truncation at 20 000 chars flagged `truncated`.
+- Caps and long messages: one Arena message portion is ≤ 2000 chars;
+  longer logical messages are carried as **ordered portions** with a
+  visible continuation (`SendOutcome.part_index/parts_total/
+  parts_confirmed`). Each portion is draft-verified exactly
+  (composer value must equal the portion before the single click;
+  `draft_mismatch` is a pre-click REFUSED), dispatched once, and
+  readback-confirmed before the next portion is attempted — portions
+  are never pipelined. Concatenated confirmed portions reassemble to
+  the exact original (multiline and Unicode/astral fidelity tested;
+  splitting prefers newline boundaries and never halves a code point;
+  no silent truncation anywhere — inbound over-long messages are
+  flagged `truncated` on read). An UNCERTAIN or STOPPED portion halts
+  the logical message: later portions are not sent and the uncertain
+  portion is never retried. The only hard refusal is an explicit
+  resource bound (whole logical message > 200 000 chars →
+  `text_too_long`, pre-dispatch). Control bytes are rejected; read
+  batch ≤ 50 pages.
 - Visible state (`ARMED/STOPPED/EXPIRED/UNBOUND` + reason + attempt
   counts) is always available without content; production must surface
   it (extension popup + coordinator status), with a stop control that
@@ -242,26 +286,43 @@ gate, the uinput sink, and the #218 watcher are all untouched.
 
 Verified in this sandbox (no Chrome, no network to Arena, no profiles):
 
-- `tests/test_z_browser_transport.py`: **47 passed, 1 skipped**.
-  The skip is honest: `test_real_chrome_pilot_probe` reports no
-  Chrome/Chromium on PATH and does not run. Coverage maps to #220
-  acceptance: correct two-tab routing with no cross-leak; owner focus
-  unchanged and zero activate calls across bind/read/send; wrong-tab
-  (forged binding), origin mismatch, conversation mismatch, stale page
-  (reload and replaced document), closed tab, discarded tab;
-  designate refusals (wrong origin/conversation, second designate,
-  extension absent, login wall, composer missing); owner stop
-  (including stop surviving an SW kill, and stop during readback);
-  expiry + hostile TTL/deadline rejection; duplicate attempts
-  (post-confirm and different-text), lost-ack reconciliation, silent
-  send failure → UNCERTAIN with retries blocked, delayed readback →
-  UNCERTAIN → reconcile CONFIRMED; REFUSED-while-streaming safe retry;
-  extension uninstall / host-permission revoke mid-session; SW-kill
-  in-flight recovery to UNCERTAIN; browser-restart invalidation;
-  read cursor paging, batch cap, truncation flag; canary privacy of
-  audit/status; manifest least-privilege assertions; `node --check`
-  on both JS skeletons; static guard that skeleton code never calls
-  `focus()` or touches storage/cookies.
+- `tests/test_z_browser_transport.py`: **61 passed, 1 skipped**.
+  The skip is a browser *presence* probe only
+  (`test_real_chrome_pilot_probe`): it reports no Chrome/Chromium on
+  PATH here, and — stated plainly — **it never executes a pilot under
+  any circumstances**, including with Chrome present and owner opt-in
+  set; no pilot harness exists in this lane and the opt-in variable is
+  deliberately ignored. Coverage maps to #220 acceptance plus the
+  manager's #222 review regressions: correct routing of two tabs in
+  ONE shared coordinator session with no cross-leak, session-wide
+  stop/uncertainty across both tabs; owner focus unchanged and zero
+  activate calls; wrong-tab (forged binding), origin mismatch,
+  conversation mismatch, stale page (reload and replaced document),
+  closed tab, discarded tab; designate refusals (wrong
+  origin/conversation, second designate, extension absent, login wall,
+  composer missing); owner stop (including stop surviving an SW kill,
+  stop during readback, and stop landing during pre-dispatch
+  revalidation); expiry enforced from the *stored* binding with forged
+  extended expiry rejected as `wrong_tab`, plus hostile TTL/deadline
+  rejection; duplicate attempts (post-confirm and different-text),
+  lost-ack reconciliation, silent send failure → UNCERTAIN with
+  retries blocked, delayed readback → UNCERTAIN → reconcile CONFIRMED;
+  **pre-cursor readback identity** (older identical own-message cannot
+  confirm a dropped send), **ambiguous identity → UNCERTAIN + session
+  STOP** for concurrent manual same-text sends (manual-only and
+  manual-plus-delayed variants), lost-ack-with-dropped-send staying
+  UNCERTAIN, reentrant concurrent send REFUSED `send_in_progress`;
+  REFUSED-while-streaming safe retry; extension uninstall /
+  host-permission revoke mid-session; SW-kill in-flight recovery to
+  UNCERTAIN; browser-restart invalidation; read cursor paging, batch
+  cap, truncation flag; ordered portions for long multiline/Unicode
+  text (exact reassembly, astral-safe splitting, draft-mismatch
+  pre-click refusal with safe retry, uncertain/stopped portion halts
+  the logical message with no retry, explicit `text_too_long` bound);
+  canary privacy of audit/status; manifest least-privilege assertions;
+  `node --check` on both JS skeletons (including draft verification);
+  static guard that skeleton code never calls `focus()` or touches
+  storage/cookies.
 - Ruff clean on the new test file; ownership guard results in §9 of
   the PR description (this report; commands below).
 - Not run: the full repository suite (sandbox lacks the project's
