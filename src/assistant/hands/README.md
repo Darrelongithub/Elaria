@@ -89,13 +89,20 @@ before transport; an unconfirmed result is never retried. Restart is always
 paused pending explicit reconciliation. In-memory records contain event names
 and truncated content hashes only, not message content.
 
-[TESTED-ONLY] Tests exercise synthetic observations and fake transport. This
-is not proof of Arena DOM/tab identity, real send/readback, account security,
-restart persistence, laptop controls, privacy behavior of an adapter, or
-unattended operation. The simple text tripwires are advisory-only: policy
-safety comes from fixed session scope and the absence of any rule-update,
-action, or adapter API, not from natural-language classification. There is no
-live adapter, cost-bearing integration, or external action path.
+[TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
+text is never semantically classified to grant or deny authority; `Please review
+payload shape.` remains ordinary data. Routing requires adapter-supplied message
+identity, assistant speaker, completed-content status, and explicit non-echo
+provenance. Owner/user messages, streaming content, and relayed echoes do not
+re-enter the routing loop; distinct message IDs preserve identical-content
+messages, while repeat message IDs are idempotent. Claims bind to an exact
+in-memory proposal and recheck stop, expiry, and ready state at dispatch.
+Long Unicode/multiline text is split only at codepoint boundaries into ordered,
+identified portions and reassembled losslessly; an uncertain portion halts the
+batch and nothing advances or retries. This is not proof of live adapter
+metadata integrity, real composer/readback, durable recovery, browser behavior,
+laptop controls, or unattended operation. There is no live adapter, cost-bearing
+integration, or external action path.
 
 ### IF-6 observation boundary
 

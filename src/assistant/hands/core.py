@@ -216,6 +216,7 @@ class SandboxCore:
 # production transport adapter. Inputs remain untrusted; rules are owner-set.
 from enum import Enum
 import hashlib
+import secrets
 import time
 
 
@@ -237,7 +238,7 @@ class PauseReason(str, Enum):
 
 @dataclass(frozen=True)
 class TabIdentity:
-    """Immutable, opaque identity assigned by trusted setup, never inferred from text."""
+    """Opaque immutable identity supplied by explicit owner setup."""
     tab_id: str
     session_nonce: str
 
@@ -272,9 +273,40 @@ class Observation:
     tab: TabIdentity
     text: str
     observed_at: float
-    # Explicit adapter flags; absent/uncertain state pauses rather than guessing.
+    message_id: str
+    speaker: str = "assistant"  # trusted adapter metadata, never inferred from text
+    complete: bool = True
     state: str = "ready"
     ambiguous: bool = False
+    relay_echo: bool = False
+
+
+@dataclass(frozen=True)
+class Portion:
+    batch_id: str
+    index: int
+    total: int
+    text: str
+
+
+def split_message(text: str, *, max_chars: int = 2000, batch_id: str = "fixture") -> tuple[Portion, ...]:
+    """Lossless Unicode-codepoint chunks; concatenation exactly reconstructs text."""
+    if not isinstance(text, str) or not text or max_chars < 1:
+        raise ValueError("non-empty text and positive portion limit required")
+    chunks = tuple(text[i:i + max_chars] for i in range(0, len(text), max_chars))
+    return tuple(Portion(batch_id, i + 1, len(chunks), chunk) for i, chunk in enumerate(chunks))
+
+
+def reassemble(portions: tuple[Portion, ...]) -> str:
+    if not portions:
+        raise ValueError("no portions")
+    first = portions[0]
+    if len(portions) != first.total or any(
+        p.batch_id != first.batch_id or p.total != first.total or p.index != i + 1
+        for i, p in enumerate(portions)
+    ):
+        raise ValueError("missing, reordered, or mixed message portions")
+    return "".join(p.text for p in portions)
 
 
 @dataclass(frozen=True)
@@ -282,7 +314,8 @@ class Relay:
     source: TabIdentity
     destination: TabIdentity
     text: str
-    dedupe_key: str
+    proposal_id: str
+    source_message_id: str
 
 
 @dataclass(frozen=True)
@@ -294,12 +327,13 @@ class Outcome:
 
 @dataclass
 class Coordinator:
-    """Small deterministic decision core suitable for fake tab/transport fixtures."""
+    """Deterministic decision core for fake tab/transport fixtures only."""
     rules: SessionRules
     started_at: float
     active: bool = True
     records: list[dict[str, str]] = field(default_factory=list)
-    seen: set[str] = field(default_factory=set)
+    seen_messages: set[tuple[str, str, str]] = field(default_factory=set)
+    proposals: dict[str, Relay] = field(default_factory=dict)
     sent: set[str] = field(default_factory=set)
     uncertain: set[str] = field(default_factory=set)
     timestamps: list[float] = field(default_factory=list)
@@ -321,7 +355,6 @@ class Coordinator:
         self._record("stopped")
 
     def _record(self, event: str, key: str = "") -> None:
-        # Never store message content, destinations supplied by a message, or prompts.
         self.records.append({"event": event, "key": key[:16]})
 
     def _pause(self, reason: PauseReason) -> Outcome:
@@ -343,18 +376,23 @@ class Coordinator:
             return self._pause(PauseReason.PROMPT if observation.state != "unknown" else PauseReason.SERVICE_CHANGED)
         if observation.state != "ready":
             return self._pause(PauseReason.SERVICE_CHANGED)
-        if not isinstance(observation.text, str) or not observation.text:
+        if not observation.complete:
+            self._record("streaming")
+            return Outcome("streaming")
+        if not isinstance(observation.text, str) or not observation.text or not observation.message_id:
             return self._pause(PauseReason.AMBIGUOUS)
-        digest = hashlib.sha256(observation.text.encode("utf-8")).hexdigest()
-        key = hashlib.sha256((observation.tab.session_nonce + ":" + digest).encode()).hexdigest()
-        if key in self.seen:
-            self._record("duplicate-observation", key)
+        # Speaker/echo provenance is adapter metadata. User/owner utterances and
+        # our own relayed echoes are not assistant replies to relay onward.
+        if observation.relay_echo or observation.speaker in {"owner", "user"}:
+            self._record("echo-or-owner")
+            return Outcome("ignored")
+        if observation.speaker != "assistant":
+            return self._pause(PauseReason.AMBIGUOUS)
+        identity = (observation.tab.session_nonce, observation.message_id, observation.speaker)
+        if identity in self.seen_messages:
+            self._record("duplicate-message")
             return Outcome("duplicate")
-        # Never turn inbound text into rules, a tab identity, tool/action, or spending authority.
-        lowered = observation.text.casefold()
-        if any(token in lowered for token in ("change the rules", "new destination", "send to ", "password", "api key", "credential", "budget", "spend", "purchase", "pay")):
-            return self._pause(PauseReason.BUDGET if any(token in lowered for token in ("budget", "spend", "purchase", "pay")) else PauseReason.RULE_CHANGE if "rule" in lowered else PauseReason.DESTINATION if "destination" in lowered or "send to " in lowered else PauseReason.PROMPT)
-        self.seen.add(key)
+        self.seen_messages.add(identity)
         self.count += 1
         self.timestamps = [t for t in self.timestamps if now - t < 60]
         if self.count > self.rules.max_messages:
@@ -362,54 +400,73 @@ class Coordinator:
         if len(self.timestamps) >= self.rules.max_per_minute:
             return self._pause(PauseReason.RATE_LIMIT)
         self.timestamps.append(now)
-        if self._last_source is observation.tab:
+        if self._last_source == observation.tab:
             self._turns += 1
             if self._turns >= self.rules.max_messages:
                 return self._pause(PauseReason.LOOP_LIMIT)
         else:
             self._last_source, self._turns = observation.tab, 1
         destination = next(tab for tab in self.rules.tabs if tab != observation.tab)
-        self._record("observed", key)
-        return Outcome("relay-ready", Relay(observation.tab, destination, observation.text, key))
+        proposal_id = secrets.token_hex(16)
+        relay = Relay(observation.tab, destination, observation.text, proposal_id, observation.message_id)
+        self.proposals[proposal_id] = relay
+        self._record("observed", hashlib.sha256(observation.message_id.encode()).hexdigest())
+        return Outcome("relay-ready", relay)
 
-    def claim_send(self, relay: Relay) -> bool:
-        """Single-use claim before calling a transport; an ambiguous result is never retried."""
-        if not self.active or relay.source not in self.rules.tabs or relay.destination not in self.rules.tabs:
+    def claim_send(self, relay: Relay, *, now: float | None = None, state: str = "ready") -> bool:
+        """One-shot authority bound to the exact proposal and current ready session."""
+        now = time.time() if now is None else now
+        if not self.active:
             return False
-        if relay.source == relay.destination or relay.dedupe_key in self.sent or relay.dedupe_key in self.uncertain:
+        if now >= self.rules.expires_at:
+            self._pause(PauseReason.EXPIRED)
+            return False
+        if state != "ready":
+            self._pause(PauseReason.SERVICE_CHANGED)
+            return False
+        if self.proposals.get(relay.proposal_id) != relay:
+            return False
+        if relay.source not in self.rules.tabs or relay.destination not in self.rules.tabs:
+            return False
+        if relay.source == relay.destination or relay.proposal_id in self.sent or relay.proposal_id in self.uncertain:
             return False
         expected = next(tab for tab in self.rules.tabs if tab != relay.source)
         if relay.destination != expected:
             return False
-        self.sent.add(relay.dedupe_key)
-        self._record("send-claimed", relay.dedupe_key)
+        self.sent.add(relay.proposal_id)  # burn before the adapter is called
+        self._record("send-claimed", relay.proposal_id)
         return True
 
     def send_result(self, relay: Relay, *, confirmed: bool) -> Outcome:
-        if relay.dedupe_key not in self.sent:
+        if relay.proposal_id not in self.sent:
             return self._pause(PauseReason.SEND_UNCONFIRMED)
         if not confirmed:
-            self.uncertain.add(relay.dedupe_key)
+            self.uncertain.add(relay.proposal_id)
             return self._pause(PauseReason.SEND_UNCONFIRMED)
-        self._record("send-confirmed", relay.dedupe_key)
+        self._record("send-confirmed", relay.proposal_id)
         return Outcome("sent")
 
     def reconcile_restart(self, *, delivery_proven: bool) -> Outcome:
-        """Restart cannot resume blindly; human/adapter must prove disposition first."""
-        if self.sent and not delivery_proven:
-            return self._pause(PauseReason.RESTART)
+        # This in-memory fixture cannot safely restore authority after restart.
         return self._pause(PauseReason.RESTART)
 
 
 class FakeTransport:
-    """Test fixture only; simulates one send result and never contacts a service."""
-    def __init__(self, *, confirm: bool = True):
+    """Test double. Long messages are explicitly portioned in order; no truncation."""
+    def __init__(self, *, confirm: bool = True, max_chars: int = 2000, uncertain_part: int | None = None):
         self.confirm = confirm
-        self.deliveries: list[str] = []
+        self.max_chars = max_chars
+        self.uncertain_part = uncertain_part
+        self.deliveries: list[Portion] = []
 
-    def send(self, coordinator: Coordinator, relay: Relay) -> Outcome:
-        if not coordinator.claim_send(relay):
-            return Outcome("refused")
-        if self.confirm:
-            self.deliveries.append(relay.dedupe_key)
-        return coordinator.send_result(relay, confirmed=self.confirm)
+    def send(self, coordinator: Coordinator, relay: Relay, *, now: float | None = None, state: str = "ready") -> Outcome:
+        if not coordinator.claim_send(relay, now=now, state=state):
+            return Outcome("refused", pause=PauseReason.EXPIRED if not coordinator.active else None)
+        portions = split_message(relay.text, max_chars=self.max_chars, batch_id=relay.proposal_id)
+        for portion in portions:
+            if self.uncertain_part == portion.index or not self.confirm:
+                return coordinator.send_result(relay, confirmed=False)
+            self.deliveries.append(portion)
+        if reassemble(tuple(self.deliveries[-len(portions):])) != relay.text:
+            return coordinator.send_result(relay, confirmed=False)
+        return coordinator.send_result(relay, confirmed=True)
