@@ -76,6 +76,27 @@ adapter and exact-argv consent contract. See `docs/hands-headless.md` for its ex
 limits, eight-line daemon call-out, inventory pin, sidebar and hardware-pending gates.
 It never attaches adapters to the legacy Kitty mount or the owner's daily terminal.
 
+### Arena coordinator fixture core (issue #219)
+
+`core.py` coordinator section is a deterministic, local fixture-only policy core. It binds
+exactly two immutable opaque tab identities to owner-armed, expiring session
+rules; incoming text is treated as untrusted data and cannot mutate those rules,
+select a destination, authorize costs, or cause unrelated actions. The core only
+returns an explicit relay proposal, and `FakeTransport` is a test double, not a
+browser or network integration. State changes, ambiguous identity, prompts,
+unknown tabs, caps, and uncertain sends fail closed. A send is claimed once
+before transport; an unconfirmed result is never retried. Restart is always
+paused pending explicit reconciliation. In-memory records contain event names
+and truncated content hashes only, not message content.
+
+[TESTED-ONLY] Tests exercise synthetic observations and fake transport. This
+is not proof of Arena DOM/tab identity, real send/readback, account security,
+restart persistence, laptop controls, privacy behavior of an adapter, or
+unattended operation. The simple text tripwires are advisory-only: policy
+safety comes from fixed session scope and the absence of any rule-update,
+action, or adapter API, not from natural-language classification. There is no
+live adapter, cost-bearing integration, or external action path.
+
 ### IF-6 observation boundary
 
 Use `load_observation(DataInput(origin, text), record=...)` for inbound or

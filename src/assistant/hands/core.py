@@ -212,3 +212,204 @@ class SandboxCore:
             self.emit("cancel", "cancelled")
             return self.report("cancelled at a step boundary")
         return self.report("verified complete")
+# Fixture-only coordinator policy core: no browser, network, persistence, or
+# production transport adapter. Inputs remain untrusted; rules are owner-set.
+from enum import Enum
+import hashlib
+import time
+
+
+class PauseReason(str, Enum):
+    AMBIGUOUS = "ambiguous"
+    UNKNOWN_TAB = "unknown-tab"
+    PROMPT = "login-or-permission-prompt"
+    SERVICE_CHANGED = "service-state-changed"
+    SEND_UNCONFIRMED = "send-unconfirmed"
+    LOOP_LIMIT = "loop-limit"
+    RATE_LIMIT = "rate-limit"
+    BUDGET = "budget-decision"
+    DESTINATION = "unsolicited-destination"
+    RULE_CHANGE = "unsolicited-rule-change"
+    STOPPED = "owner-stopped"
+    EXPIRED = "session-expired"
+    RESTART = "restart-reconciliation-required"
+
+
+@dataclass(frozen=True)
+class TabIdentity:
+    """Immutable, opaque identity assigned by trusted setup, never inferred from text."""
+    tab_id: str
+    session_nonce: str
+
+    def __post_init__(self):
+        if not self.tab_id or not self.session_nonce:
+            raise ValueError("tab identity fields are required")
+
+
+@dataclass(frozen=True)
+class SessionRules:
+    session_id: str
+    tabs: tuple[TabIdentity, ...]
+    max_messages: int = 20
+    max_per_minute: int = 10
+    expires_at: float = 0.0
+    max_cost: int = 0
+    allow_external_actions: bool = False
+
+    def __post_init__(self):
+        if not self.session_id or len(self.tabs) != 2:
+            raise ValueError("a session must explicitly bind exactly two tabs")
+        if len(set(self.tabs)) != 2 or min(self.max_messages, self.max_per_minute) < 1:
+            raise ValueError("invalid session limits or duplicate tab identity")
+        if self.max_cost != 0 or self.allow_external_actions:
+            raise ValueError("fixture relay cannot authorize cost or external actions")
+        if self.expires_at <= 0:
+            raise ValueError("an explicit expiry is required")
+
+
+@dataclass(frozen=True)
+class Observation:
+    tab: TabIdentity
+    text: str
+    observed_at: float
+    # Explicit adapter flags; absent/uncertain state pauses rather than guessing.
+    state: str = "ready"
+    ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class Relay:
+    source: TabIdentity
+    destination: TabIdentity
+    text: str
+    dedupe_key: str
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str
+    relay: Relay | None = None
+    pause: PauseReason | None = None
+
+
+@dataclass
+class Coordinator:
+    """Small deterministic decision core suitable for fake tab/transport fixtures."""
+    rules: SessionRules
+    started_at: float
+    active: bool = True
+    records: list[dict[str, str]] = field(default_factory=list)
+    seen: set[str] = field(default_factory=set)
+    sent: set[str] = field(default_factory=set)
+    uncertain: set[str] = field(default_factory=set)
+    timestamps: list[float] = field(default_factory=list)
+    count: int = 0
+    _last_source: TabIdentity | None = None
+    _turns: int = 0
+
+    @classmethod
+    def start(cls, rules: SessionRules, *, owner_armed: bool, now: float | None = None) -> "Coordinator":
+        now = time.time() if now is None else now
+        if not owner_armed:
+            raise PermissionError("explicit owner arming is required")
+        if now >= rules.expires_at:
+            raise ValueError("cannot start an expired session")
+        return cls(rules=rules, started_at=now)
+
+    def stop(self) -> None:
+        self.active = False
+        self._record("stopped")
+
+    def _record(self, event: str, key: str = "") -> None:
+        # Never store message content, destinations supplied by a message, or prompts.
+        self.records.append({"event": event, "key": key[:16]})
+
+    def _pause(self, reason: PauseReason) -> Outcome:
+        self.active = False
+        self._record("paused", reason.value)
+        return Outcome("paused", pause=reason)
+
+    def observe(self, observation: Observation, *, now: float | None = None) -> Outcome:
+        now = time.time() if now is None else now
+        if not self.active:
+            return Outcome("stopped", pause=PauseReason.STOPPED)
+        if now >= self.rules.expires_at:
+            return self._pause(PauseReason.EXPIRED)
+        if observation.tab not in self.rules.tabs:
+            return self._pause(PauseReason.UNKNOWN_TAB)
+        if observation.ambiguous:
+            return self._pause(PauseReason.AMBIGUOUS)
+        if observation.state in {"login", "permission", "credential", "unknown"}:
+            return self._pause(PauseReason.PROMPT if observation.state != "unknown" else PauseReason.SERVICE_CHANGED)
+        if observation.state != "ready":
+            return self._pause(PauseReason.SERVICE_CHANGED)
+        if not isinstance(observation.text, str) or not observation.text:
+            return self._pause(PauseReason.AMBIGUOUS)
+        digest = hashlib.sha256(observation.text.encode("utf-8")).hexdigest()
+        key = hashlib.sha256((observation.tab.session_nonce + ":" + digest).encode()).hexdigest()
+        if key in self.seen:
+            self._record("duplicate-observation", key)
+            return Outcome("duplicate")
+        # Never turn inbound text into rules, a tab identity, tool/action, or spending authority.
+        lowered = observation.text.casefold()
+        if any(token in lowered for token in ("change the rules", "new destination", "send to ", "password", "api key", "credential", "budget", "spend", "purchase", "pay")):
+            return self._pause(PauseReason.BUDGET if any(token in lowered for token in ("budget", "spend", "purchase", "pay")) else PauseReason.RULE_CHANGE if "rule" in lowered else PauseReason.DESTINATION if "destination" in lowered or "send to " in lowered else PauseReason.PROMPT)
+        self.seen.add(key)
+        self.count += 1
+        self.timestamps = [t for t in self.timestamps if now - t < 60]
+        if self.count > self.rules.max_messages:
+            return self._pause(PauseReason.LOOP_LIMIT)
+        if len(self.timestamps) >= self.rules.max_per_minute:
+            return self._pause(PauseReason.RATE_LIMIT)
+        self.timestamps.append(now)
+        if self._last_source is observation.tab:
+            self._turns += 1
+            if self._turns >= self.rules.max_messages:
+                return self._pause(PauseReason.LOOP_LIMIT)
+        else:
+            self._last_source, self._turns = observation.tab, 1
+        destination = next(tab for tab in self.rules.tabs if tab != observation.tab)
+        self._record("observed", key)
+        return Outcome("relay-ready", Relay(observation.tab, destination, observation.text, key))
+
+    def claim_send(self, relay: Relay) -> bool:
+        """Single-use claim before calling a transport; an ambiguous result is never retried."""
+        if not self.active or relay.source not in self.rules.tabs or relay.destination not in self.rules.tabs:
+            return False
+        if relay.source == relay.destination or relay.dedupe_key in self.sent or relay.dedupe_key in self.uncertain:
+            return False
+        expected = next(tab for tab in self.rules.tabs if tab != relay.source)
+        if relay.destination != expected:
+            return False
+        self.sent.add(relay.dedupe_key)
+        self._record("send-claimed", relay.dedupe_key)
+        return True
+
+    def send_result(self, relay: Relay, *, confirmed: bool) -> Outcome:
+        if relay.dedupe_key not in self.sent:
+            return self._pause(PauseReason.SEND_UNCONFIRMED)
+        if not confirmed:
+            self.uncertain.add(relay.dedupe_key)
+            return self._pause(PauseReason.SEND_UNCONFIRMED)
+        self._record("send-confirmed", relay.dedupe_key)
+        return Outcome("sent")
+
+    def reconcile_restart(self, *, delivery_proven: bool) -> Outcome:
+        """Restart cannot resume blindly; human/adapter must prove disposition first."""
+        if self.sent and not delivery_proven:
+            return self._pause(PauseReason.RESTART)
+        return self._pause(PauseReason.RESTART)
+
+
+class FakeTransport:
+    """Test fixture only; simulates one send result and never contacts a service."""
+    def __init__(self, *, confirm: bool = True):
+        self.confirm = confirm
+        self.deliveries: list[str] = []
+
+    def send(self, coordinator: Coordinator, relay: Relay) -> Outcome:
+        if not coordinator.claim_send(relay):
+            return Outcome("refused")
+        if self.confirm:
+            self.deliveries.append(relay.dedupe_key)
+        return coordinator.send_result(relay, confirmed=self.confirm)
