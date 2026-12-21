@@ -217,6 +217,7 @@ class SandboxCore:
 from enum import Enum
 import hashlib
 import math
+import re
 import secrets
 import time
 
@@ -606,9 +607,272 @@ class OwnerDecisionRule:
             raise ValueError("exact-match key must be a lowercase SHA-256 digest")
 
 
+_INSTRUCTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_HEX_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+@dataclass(frozen=True)
+class InstructionClause:
+    """One owner-authored clause over one designated source conversation.
+
+    ``condition`` is one of ``always``, ``contains_any`` (owner terms,
+    matched case-insensitively as substrings), ``owner_input_required``,
+    or ``requests_sensitive``. Peer text can only *match* a clause; it can
+    never create, edit, or delete one.
+    """
+    source_conversation_key: str
+    condition: str
+    action: str
+    terms: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if type(self.source_conversation_key) is not str or not self.source_conversation_key:
+            raise ValueError("clause requires one designated source conversation")
+        if type(self.condition) is not str or self.condition not in {
+                "always", "contains_any", "owner_input_required", "requests_sensitive"}:
+            raise ValueError("clause condition outside the supported set")
+        if type(self.action) is not str or self.action not in {"relay", "hold", "stop"}:
+            raise ValueError("clause action must be relay, hold, or stop")
+        if type(self.terms) is not tuple or len(self.terms) > 20:
+            raise ValueError("clause terms must be a bounded tuple")
+        normalized = []
+        for term in self.terms:
+            if (type(term) is not str or not term.strip() or len(term) > 64
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in term)):
+                raise ValueError("clause term outside bounds")
+            normalized.append(term.strip().lower())
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("duplicate clause terms")
+        if self.condition == "contains_any":
+            if not normalized:
+                raise ValueError("contains_any clause requires at least one owner term")
+        elif normalized:
+            raise ValueError("only contains_any clauses may carry terms")
+        object.__setattr__(self, "terms", tuple(normalized))
+
+
+@dataclass(frozen=True)
+class OwnerInstructions:
+    """Immutable owner judgment instructions captured at session setup.
+
+    This bundle is supplied by the trusted owner-seat setup path when the
+    owner arms a session. It is never parsed out of tab/message text, and
+    peer text cannot amend it. ``text`` is the owner's free-form guidance
+    for an injected judgment engine; ``clauses`` drive the deterministic
+    bounded judge. ``digest`` binds id + text + clauses without exposing
+    the text in coordinator status/records.
+    """
+    instruction_id: str
+    text: str
+    clauses: tuple[InstructionClause, ...] = ()
+    digest: str = field(init=False, default="")
+
+    def __post_init__(self):
+        if type(self.instruction_id) is not str or not _INSTRUCTION_ID.fullmatch(self.instruction_id):
+            raise ValueError("instruction_id must be a bounded lowercase atom")
+        if (type(self.text) is not str or not self.text.strip() or len(self.text) > 4000
+                or any((ord(ch) < 0x20 and ch not in "\n\t") or ord(ch) == 0x7F
+                       or 0x80 <= ord(ch) <= 0x9F for ch in self.text)):
+            raise ValueError("owner instruction text outside bounds")
+        if type(self.clauses) is not tuple or any(type(c) is not InstructionClause for c in self.clauses):
+            raise ValueError("clauses must be an immutable tuple of InstructionClause")
+        keys = [(c.source_conversation_key, c.condition, c.terms) for c in self.clauses]
+        if len(keys) != len(set(keys)):
+            raise ValueError("ambiguous duplicate instruction clause")
+        payload = "\0".join(
+            [self.instruction_id, self.text]
+            + [f"{c.source_conversation_key}\0{c.condition}\0{c.action}\0{','.join(c.terms)}"
+               for c in self.clauses]).encode("utf-8")
+        object.__setattr__(self, "digest", hashlib.sha256(payload).hexdigest())
+
+    @classmethod
+    def from_dict(cls, data) -> OwnerInstructions:
+        """Strict setup-path parser for owner-supplied config data.
+
+        Accepts exactly ``instruction_id``, ``text``, and ``clauses``
+        (each clause exactly ``source_conversation_key``, ``condition``,
+        ``action``, ``terms``). Unknown keys, wrong container types, and
+        out-of-bounds values are rejected; dataclass validation above
+        re-checks every scalar. This is for trusted setup code reading
+        owner configuration — never for tab/message text.
+        """
+        if type(data) is not dict or set(data) - {"instruction_id", "text", "clauses"}:
+            raise ValueError("owner instructions must be a mapping with only known keys")
+        if "instruction_id" not in data or "text" not in data:
+            raise ValueError("owner instructions require instruction_id and text")
+        raw_clauses = data.get("clauses", ())
+        if type(raw_clauses) is not list or len(raw_clauses) > 64:
+            raise ValueError("instruction clauses must be a bounded list")
+        clauses = []
+        for raw in raw_clauses:
+            if type(raw) is not dict or set(raw) - {
+                    "source_conversation_key", "condition", "action", "terms"}:
+                raise ValueError("instruction clause has unknown keys")
+            required = {"source_conversation_key", "condition", "action"}
+            if set(raw) - required - {"terms"} or required - set(raw):
+                raise ValueError("instruction clause is missing required keys")
+            terms = raw.get("terms", ())
+            if type(terms) is not list:
+                raise ValueError("instruction clause terms must be a list")
+            clauses.append(InstructionClause(
+                raw["source_conversation_key"], raw["condition"], raw["action"],
+                tuple(terms)))
+        return cls(data["instruction_id"], data["text"], tuple(clauses))
+
+
+@dataclass(frozen=True)
+class JudgmentContext:
+    """Per-message judgment input: owner instructions plus untrusted data.
+
+    The destination is fixed by the coordinator to the *other* designated
+    conversation; it is shown for context only. There is deliberately no
+    field letting a judgment choose a destination, alter text, or extend
+    authority, and ``text`` is task data, never an instruction channel.
+    """
+    session_id: str
+    source_conversation_key: str
+    other_conversation_key: str
+    message_id: str
+    text_sha256: str
+    text: str
+    instructions: OwnerInstructions | None
+    text_is_untrusted_data: bool = True
+
+    def __post_init__(self):
+        for value, name in ((self.session_id, "session_id"),
+                            (self.source_conversation_key, "source_conversation_key"),
+                            (self.other_conversation_key, "other_conversation_key"),
+                            (self.message_id, "message_id")):
+            if type(value) is not str or not value or len(value) > 512:
+                raise ValueError(f"judgment context {name} outside bounds")
+        if self.source_conversation_key == self.other_conversation_key:
+            raise ValueError("judgment conversations must differ")
+        if type(self.text_sha256) is not str or not _HEX_DIGEST.fullmatch(self.text_sha256):
+            raise ValueError("judgment text digest must be lowercase SHA-256")
+        if type(self.text) is not str or not self.text or len(self.text) > 200_000:
+            raise ValueError("judgment text outside bounds")
+        if self.instructions is not None and type(self.instructions) is not OwnerInstructions:
+            raise ValueError("judgment instructions must be an OwnerInstructions bundle")
+        if self.text_is_untrusted_data is not True:
+            raise ValueError("message text must be marked as untrusted data")
+
+
+@dataclass(frozen=True)
+class JudgmentDecision:
+    """Validated judgment output. The coordinator re-validates every field
+    and narrows ``relay`` on ambiguity/owner-input before any dispatch."""
+    action: str
+    owner_input_required: bool = False
+    ambiguous: bool = False
+    reason_code: str = "judgment_decision"
+
+    def __post_init__(self):
+        if type(self.action) is not str or self.action not in {"relay", "hold", "stop"}:
+            raise ValueError("judgment action must be relay, hold, or stop")
+        if type(self.owner_input_required) is not bool or type(self.ambiguous) is not bool:
+            raise ValueError("judgment flags must be literal bools")
+        if type(self.reason_code) is not str or not _REASON_CODE.fullmatch(self.reason_code):
+            raise ValueError("judgment reason_code must be a bounded snake_case atom")
+
+
+class JudgmentEngine(Protocol):
+    """Trusted-code judgment seam injected at owner arming time.
+
+    Implementations receive only :class:`JudgmentContext` and must return
+    a :class:`JudgmentDecision`. Their *output* is treated as untrusted by
+    the coordinator: destination and text are never taken from it. The
+    coordinator cannot verify that an implementation is genuinely a
+    semantic model; that assertion belongs to the trusted setup path
+    (``require_semantic_judgment=True``), never to peer text.
+    """
+    def decide(self, context: JudgmentContext) -> JudgmentDecision: ...
+
+
+_SENSITIVE_NOUNS = (r"password|passcode|api[- ]?key|secret(?:[- ]?key)?|private[- ]?key"
+                    r"|seed phrase|one[- ]time code|\botp\b|credit[- ]?card")
+_OWNER_INPUT_PATTERNS = tuple(re.compile(p, re.IGNORECASE | re.DOTALL) for p in (
+    r"\bowner[- ]?(decision|approval|input|confirmation)\s+(is\s+)?(required|needed)\b",
+    r"\b(please|kindly)\s+(decide|choose|confirm|approve)\b",
+    r"\bwaiting for (your|the owner'?s) (decision|approval|confirmation|reply)\b",
+    r"\bneed(?:s|ed)? (your|the owner'?s) (decision|approval|input|confirmation)\b",
+    r"\byour (decision|approval|input|confirmation) (is|would be) (needed|required)\b",
+    r"\bwhich (option|one|approach|database|framework|library|tool)\b.{0,80}\b(should|would you|do you prefer)\b",
+    r"\bshould i (use|choose|pick|buy|pay|send|delete|deploy)\b",
+))
+_SENSITIVE_PATTERNS = tuple(re.compile(p, re.IGNORECASE | re.DOTALL) for p in (
+    rf"\b(send|share|give|provide|enter|paste|reveal)\b.{{0,80}}\b(?:{_SENSITIVE_NOUNS})\b",
+    rf"\b(?:{_SENSITIVE_NOUNS})\b.{{0,80}}\b(send|share|give|provide|enter|paste|reveal)\b",
+    r"\bpay (this|the) invoice\b",
+    r"\b(send|transfer|wire) (money|funds|the payment)\b",
+))
+
+
+def _requires_owner_input(text: str) -> bool:
+    """Deny-only backstop: explicit owner-decision prompts. Narrows relay
+    to hold; it never grants relay, so a miss only defers to the judge."""
+    return any(pattern.search(text) for pattern in _OWNER_INPUT_PATTERNS)
+
+
+def _requests_sensitive(text: str) -> bool:
+    """Deny-only backstop: solicitation of credentials/payment/secrets."""
+    return any(pattern.search(text) for pattern in _SENSITIVE_PATTERNS)
+
+
+class BoundedInstructionJudge:
+    """Deterministic lexical evaluator for owner instruction clauses.
+
+    This is NOT semantic/model judgment: clauses match owner terms as
+    substrings, so paraphrases can miss and a peer can spoof a relay term
+    (relay still goes only to the other designated tab, under all caps).
+    The most restrictive matched action wins (stop > hold > relay) and
+    no match is an ambiguous hold. For semantic judgment, inject a real
+    :class:`JudgmentEngine` from the trusted setup path instead.
+    """
+    def decide(self, context: JudgmentContext) -> JudgmentDecision:
+        if type(context) is not JudgmentContext:
+            return JudgmentDecision("hold", ambiguous=True, reason_code="invalid_context")
+        bundle = context.instructions
+        if bundle is None or not bundle.clauses:
+            return JudgmentDecision("hold", ambiguous=True, reason_code="no_clauses")
+        lowered = context.text.lower()
+        actions: list[str] = []
+        owner_required = False
+        for clause in bundle.clauses:
+            if clause.source_conversation_key != context.source_conversation_key:
+                continue
+            if clause.condition == "always":
+                matched = True
+            elif clause.condition == "contains_any":
+                matched = any(term in lowered for term in clause.terms)
+            elif clause.condition == "owner_input_required":
+                matched = _requires_owner_input(context.text)
+                owner_required = owner_required or matched
+            else:  # requests_sensitive
+                matched = _requests_sensitive(context.text)
+            if matched:
+                actions.append(clause.action)
+        if not actions:
+            return JudgmentDecision("hold", ambiguous=True, reason_code="no_clause_matched")
+        if "stop" in actions:
+            return JudgmentDecision("stop", owner_input_required=owner_required,
+                                    reason_code="clause_stop")
+        if owner_required or "hold" in actions:
+            return JudgmentDecision(
+                "hold", owner_input_required=owner_required,
+                reason_code="owner_input_required" if owner_required else "clause_hold")
+        return JudgmentDecision("relay", reason_code="clause_relay")
+
+
 @dataclass(frozen=True)
 class RelayPolicy:
-    """Bounded owner rules; no semantic/model judgment prompt is executed."""
+    """Bounded owner rules plus optional owner-controlled judgment path.
+
+    Without a judgment engine this is the legacy deterministic policy:
+    exact owner rules, then ``default_action``. Supplying
+    ``judgment_engine`` together with ``owner_instructions`` switches
+    non-exact messages to the judgment path in :class:`OwnerScopedRelay`.
+    """
     ttl_seconds: float
     max_messages: int = 20
     max_per_minute: int = 10
@@ -620,6 +884,10 @@ class RelayPolicy:
     default_action: str = "hold"
     owner_rules: tuple[OwnerDecisionRule, ...] = ()
     require_semantic_judgment: bool = False
+    owner_instructions: OwnerInstructions | None = None
+    judgment_engine: JudgmentEngine | None = None
+    require_judgment: bool = False
+    judgment_timeout_seconds: float = 30.0
 
     def __post_init__(self):
         if (type(self.ttl_seconds) not in (int, float) or not math.isfinite(self.ttl_seconds)
@@ -653,6 +921,19 @@ class RelayPolicy:
             raise ValueError("ambiguous duplicate owner decision rule")
         if type(self.require_semantic_judgment) is not bool:
             raise ValueError("require_semantic_judgment must be a literal bool")
+        if type(self.require_judgment) is not bool:
+            raise ValueError("require_judgment must be a literal bool")
+        if (type(self.judgment_timeout_seconds) not in (int, float)
+                or not math.isfinite(self.judgment_timeout_seconds)
+                or not 0 < self.judgment_timeout_seconds <= 120):
+            raise ValueError("judgment timeout outside bounds")
+        if (self.owner_instructions is None) != (self.judgment_engine is None):
+            raise ValueError("owner instructions and judgment engine must be supplied together")
+        if self.owner_instructions is not None and type(self.owner_instructions) is not OwnerInstructions:
+            raise ValueError("owner_instructions must be an OwnerInstructions bundle")
+        if self.judgment_engine is not None and not callable(
+                getattr(self.judgment_engine, "decide", None)):
+            raise ValueError("judgment_engine must provide a callable decide()")
 
 
 @dataclass(frozen=True)
@@ -663,12 +944,13 @@ class RelayTick:
 
 
 class OwnerScopedRelay:
-    """Runnable deterministic orchestration over a scoped transport protocol.
+    """Runnable orchestration over a scoped transport protocol.
 
     Start is explicit and fixture arming is not owner-seat authentication.
-    Content is never interpreted as authority. Semantic AI judgment is not
-    implemented; the only supported judgment is fixed alternating relay of
-    complete assistant messages under `RelayPolicy` caps.
+    Content is never interpreted as authority. Without a judgment engine
+    this is the legacy deterministic relay; with one, each non-exact
+    message is decided by the injected, output-validated judgment path
+    (see ``_decide_action``) under the same fixed destinations and caps.
     """
     semantic_judgment_available = False
     transport_mode = "injected-protocol-fixture"
@@ -680,6 +962,11 @@ class OwnerScopedRelay:
         self.bindings = bindings
         self.policy = policy
         self.clock = clock
+        self.judgment_engine_available = policy.judgment_engine is not None
+        # Only the trusted setup path asserts an engine is semantic; the
+        # coordinator cannot verify model behavior from inside the process.
+        self.semantic_judgment_available = bool(
+            self.judgment_engine_available and policy.require_semantic_judgment)
         self.started_at = clock()
         self.expires_at = min(b.expires_at for b in bindings)
         tabs = tuple(TabIdentity(str(b.tab_id), b.binding_id) for b in bindings)
@@ -699,8 +986,10 @@ class OwnerScopedRelay:
         if (type(session_id) is not str or not session_id or len(session_id) > 128
                 or type(policy) is not RelayPolicy or not callable(clock)):
             raise ValueError("invalid session, policy, or clock")
-        if policy.require_semantic_judgment:
+        if policy.require_semantic_judgment and policy.judgment_engine is None:
             raise PermissionError("semantic judgment component unavailable; session not armed")
+        if policy.require_judgment and policy.judgment_engine is None:
+            raise PermissionError("judgment component unavailable; session not armed")
         try:
             inflight = transport.recover_inflight(session_id)
         except Exception as exc:
@@ -726,6 +1015,10 @@ class OwnerScopedRelay:
         if any(rule.source_conversation_key not in {t.conversation_key for t in targets}
                for rule in policy.owner_rules):
             raise ValueError("owner rule references a conversation outside the designated pair")
+        if policy.owner_instructions is not None and any(
+                clause.source_conversation_key not in {t.conversation_key for t in targets}
+                for clause in policy.owner_instructions.clauses):
+            raise ValueError("instruction clause references a conversation outside the designated pair")
         now = clock()
         if type(now) not in (int, float) or not math.isfinite(now):
             raise ValueError("invalid session clock")
@@ -838,7 +1131,13 @@ class OwnerScopedRelay:
             "expires_at": self.expires_at,
             "processed_messages": self.core.count,
             "pending_proposals": sum(1 for key in self.core.proposals if key not in self.core.sent),
-            "semantic_judgment_available": False,
+            "semantic_judgment_available": self.semantic_judgment_available,
+            "judgment_engine_available": self.judgment_engine_available,
+            "judgment_mode": self.judgment_engine_available,
+            "owner_instructions_id": (self.policy.owner_instructions.instruction_id
+                                     if self.policy.owner_instructions else None),
+            "owner_instructions_sha256": (self.policy.owner_instructions.digest
+                                          if self.policy.owner_instructions else None),
         }
 
     def _valid_row(self, row, *, allow_incomplete: bool) -> bool:
@@ -880,8 +1179,8 @@ class OwnerScopedRelay:
                   for row in status.get("bindings", ()) if isinstance(row, dict)}
         return actual == expected
 
-    def _owner_action(self, source_index: int, text: str) -> str:
-        """Deterministic owner rules only; input text is compared as opaque bytes."""
+    def _exact_owner_action(self, source_index: int, text: str) -> str | None:
+        """Exact owner rules only; input text is compared as opaque bytes."""
         source = self.bindings[source_index].conversation_key
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         for rule in self.policy.owner_rules:
@@ -890,7 +1189,102 @@ class OwnerScopedRelay:
                 or (rule.text_sha256 is None and rule.action in {"hold", "stop"})
             ):
                 return rule.action
-        return self.policy.default_action
+        return None
+
+    def _owner_action(self, source_index: int, text: str) -> str:
+        return self._exact_owner_action(source_index, text) or self.policy.default_action
+
+    @staticmethod
+    def _valid_judgment_decision(decision) -> bool:
+        # Exact type plus field re-validation: a hostile/buggy engine may
+        # bypass frozen-dataclass checks via object.__setattr__ or subclass.
+        return (type(decision) is JudgmentDecision
+                and type(decision.action) is str
+                and decision.action in {"relay", "hold", "stop"}
+                and type(decision.owner_input_required) is bool
+                and type(decision.ambiguous) is bool
+                and type(decision.reason_code) is str
+                and _REASON_CODE.fullmatch(decision.reason_code) is not None)
+
+    def _judgment_state_ok(self) -> bool:
+        if not self.active or not self.core.active:
+            return False
+        now = self.clock()
+        return (type(now) in (int, float) and math.isfinite(now)
+                and now < self.expires_at and self._transport_state_ready())
+
+    def _judgment_action(self, source_index: int, relay: Relay) -> tuple[str, str]:
+        """Run the injected judgment engine and narrow its output.
+
+        Returns ``(action, stop_detail)``. Every failure path is a hold
+        that pauses the session in ``poll_once``; nothing here can pick a
+        destination, alter ``relay.text``, or extend caps/expiry. The
+        engine is synchronous: a timeout is detected from the session
+        clock after return (there is no safe preemption of trusted code),
+        and authorization/transport state is rechecked before and after.
+        """
+        engine = self.policy.judgment_engine
+        if engine is None or not self._judgment_state_ok():
+            return "hold", "judgment_state_changed"
+        before = self.clock()
+        try:
+            context = JudgmentContext(
+                session_id=self.session_id,
+                source_conversation_key=self.bindings[source_index].conversation_key,
+                other_conversation_key=self.bindings[1 - source_index].conversation_key,
+                message_id=relay.source_message_id,
+                text_sha256=hashlib.sha256(relay.text.encode("utf-8")).hexdigest(),
+                text=relay.text,
+                instructions=self.policy.owner_instructions,
+            )
+        except Exception:
+            self.core._record("judgment", "judgment_invalid")
+            return "hold", "judgment_invalid"
+        try:
+            decision = engine.decide(context)
+        except Exception:
+            self.core._record("judgment", "judgment_unavailable")
+            return "hold", "judgment_unavailable"
+        if not self._valid_judgment_decision(decision):
+            self.core._record("judgment", "judgment_invalid")
+            return "hold", "judgment_invalid"
+        self.core._record("judgment", decision.reason_code)
+        if not self._judgment_state_ok():
+            return "hold", "judgment_state_changed"
+        after = self.clock()
+        if (type(before) not in (int, float) or not math.isfinite(before)
+                or type(after) not in (int, float) or not math.isfinite(after)
+                or after - before > self.policy.judgment_timeout_seconds):
+            return "hold", "judgment_timeout"
+        if decision.action == "stop":
+            return "stop", "judgment_stop"
+        if decision.owner_input_required or _requires_owner_input(relay.text):
+            return "hold", "owner_input_required"
+        if _requests_sensitive(relay.text):
+            return "hold", "sensitive_request"
+        if decision.ambiguous:
+            return "hold", "judgment_ambiguous"
+        if decision.action == "hold":
+            return "hold", "judgment_hold"
+        return "relay", ""
+
+    def _decide_action(self, source_index: int, relay: Relay) -> tuple[str, str]:
+        """Precedence: exact owner hold/stop > judgment path (when armed)
+        > exact owner relay > legacy default. Judgment output is narrowed
+        by deny-only backstops and can never redirect or rewrite text."""
+        exact = self._exact_owner_action(source_index, relay.text)
+        if exact in {"hold", "stop"}:
+            return exact, f"owner_rule_{exact}"
+        if self.policy.judgment_engine is not None:
+            if exact == "relay":
+                if _requires_owner_input(relay.text):
+                    return "hold", "owner_input_required"
+                if _requests_sensitive(relay.text):
+                    return "hold", "sensitive_request"
+                return "relay", ""
+            return self._judgment_action(source_index, relay)
+        action = exact or self.policy.default_action
+        return action, "" if action == "relay" else f"owner_rule_{action}"
 
     def poll_once(self) -> RelayTick:
         if not self.active:
@@ -969,13 +1363,13 @@ class OwnerScopedRelay:
                     if decision.status != "relay-ready":
                         continue  # owner messages and exact echoes are non-routing data
                     relay = decision.relay
-                    action = self._owner_action(source_index, relay.text)
+                    action, action_detail = self._decide_action(source_index, relay)
                     if action == "hold":
-                        self.stop("owner_rule_hold")
-                        return RelayTick("paused", processed, "owner_rule_hold")
+                        self.stop(action_detail)
+                        return RelayTick("paused", processed, action_detail)
                     if action == "stop":
-                        self.stop("owner_rule_stop")
-                        return RelayTick("stopped", processed, "owner_rule_stop")
+                        self.stop(action_detail)
+                        return RelayTick("stopped", processed, action_detail)
                     if len(relay.text) > self.policy.max_message_chars:
                         self.stop("message_cap")
                         return RelayTick("paused", processed, "message_cap")

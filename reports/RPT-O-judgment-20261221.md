@@ -1,0 +1,136 @@
+# O lane — owner-controlled judgment path for the Arena coordinator
+
+## Deliverable and ownership
+
+Built on current `main` (`7f3211d`, merge of #228) in O-owned paths only:
+`src/assistant/hands/core.py`, `src/assistant/hands/README.md`,
+`tests/test_o_judgment.py` (new), and this report. No Z/H/other-lane files,
+browser extension, watcher, live browser/account, credentials, live
+messages, installation, or deployment were touched. Legacy mode (no
+judgment engine) is behaviorally unchanged: exact owner rules, then
+`default_action`.
+
+## What the owner now controls
+
+At session setup — and only there — the trusted owner-seat path supplies:
+
+- `OwnerInstructions(instruction_id, text, clauses)` (or the strict
+  `OwnerInstructions.from_dict` parser for config data; known keys only,
+  bounded sizes, unknown keys/types rejected). Clauses are typed and scoped
+  to one designated conversation: `always`, `contains_any` (owner terms),
+  `owner_input_required`, `requests_sensitive`, each with
+  `relay`/`hold`/`stop`. The bundle's SHA-256 `digest` binds id + text +
+  clauses; `status()` exposes only id + digest.
+- A `JudgmentEngine.decide(JudgmentContext) -> JudgmentDecision` implemented
+  by trusted code. The context carries the bundle, both conversation keys,
+  stable message id, text digest, and the text flagged
+  `text_is_untrusted_data`. The decision schema has **no destination and no
+  rewritten-text field** — by construction a judgment cannot redirect a
+  message or edit it.
+
+`RelayPolicy` requires instructions and engine together.
+`require_judgment=True` refuses start before any `designate()` call when no
+engine is injected; `require_semantic_judgment=True` refuses the same way
+(existing message/tests preserved) and, when an engine *is* injected, marks
+`semantic_judgment_available` — an assertion by the trusted setup path, not
+something the coordinator can verify internally. Clause scopes outside the
+two designated conversations are refused before designation.
+
+`BoundedInstructionJudge` is a runnable deterministic reference engine over
+the clauses: lexical term matching, most-restrictive action wins
+(stop > hold > relay), owner-input clauses force hold, no match is an
+ambiguous hold. It is explicitly **not** semantic judgment (see Limitations);
+a real model engine is injected through the same protocol by trusted setup
+code in production wiring.
+
+## Authority invariants (coordinator-enforced, judge-independent)
+
+Decision precedence in `OwnerScopedRelay.poll_once`, after all existing
+row/proposal hard gates (verified complete assistant rows only, echoes and
+owner rows never reach judgment, caps, expiry, claim binding):
+
+1. Exact owner `hold`/`stop` rule → hold/stop; judge not consulted.
+2. Judgment mode: engine output re-validated (exact `JudgmentDecision`
+   type, literal-bool flags, bounded snake_case reason code — subclass and
+   `object.__setattr__` forgeries are rejected/ignored). Authorization,
+   clock, and transport state are rechecked before and after the call;
+   session-clock delta beyond `judgment_timeout_seconds` holds.
+   Unavailable/malformed/state-changed → `judgment_unavailable` /
+   `judgment_invalid` / `judgment_state_changed` / `judgment_timeout` hold
+   (session pauses, nothing sends). `ambiguous` or
+   `owner_input_required` → hold. Deny-only lexical backstops (explicit
+   owner-decision prompts; credential/payment solicitation) narrow relay
+   to hold (`owner_input_required` / `sensitive_request`); they can never
+   grant relay. Engine `stop` → session stop.
+3. Exact owner `relay` rule → relay (judge not consulted), still narrowed
+   by the backstops in judgment mode.
+4. Legacy `default_action` when no engine is armed.
+
+Destinations never come from judgment or text: sends go only to the other
+immutable designated binding, with the original proposal text, through the
+existing claim/receipt path (uncertain sends still stop without retry).
+Peer text claiming new owner instructions changes nothing: the bundle is
+captured at arming, its identity/digest are asserted unchanged in tests,
+and forged instruction text is judged as ordinary data. Automatic relay
+after arming needs no per-message approval. `hold` pauses the session
+(message intact in its source tab; not replayed by a later session).
+
+## Z coordination
+
+No Z-owned file changes were needed or made. Judgment sits above Z's
+transport: it consumes only the canonical validated rows Z already emits,
+and every new stop detail (`judgment_*`, `owner_input_required`,
+`sensitive_request`) satisfies Z's `check_reason` snake_case bound.
+`test_z_transport_judgment_integration` runs the bounded judge over the
+actual `ScopedTabTransport` + `FakePage` seam (relay A→B; owner-input hold
+with zero clicks). Optional future surfacing in the extension popup should
+carry only the content-free status fields (`judgment_mode`,
+`owner_instructions_sha256`, …) — proposed, not implemented in Z's lane.
+
+## Tests
+
+`tests/test_o_judgment.py` → **37 passed**, covering: topic relay beyond
+exact-text matching; owner-input hold beating a relay term; sensitive stop
+clause; no-match/conflict semantics of the bounded judge; external-engine
+context binding (digest, both keys, frozen context) and destination/text
+forgery resistance; narrowing by flags and both backstops; stop decisions;
+raise/None/dict/mutated/subclass decisions failing closed with no retry;
+expiry, transport-stop, and timeout during judgment; expired sessions
+never consulting the judge; exact-rule precedence both ways; forged peer
+instructions (capability and hold cases); streaming/owner rows never
+reaching the judge; two-direction multi-turn; content-free status/records;
+`from_dict` strictness; digest binding; invalid bundles/decisions;
+uncertain-send no-retry under judgment; oversized message-id holding
+instead of crashing poll; and the Z transport integration above.
+
+Broader runs: O/hands target set (`test_o_*` + `test_hands_core` +
+`test_hands_partial_sink`) → **400 passed**; Z suites
+(`test_z_browser_transport.py`, `test_z_browser_link.py`, read-only) →
+**101 passed, 1 skipped** (Chrome-presence probe). Ownership guard:
+`check --cluster O` against base `7f3211d` → 0 denied. Ruff on touched
+files shows only the 4 pre-existing `core.py` findings that also exist on
+`main` under this ruff version (I001/F811/UP037); no new findings.
+
+## Limitations and handoff
+
+- **No production semantic engine ships in this lane.** The coordinator
+  provides and enforces the path; a genuine model judge must be injected by
+  trusted setup code. Coordinator-side evidence cannot prove an engine is
+  "semantic" — the status flag records the setup path's assertion only.
+- **No authenticated owner-seat setup is implemented.** `owner_armed is
+  True` remains a fixture precondition. Handoff (daemon/config lanes,
+  Z/L-owned): load the owner's instruction file through
+  `OwnerInstructions.from_dict`, inject the engine, arm the session, and
+  surface status — engine code and instruction files must come from that
+  trusted path, never from tab text or model output.
+- The engine is synchronous trusted code: no preemption; timeout is a
+  post-return clock-delta check. An engine must not retain/log message
+  text beyond its decision; the coordinator cannot enforce that.
+- `BoundedInstructionJudge` and the backstops are lexical: paraphrases can
+  miss (the engine is the primary defense) and a peer can spoof a relay
+  term (bounded by fixed destination + caps). Treat clause-relay as the
+  owner accepting that trade-off for the deterministic mode.
+- Tests are fake-transport/fake-page only: no claim about real Arena DOM,
+  completion/readback, background-tab behavior, laptop pilot, or live
+  sends follows from them. No live sends were made; PR is for review, no
+  merge requested.

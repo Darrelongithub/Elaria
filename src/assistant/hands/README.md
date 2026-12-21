@@ -86,15 +86,19 @@ costs, or cause unrelated actions. `OwnerScopedRelay.start()` explicitly calls
 `designate()` for two targets and establishes bounded read cursors without
 replaying history; `poll_once()` relays only complete, verified assistant rows
 to the other bound tab. `status()` exposes metadata only and `stop()` is
-session-wide. Routing/judgment is deterministic forwarding only; there is no
-semantic model judgment. The transport is injected and no production adapter,
+session-wide. This low-level `Coordinator` is deterministic forwarding only;
+the owner-controlled judgment path lives in `OwnerScopedRelay` below and
+still needs a trusted injected engine for genuine semantic judgment. The
+transport is injected and no production adapter,
 CLI, browser, or network integration ships here. Ambiguous identity, incomplete
 metadata, stale state, caps, expiry, and uncertain sends fail closed. In-memory
 records contain event names and truncated hashes only, not message text.
 
-[TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
-text is never semantically classified to grant or deny authority; `Please review
-payload shape.` remains ordinary data. Routing requires explicitly verified adapter metadata (stable message
+[TESTED-ONLY] Tests exercise synthetic observations and fake transport. In the
+low-level core, message text is never classified to grant or deny authority;
+`Please review payload shape.` remains ordinary data there. (In judgment mode
+an injected engine does read the text, and deny-only backstops can narrow a
+relay to hold; neither can grant new authority.) Routing requires explicitly verified adapter metadata (stable message
 identity, ownership/speaker, complete-content status, and echo provenance); its
 fields do not default to verified. Missing, unknown, inconsistent, or stale
 metadata fails closed. Owner/user messages, streaming content, and relayed
@@ -134,10 +138,7 @@ source conversation. A SHA-256 digest narrows a rule to an exact message body.
 Digest-free `hold`/`stop` rules apply conversation-wide; digest-free `relay` is
 ignored to prevent broad forwarding. The message body is opaque data and cannot
 alter policy or destination. Default action is `hold`; owner must explicitly opt
-into relay. These exact deterministic rules do not provide
-semantic/model judgment. Setting `require_semantic_judgment=True` rejects
-session start because no such component is available; the coordinator does not
-pretend exact-match rules are semantic judgment. A message within 2,000 characters is sent as one full message.
+into relay. A message within 2,000 characters is sent as one full message.
 Longer content stops by default; separate portions require explicit
 `allow_continuations=True` and a nonempty receiver-protocol ID, then every
 ordered portion must be confirmed. That ID is a declaration, not proof the
@@ -146,8 +147,84 @@ receiver follows the continuation protocol.
 The O tests now exercise the actual Z `ScopedTabTransport`/fake-page seam when
 `assistant.browser_link` is available, plus the O-local protocol fake. The
 combined tests assert that unknown/stale metadata never dispatches. This still
-proves fake-only adapter behavior, not actual Arena DOM/owner authentication,
-semantic model judgment, or the laptop pilot.
+proves fake-only adapter behavior, not actual Arena DOM/owner authentication
+or the laptop pilot.
+
+#### Owner-controlled judgment path
+
+Once the owner arms a session (literal `owner_armed=True` remains only a
+fixture precondition, not owner-seat authentication; authenticated setup is
+future trusted wiring outside this lane), automatic relay needs no
+per-message approval. The owner supplies, at setup time only:
+
+- `OwnerInstructions(instruction_id, text, clauses)` — bounded immutable
+  guidance: an atom id, free-form text for an injected engine (≤4,000 chars),
+  and typed `InstructionClause`s scoped to one designated conversation each
+  (`always` / `contains_any` terms / `owner_input_required` /
+  `requests_sensitive`, each with a `relay`/`hold`/`stop` action). Its
+  SHA-256 `digest` binds id + text + clauses. Trusted setup code can build
+  it via the strict `OwnerInstructions.from_dict` parser (known keys only).
+  Peer/AI text can never create
+  or amend this bundle — a message claiming "new owner instructions" is
+  judged as ordinary data under the bundle captured at arming.
+- a `JudgmentEngine` (trusted code injected by the setup path) whose
+  `decide(JudgmentContext) -> JudgmentDecision` returns only
+  `relay`/`hold`/`stop` plus `owner_input_required`/`ambiguous` flags and a
+  snake_case reason code. The context carries the instructions, source and
+  other designated conversation keys, stable message id, text digest, and
+  the text marked `text_is_untrusted_data`. There is no destination or
+  rewritten-text field to abuse.
+
+Both must be supplied together in `RelayPolicy` (or neither, for legacy
+deterministic mode). `require_judgment=True` refuses session start before
+any tab is designated when no engine was injected;
+`require_semantic_judgment=True` likewise refuses without an engine and
+marks the session's status `semantic_judgment_available` — that flag is the
+trusted setup path's assertion about its engine, which the coordinator
+cannot verify from inside the process. `BoundedInstructionJudge` is a
+runnable deterministic reference engine over the clauses (lexical substring
+matching, most-restrictive action wins, no match = ambiguous hold). It is
+explicitly **not** semantic judgment: paraphrases can miss, and a peer can
+spoof a relay term — relay still goes only to the other designated tab
+under all caps.
+
+Decision precedence in `poll_once` (after all row/proposal hard gates):
+
+1. Exact owner `hold`/`stop` rule → hold/stop, judge not consulted.
+2. Judgment mode: engine decision, re-validated (exact type, literal bool
+   flags, reason-code shape), with session/transport authorization and the
+   session clock rechecked before and after the synchronous call.
+   Unavailable, malformed, timed-out (`judgment_timeout_seconds`), or
+   state-changed-during-judgment → hold (session pauses). `ambiguous` or
+   `owner_input_required` → hold. Deny-only lexical backstops (explicit
+   owner-decision prompts; credential/payment solicitation) also narrow a
+   relay to hold — they never grant one. Engine `stop` → session stop.
+3. Exact owner `relay` rule → relay (judge not consulted), still narrowed
+   by the deny-only backstops in judgment mode.
+4. Legacy mode: `default_action`, unchanged.
+
+`hold` pauses/stops the session like the exact rules do (the held message
+stays intact in its source tab; a fresh session baselines history and will
+not replay it — resolving a hold is a human decision, not a coordinator
+retry). `status()` adds content-free `judgment_mode`,
+`judgment_engine_available`, `semantic_judgment_available`, and the
+instruction id/digest only. Coordinator records hold the judgment reason
+code (truncated), never message or instruction text.
+
+**Z coordination:** no Z wire change is needed. Judgment sits above the
+transport: it consumes only the canonical validated rows Z already emits,
+and `send` is called with the original text and the other designated
+binding after a relay decision. Optional future Z surfacing (extension
+popup) should carry only the same content-free status fields above.
+
+**Limitations:** the engine is synchronous trusted code — there is no safe
+preemption, only a post-return clock-delta timeout; an injected engine
+must not retain/log message text beyond its decision (not enforceable
+here); the lexical backstops and bounded judge miss paraphrases the
+engine must catch; no production semantic engine, daemon/CLI wiring,
+persistence, or authenticated owner-seat setup ships in this lane — the
+handoff is to supply those from trusted setup code. Tests use scripted
+and bounded fake engines only.
 
 ### IF-6 observation boundary
 
