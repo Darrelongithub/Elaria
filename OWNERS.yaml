@@ -487,6 +487,8 @@
     "OWNERS.yaml",
     "README.md",
     "pyproject.toml",
+    "browser/elaria-arena-link/**",
+    "src/assistant/browser_link/**",
     "reports/AUDIT-*.md",
     "reports/BUGHUNT-A-20261126.md",
     "reports/BUGHUNT-B-20261126.md",
