@@ -1,0 +1,257 @@
+"""Browser-link contract types and caps (issue #223, Phase 2).
+
+The coordinator-side transport (see ``transport.py``) implements the
+protocol proposed for O in #222 and aligned with the landed O
+coordinator fixture core (`assistant.hands.core`): reads must be able
+to supply `Observation`-shaped metadata (stable message identity,
+speaker, completion, relay-echo provenance, verified/stale flags), and
+nothing here defaults any of that to verified.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Protocol
+
+PORTION_CHARS = 2000  # one composed draft/message portion
+MAX_TOTAL_CHARS = 200_000  # explicit resource bound per logical message
+MAX_READ_BATCH = 50
+MAX_MESSAGE_CHARS = 20_000
+MAX_TTL_SECONDS = 8 * 3600
+MAX_DEADLINE_SECONDS = 60.0
+POLL_INTERVAL_SECONDS = 0.5
+AUDIT_RING = 200
+
+_CONVERSATION_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+
+
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def check_seconds(value, *, name: str, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    number = float(value)
+    if math.isnan(number) or math.isinf(number) or number <= 0 or number > maximum:
+        raise ValueError(f"{name} outside allowed range (0, {maximum}]")
+    return number
+
+
+def check_reason(reason: str) -> str:
+    if not isinstance(reason, str) or not _REASON.fullmatch(reason):
+        raise ValueError("reason must be a short snake_case atom")
+    return reason
+
+
+def check_attempt_id(attempt_id: str) -> str:
+    if not isinstance(attempt_id, str) or not _ATTEMPT_ID.fullmatch(attempt_id):
+        raise ValueError("attempt_id must be a bounded atom")
+    return attempt_id
+
+
+def valid_conversation_key(key) -> bool:
+    return isinstance(key, str) and bool(_CONVERSATION_KEY.fullmatch(key))
+
+
+def validate_text(text) -> str | None:
+    """Whole logical message: wholly-empty is rejected here, once."""
+    if not isinstance(text, str) or not text.strip():
+        return "text_rejected"
+    if len(text) > MAX_TOTAL_CHARS:
+        return "text_too_long"
+    for ch in text:
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and ch not in "\n\t") or 0x80 <= code <= 0x9F:
+            return "text_rejected"
+    return None
+
+
+def validate_portion(portion) -> str | None:
+    """One ordered portion of an already-validated logical message.
+
+    Deliberately NOT strip-based: a whitespace-only portion is exact,
+    legitimate content when it is part of a larger message.
+    """
+    if not isinstance(portion, str) or len(portion) == 0:
+        return "text_rejected"
+    if len(portion) > PORTION_CHARS:
+        return "text_rejected"
+    for ch in portion:
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and ch not in "\n\t") or 0x80 <= code <= 0x9F:
+            return "text_rejected"
+    return None
+
+
+def split_portions(text: str, cap: int = PORTION_CHARS) -> list[str]:
+    """Ordered portions whose concatenation is EXACTLY `text`.
+
+    Prefers a newline boundary in the second half of the window; falls
+    back to a code-point slice (Python strings slice by code point, so
+    astral characters are never halved). Nothing is normalized.
+    """
+    portions: list[str] = []
+    rest = text
+    while len(rest) > cap:
+        window = rest[:cap]
+        cut = window.rfind("\n", cap // 2)
+        cut = cut + 1 if cut >= 0 else cap
+        portions.append(rest[:cut])
+        rest = rest[cut:]
+    portions.append(rest)
+    return portions
+
+
+class HostError(Exception):
+    """Browser-host failure carrying a snake_case reason atom."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AckLost(HostError):
+    """The send may have been dispatched but its result was lost."""
+
+
+class SendState(Enum):
+    CONFIRMED = "confirmed"
+    REFUSED = "refused"  # proven pre-dispatch: safe to retry (new intent)
+    UNCERTAIN = "uncertain"  # possibly dispatched: NEVER auto-retry
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True)
+class TabBinding:
+    binding_id: str
+    session_id: str
+    tab_id: int
+    origin: str
+    conversation_key: str
+    page_instance_id: str
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class BindOutcome:
+    ok: bool
+    binding: TabBinding | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class ReadOutcome:
+    ok: bool
+    messages: tuple[dict, ...]
+    next_cursor: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    state: SendState
+    reason: str
+    attempt_id: str
+    message_node_id: int | None = None
+    part_index: int = 0
+    parts_total: int = 1
+    parts_confirmed: int = 0
+
+
+class Clock(Protocol):
+    def now(self) -> float:  # wall epoch seconds (expiry)
+        ...
+
+    def monotonic(self) -> float:  # deadline measurement
+        ...
+
+    def sleep(self, seconds: float) -> None:
+        ...
+
+
+class RealClock:
+    def now(self) -> float:
+        return time.time()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+class SessionStorage(Protocol):
+    def get(self, key: str):
+        ...
+
+    def set(self, key: str, value) -> None:
+        ...
+
+    def clear(self) -> None:
+        ...
+
+
+class DictStorage:
+    """In-process session storage with a JSON round-trip on write.
+
+    Stands in for chrome.storage.session semantics (survives worker
+    restarts within one browser run, JSON-serializable values only).
+    The production deployment choice of where the ledger lives is a
+    pilot decision (see report); the transport depends only on this
+    get/set/clear seam.
+    """
+
+    def __init__(self) -> None:
+        self._data: dict = {}
+
+    def get(self, key: str):
+        return json.loads(json.dumps(self._data.get(key)))
+
+    def set(self, key: str, value) -> None:
+        self._data[key] = json.loads(json.dumps(value))
+
+    def clear(self) -> None:
+        self._data.clear()
+
+
+class BrowserHost(Protocol):
+    """Privileged browser seam (extension via the native host relay).
+
+    Implementations raise HostError with a snake_case reason on
+    platform failure; a lost post-click result raises AckLost. Probe
+    dicts use the wire (camelCase) keys produced by the content
+    adapter: origin, conversationKey, pageInstanceId, loginWall,
+    composerPresent, sendPresent, streaming, lastNodeId,
+    manualOwnSends (int, or None when the site cannot supply it).
+    Read rows use: nodeId, messageId, speaker, text, complete,
+    metadataVerified, truncated.
+    """
+
+    def probe(self, tab_id: int) -> dict:
+        ...
+
+    def tab_origin(self, tab_id: int) -> str | None:
+        ...
+
+    def read_messages(self, tab_id: int, after_node_id: int, limit: int) -> list[dict]:
+        ...
+
+    def compose_and_send(
+        self, tab_id: int, text: str, attempt_id: str, identity: dict
+    ) -> dict:
+        ...
+
+    def register_binding(self, binding: dict) -> None:
+        ...
+
+    def stop_session(self, session_id: str) -> None:
+        ...
