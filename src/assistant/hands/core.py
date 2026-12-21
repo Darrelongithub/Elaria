@@ -216,6 +216,7 @@ class SandboxCore:
 # production transport adapter. Inputs remain untrusted; rules are owner-set.
 from enum import Enum
 import hashlib
+import math
 import secrets
 import time
 
@@ -234,6 +235,7 @@ class PauseReason(str, Enum):
     STOPPED = "owner-stopped"
     EXPIRED = "session-expired"
     RESTART = "restart-reconciliation-required"
+    CLOCK = "invalid-or-backward-clock"
 
 
 @dataclass(frozen=True)
@@ -243,7 +245,7 @@ class TabIdentity:
     session_nonce: str
 
     def __post_init__(self):
-        if not self.tab_id or not self.session_nonce:
+        if type(self.tab_id) is not str or not self.tab_id or type(self.session_nonce) is not str or not self.session_nonce:
             raise ValueError("tab identity fields are required")
 
 
@@ -258,14 +260,18 @@ class SessionRules:
     allow_external_actions: bool = False
 
     def __post_init__(self):
-        if not self.session_id or len(self.tabs) != 2:
+        if not isinstance(self.session_id, str) or not self.session_id or type(self.tabs) is not tuple or len(self.tabs) != 2:
             raise ValueError("a session must explicitly bind exactly two tabs")
-        if len(set(self.tabs)) != 2 or min(self.max_messages, self.max_per_minute) < 1:
-            raise ValueError("invalid session limits or duplicate tab identity")
-        if self.max_cost != 0 or self.allow_external_actions:
+        if any(type(value) is not int for value in (self.max_messages, self.max_per_minute)):
+            raise ValueError("limits must be integer values, not booleans or coerced numbers")
+        if not (1 <= self.max_messages <= 10_000 and 1 <= self.max_per_minute <= 1_000):
+            raise ValueError("session limits outside fixture bounds")
+        if any(not isinstance(tab, TabIdentity) for tab in self.tabs) or len(set(self.tabs)) != 2:
+            raise ValueError("invalid tab identities or duplicate tab identity")
+        if type(self.max_cost) is not int or self.max_cost != 0 or type(self.allow_external_actions) is not bool or self.allow_external_actions:
             raise ValueError("fixture relay cannot authorize cost or external actions")
-        if self.expires_at <= 0:
-            raise ValueError("an explicit expiry is required")
+        if type(self.expires_at) not in (int, float) or not math.isfinite(self.expires_at) or self.expires_at <= 0:
+            raise ValueError("expiry must be a finite positive timestamp")
 
 
 @dataclass(frozen=True)
@@ -274,11 +280,13 @@ class Observation:
     text: str
     observed_at: float
     message_id: str
-    speaker: str = "assistant"  # trusted adapter metadata, never inferred from text
-    complete: bool = True
+    speaker: str | None = None
+    complete: bool | None = None
     state: str = "ready"
     ambiguous: bool = False
     relay_echo: bool = False
+    metadata_verified: bool = False
+    identity_stable: bool = False
 
 
 @dataclass(frozen=True)
@@ -332,10 +340,14 @@ class Coordinator:
     started_at: float
     active: bool = True
     records: list[dict[str, str]] = field(default_factory=list)
-    seen_messages: set[tuple[str, str, str]] = field(default_factory=set)
+    seen_messages: dict[tuple[str, str], tuple[str, str, bool]] = field(default_factory=dict)
     proposals: dict[str, Relay] = field(default_factory=dict)
     sent: set[str] = field(default_factory=set)
+    claimed: dict[str, Relay] = field(default_factory=dict)
+    result_states: dict[str, str] = field(default_factory=dict)
     uncertain: set[str] = field(default_factory=set)
+    last_clock: float = 0.0
+    last_observed_at: float = 0.0
     timestamps: list[float] = field(default_factory=list)
     count: int = 0
     _last_source: TabIdentity | None = None
@@ -344,11 +356,14 @@ class Coordinator:
     @classmethod
     def start(cls, rules: SessionRules, *, owner_armed: bool, now: float | None = None) -> "Coordinator":
         now = time.time() if now is None else now
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise ValueError("start time must be a finite numeric timestamp")
+        now = float(now)
         if not owner_armed:
             raise PermissionError("explicit owner arming is required")
-        if now >= rules.expires_at:
-            raise ValueError("cannot start an expired session")
-        return cls(rules=rules, started_at=now)
+        if rules.expires_at <= now or rules.expires_at - now > 86_400:
+            raise ValueError("session expiry must be future and at most 24 hours away")
+        return cls(rules=rules, started_at=now, last_clock=now)
 
     def stop(self) -> None:
         self.active = False
@@ -362,14 +377,35 @@ class Coordinator:
         self._record("paused", reason.value)
         return Outcome("paused", pause=reason)
 
-    def observe(self, observation: Observation, *, now: float | None = None) -> Outcome:
+    def _valid_now(self, now: float | None) -> float | None:
         now = time.time() if now is None else now
+        if type(now) not in (int, float) or not math.isfinite(now) or now < self.last_clock:
+            self._pause(PauseReason.CLOCK)
+            return None
+        self.last_clock = float(now)
+        return self.last_clock
+
+    def observe(self, observation: Observation, *, now: float | None = None) -> Outcome:
+        now = self._valid_now(now)
+        if now is None:
+            return Outcome("paused", pause=PauseReason.CLOCK)
         if not self.active:
             return Outcome("stopped", pause=PauseReason.STOPPED)
         if now >= self.rules.expires_at:
             return self._pause(PauseReason.EXPIRED)
         if observation.tab not in self.rules.tabs:
             return self._pause(PauseReason.UNKNOWN_TAB)
+        if (observation.metadata_verified is not True or observation.identity_stable is not True
+                or type(observation.complete) is not bool or type(observation.speaker) is not str
+                or observation.speaker not in {"assistant", "owner", "user"}
+                or type(observation.state) is not str or type(observation.ambiguous) is not bool
+                or type(observation.relay_echo) is not bool
+                or type(observation.observed_at) not in (int, float)
+                or not math.isfinite(observation.observed_at)
+                or observation.observed_at < self.started_at
+                or observation.observed_at < self.last_observed_at or observation.observed_at > now):
+            return self._pause(PauseReason.AMBIGUOUS)
+        self.last_observed_at = float(observation.observed_at)
         if observation.ambiguous:
             return self._pause(PauseReason.AMBIGUOUS)
         if observation.state in {"login", "permission", "credential", "unknown"}:
@@ -379,8 +415,20 @@ class Coordinator:
         if not observation.complete:
             self._record("streaming")
             return Outcome("streaming")
-        if not isinstance(observation.text, str) or not observation.text or not observation.message_id:
+        if (not isinstance(observation.text, str) or not observation.text
+                or type(observation.message_id) is not str or not observation.message_id):
             return self._pause(PauseReason.AMBIGUOUS)
+        identity = (observation.tab.session_nonce, observation.message_id)
+        content_hash = hashlib.sha256(observation.text.encode("utf-8")).hexdigest()
+        metadata = (content_hash, observation.speaker, observation.relay_echo)
+        if identity in self.seen_messages:
+            if self.seen_messages[identity] != metadata:
+                return self._pause(PauseReason.AMBIGUOUS)
+            if observation.relay_echo or observation.speaker in {"owner", "user"}:
+                return Outcome("ignored")
+            self._record("duplicate-message")
+            return Outcome("duplicate")
+        self.seen_messages[identity] = metadata
         # Speaker/echo provenance is adapter metadata. User/owner utterances and
         # our own relayed echoes are not assistant replies to relay onward.
         if observation.relay_echo or observation.speaker in {"owner", "user"}:
@@ -388,11 +436,6 @@ class Coordinator:
             return Outcome("ignored")
         if observation.speaker != "assistant":
             return self._pause(PauseReason.AMBIGUOUS)
-        identity = (observation.tab.session_nonce, observation.message_id, observation.speaker)
-        if identity in self.seen_messages:
-            self._record("duplicate-message")
-            return Outcome("duplicate")
-        self.seen_messages.add(identity)
         self.count += 1
         self.timestamps = [t for t in self.timestamps if now - t < 60]
         if self.count > self.rules.max_messages:
@@ -415,8 +458,8 @@ class Coordinator:
 
     def claim_send(self, relay: Relay, *, now: float | None = None, state: str = "ready") -> bool:
         """One-shot authority bound to the exact proposal and current ready session."""
-        now = time.time() if now is None else now
-        if not self.active:
+        now = self._valid_now(now)
+        if now is None or not self.active:
             return False
         if now >= self.rules.expires_at:
             self._pause(PauseReason.EXPIRED)
@@ -434,17 +477,50 @@ class Coordinator:
         if relay.destination != expected:
             return False
         self.sent.add(relay.proposal_id)  # burn before the adapter is called
+        self.claimed[relay.proposal_id] = relay
+        self.result_states[relay.proposal_id] = "claimed"
         self._record("send-claimed", relay.proposal_id)
         return True
 
-    def send_result(self, relay: Relay, *, confirmed: bool) -> Outcome:
-        if relay.proposal_id not in self.sent:
-            return self._pause(PauseReason.SEND_UNCONFIRMED)
+    def dispatch_ready(self, relay: Relay, *, now: float | None = None, state: str = "ready") -> bool:
+        """Recheck every portion boundary; caller must pass fresh adapter state."""
+        now = self._valid_now(now)
+        if now is None or not self.active:
+            return False
+        if now >= self.rules.expires_at:
+            self._pause(PauseReason.EXPIRED)
+            return False
+        if state != "ready":
+            self._pause(PauseReason.SERVICE_CHANGED)
+            return False
+        return self.claimed.get(relay.proposal_id) == relay and self.result_states.get(relay.proposal_id) == "claimed"
+
+    def send_result(self, relay: Relay, *, confirmed: bool, now: float | None = None) -> Outcome:
+        now = self._valid_now(now)
+        if now is None:
+            return Outcome("paused", pause=PauseReason.CLOCK)
+        if not self.active:
+            return Outcome("stopped", pause=PauseReason.STOPPED)
+        if now >= self.rules.expires_at:
+            return self._pause(PauseReason.EXPIRED)
+        proposal_id = relay.proposal_id
+        if (self.claimed.get(proposal_id) != relay or self.result_states.get(proposal_id) != "claimed"
+                or type(confirmed) is not bool):
+            return Outcome("refused")
         if not confirmed:
-            self.uncertain.add(relay.proposal_id)
+            self.uncertain.add(proposal_id)
+            self.result_states[proposal_id] = "uncertain"
             return self._pause(PauseReason.SEND_UNCONFIRMED)
-        self._record("send-confirmed", relay.proposal_id)
+        self.result_states[proposal_id] = "confirmed"
+        self._record("send-confirmed", proposal_id)
         return Outcome("sent")
+
+    def fail_claim(self, relay: Relay) -> None:
+        """Burn failed/partial attempts; uncertainty can never make them retryable."""
+        if self.claimed.get(relay.proposal_id) == relay and self.result_states.get(relay.proposal_id) == "claimed":
+            self.uncertain.add(relay.proposal_id)
+            self.result_states[relay.proposal_id] = "uncertain"
+            self._record("send-uncertain", relay.proposal_id)
 
     def reconcile_restart(self, *, delivery_proven: bool) -> Outcome:
         # This in-memory fixture cannot safely restore authority after restart.
@@ -454,19 +530,35 @@ class Coordinator:
 class FakeTransport:
     """Test double. Long messages are explicitly portioned in order; no truncation."""
     def __init__(self, *, confirm: bool = True, max_chars: int = 2000, uncertain_part: int | None = None):
+        if type(max_chars) is not int or not 1 <= max_chars <= 20_000:
+            raise ValueError("fixture portion size outside bounds")
         self.confirm = confirm
         self.max_chars = max_chars
         self.uncertain_part = uncertain_part
         self.deliveries: list[Portion] = []
 
-    def send(self, coordinator: Coordinator, relay: Relay, *, now: float | None = None, state: str = "ready") -> Outcome:
+    def send(self, coordinator: Coordinator, relay: Relay, *, now: float | None = None,
+             state: str = "ready", before_part=None) -> Outcome:
         if not coordinator.claim_send(relay, now=now, state=state):
             return Outcome("refused", pause=PauseReason.EXPIRED if not coordinator.active else None)
         portions = split_message(relay.text, max_chars=self.max_chars, batch_id=relay.proposal_id)
+        last_now = now
         for portion in portions:
+            current_state = state
+            if before_part is not None:
+                changed = before_part(portion.index, coordinator)
+                if changed is not None:
+                    last_now, current_state = changed
+            if not coordinator.dispatch_ready(relay, now=last_now, state=current_state):
+                coordinator.fail_claim(relay)
+                reason = (PauseReason.SERVICE_CHANGED if current_state != "ready"
+                          else PauseReason.EXPIRED if coordinator.last_clock >= coordinator.rules.expires_at
+                          else PauseReason.STOPPED if not coordinator.active
+                          else PauseReason.CLOCK)
+                return Outcome("paused", pause=reason)
             if self.uncertain_part == portion.index or not self.confirm:
-                return coordinator.send_result(relay, confirmed=False)
+                return coordinator.send_result(relay, confirmed=False, now=last_now)
             self.deliveries.append(portion)
         if reassemble(tuple(self.deliveries[-len(portions):])) != relay.text:
-            return coordinator.send_result(relay, confirmed=False)
-        return coordinator.send_result(relay, confirmed=True)
+            return coordinator.send_result(relay, confirmed=False, now=last_now)
+        return coordinator.send_result(relay, confirmed=True, now=last_now)

@@ -91,12 +91,16 @@ and truncated content hashes only, not message content.
 
 [TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
 text is never semantically classified to grant or deny authority; `Please review
-payload shape.` remains ordinary data. Routing requires adapter-supplied message
-identity, assistant speaker, completed-content status, and explicit non-echo
-provenance. Owner/user messages, streaming content, and relayed echoes do not
-re-enter the routing loop; distinct message IDs preserve identical-content
-messages, while repeat message IDs are idempotent. Claims bind to an exact
-in-memory proposal and recheck stop, expiry, and ready state at dispatch.
+payload shape.` remains ordinary data. Routing requires explicitly verified adapter metadata (stable message
+identity, ownership/speaker, complete-content status, and echo provenance); its
+fields do not default to verified. Missing, unknown, inconsistent, or stale
+metadata fails closed. Owner/user messages, streaming content, and relayed
+echoes do not re-enter the routing loop; distinct message IDs preserve
+identical-content messages, while repeated IDs with conflicting content or
+ownership pause. Expiry/clock values and resource limits are type-checked,
+finite and bounded; backward clock movement pauses. Claims and each portion
+boundary recheck stop, expiry, and ready state. Send results bind to the exact
+claimed proposal and are single-use; stale callbacks cannot confirm after stop.
 Long Unicode/multiline text is split only at codepoint boundaries into ordered,
 identified portions and reassembled losslessly; an uncertain portion halts the
 batch and nothing advances or retries. This is not proof of live adapter

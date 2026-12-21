@@ -23,6 +23,9 @@ def setup():
 def observe(core, tab, text="reply", **kw):
     return core.observe(Observation(tab, text, 101.0,
                                     message_id=kw.pop("message_id", f"message-{next(_IDS)}"),
+                                    speaker=kw.pop("speaker", "assistant"),
+                                    complete=kw.pop("complete", True),
+                                    metadata_verified=True, identity_stable=True,
                                     **kw), now=101.0)
 
 
@@ -77,7 +80,7 @@ def test_stop_and_expiry(setup):
     core.stop()
     assert observe(core, a).pause is PauseReason.STOPPED
     core = Coordinator.start(core.rules, owner_armed=True, now=100)
-    assert core.observe(Observation(a, "x", 501, "expired"), now=500).pause is PauseReason.EXPIRED
+    assert core.observe(Observation(a, "x", 501, "expired", metadata_verified=True, identity_stable=True), now=500).pause is PauseReason.EXPIRED
 
 
 def test_exact_proposal_binding_rejects_changed_or_forged_relays(setup):
@@ -138,12 +141,14 @@ def test_loop_and_rate_caps_pause(setup):
     a, b, core = setup
     for idx in range(7):
         out = core.observe(Observation(a if idx % 2 == 0 else b, f"unique {idx}",
-                                      101 + idx, f"unique-{idx}"), now=101 + idx)
+                                      101 + idx, f"unique-{idx}", speaker="assistant", complete=True,
+                                      metadata_verified=True, identity_stable=True), now=101 + idx)
     assert out.pause is PauseReason.RATE_LIMIT
     core = Coordinator.start(core.rules, owner_armed=True, now=100)
     for idx in range(8):
         out = core.observe(Observation(a, f"loop {idx}", 101 + idx,
-                                      f"loop-{idx}"), now=101 + idx * 20)
+                                      f"loop-{idx}", speaker="assistant", complete=True,
+                                      metadata_verified=True, identity_stable=True), now=101 + idx * 20)
     assert out.pause is PauseReason.LOOP_LIMIT
 
 
@@ -197,3 +202,127 @@ def test_long_message_partial_uncertain_stops_without_advancing_or_retrying(setu
     assert all(p.batch_id == relay.proposal_id for p in transport.deliveries)
     assert not core.claim_send(relay, now=101)
     assert len(transport.deliveries) == 2
+
+
+@pytest.mark.parametrize("bad_expiry", [float("nan"), float("inf"), float("-inf"), True, "500"])
+def test_session_rejects_nonfinite_or_invalid_expiry(bad_expiry):
+    a, b = TabIdentity("a", "na"), TabIdentity("b", "nb")
+    with pytest.raises(ValueError):
+        SessionRules("s", (a, b), expires_at=bad_expiry)
+
+
+@pytest.mark.parametrize("bad_limit", [True, 1.5, "10", 0, 10_001])
+def test_session_rejects_bool_coercion_and_unbounded_limits(bad_limit):
+    a, b = TabIdentity("a", "na"), TabIdentity("b", "nb")
+    with pytest.raises(ValueError):
+        SessionRules("s", (a, b), max_messages=bad_limit, expires_at=500)
+
+
+def test_start_and_clock_reject_hostile_or_backward_time(setup):
+    a, b, core = setup
+    with pytest.raises(ValueError):
+        Coordinator.start(core.rules, owner_armed=True, now=float("nan"))
+    with pytest.raises(ValueError):
+        Coordinator.start(core.rules, owner_armed=True, now=True)
+    proposal = observe(core, a, "clock", message_id="clock").relay
+    assert not core.claim_send(proposal, now=100)
+    assert not core.active and core.records[-1]["key"] == PauseReason.CLOCK.value[:16]
+
+
+def test_observation_requires_explicit_verified_stable_metadata(setup):
+    a, _, core = setup
+    missing = Observation(a, "cannot assume role", 101, "node-1")
+    assert core.observe(missing, now=101).pause is PauseReason.AMBIGUOUS
+
+
+def test_observation_rejects_unknown_role_and_stale_identity_time(setup):
+    a, _, core = setup
+    unknown = Observation(a, "x", 101, "node-1", speaker="system",
+                          metadata_verified=True, identity_stable=True)
+    assert core.observe(unknown, now=101).pause is PauseReason.AMBIGUOUS
+    core = Coordinator.start(core.rules, owner_armed=True, now=100)
+    stale = Observation(a, "x", 99, "node-2", metadata_verified=True, identity_stable=True)
+    assert core.observe(stale, now=101).pause is PauseReason.AMBIGUOUS
+
+
+def test_message_identity_cannot_change_content(setup):
+    a, _, core = setup
+    assert observe(core, a, "original", message_id="stable-node").status == "relay-ready"
+    assert observe(core, a, "altered", message_id="stable-node").pause is PauseReason.AMBIGUOUS
+
+
+def test_send_result_binds_exact_claim_and_is_single_use(setup):
+    a, _, core = setup
+    relay = observe(core, a, "claimed payload").relay
+    assert core.claim_send(relay, now=101)
+    assert core.send_result(replace(relay, text="altered"), confirmed=True, now=101).status == "refused"
+    assert core.send_result(relay, confirmed=True, now=101).status == "sent"
+    assert core.send_result(relay, confirmed=True, now=101).status == "refused"
+    invented = replace(relay, proposal_id="not-claimed")
+    assert core.send_result(invented, confirmed=True, now=101).status == "refused"
+
+
+def test_send_result_after_stop_is_refused(setup):
+    a, _, core = setup
+    relay = observe(core, a, "stop before result").relay
+    assert core.claim_send(relay, now=101)
+    core.stop()
+    assert core.send_result(relay, confirmed=True, now=101).status == "stopped"
+    assert core.result_states[relay.proposal_id] == "claimed"
+
+
+def test_long_batch_rechecks_stop_between_parts(setup):
+    a, _, core = setup
+    relay = observe(core, a, "x" * 1000, message_id="stop-parts").relay
+    transport = FakeTransport(max_chars=100)
+
+    def stop_before_second(index, coordinator):
+        if index == 2:
+            coordinator.stop()
+        return None
+
+    out = transport.send(core, relay, now=101, before_part=stop_before_second)
+    assert out.status == "paused" and out.pause is PauseReason.STOPPED
+    assert [part.index for part in transport.deliveries] == [1]
+    assert relay.proposal_id in core.uncertain
+
+
+def test_long_batch_rechecks_expiry_between_parts(setup):
+    a, _, core = setup
+    relay = observe(core, a, "x" * 1000, message_id="expire-parts").relay
+    transport = FakeTransport(max_chars=100)
+
+    def expire_before_second(index, coordinator):
+        if index == 2:
+            return 500, "ready"
+        return None
+
+    out = transport.send(core, relay, now=101, before_part=expire_before_second)
+    assert out.status == "paused" and out.pause is PauseReason.EXPIRED
+    assert [part.index for part in transport.deliveries] == [1]
+    assert relay.proposal_id in core.uncertain
+
+
+def test_identity_cannot_change_speaker_or_echo_ownership(setup):
+    a, _, core = setup
+    assert observe(core, a, "node content", message_id="owned-node").status == "relay-ready"
+    changed = observe(core, a, "node content", message_id="owned-node", speaker="owner")
+    assert changed.pause is PauseReason.AMBIGUOUS
+
+
+def test_incomplete_or_missing_completeness_metadata_fails_closed(setup):
+    a, _, core = setup
+    missing = Observation(a, "unknown completion", 101, "missing-complete",
+                          speaker="assistant", metadata_verified=True, identity_stable=True)
+    assert core.observe(missing, now=101).pause is PauseReason.AMBIGUOUS
+
+
+def test_claim_rejects_nan_infinite_and_bool_clock(setup):
+    a, _, core = setup
+    relay = observe(core, a, "clock-invalid").relay
+    assert not core.claim_send(relay, now=float("nan"))
+    assert not core.active
+    core = Coordinator.start(core.rules, owner_armed=True, now=100)
+    relay = observe(core, a, "clock-bool").relay
+    assert not core.claim_send(relay, now=True)
+    assert not core.active
