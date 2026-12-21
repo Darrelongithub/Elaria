@@ -82,7 +82,7 @@ None of those judgment capabilities is currently implemented.
 `tests/test_o_orchestrator.py` covers a faithful O-local protocol fake and
 calls the actual Z transport with its current fake fixture API. O-only
 coordinator/orchestration/hands targets passed **318** after the canonical
-schema change. Against exact current PR heads O `c5ec6c98446aa651022b6d2e4ba192163dfe39be` + Z `5598591cb5afa20f1321431b64a03f263e2c9396`, the combined run is **6 failed, 312 passed**: six combined transport cases fail closed on Z's noncanonical `role`/`role_verified` rows. Z standalone transport tests passed **69** with one no-Chrome skip; the current Z browser-link suite at `5598591` passed **32**. Ownership lint/guard passed, guard self-test **11**. After Z normalizes and publishes its canonical schema, rerun the exact combined suite; there is not yet a green final cross-lane run.
+schema change. At current heads O `3d60732f79902b3590f8c59945a76143557e089d` + Z `5598591cb5afa20f1321431b64a03f263e2c9396`, the exact O orchestrator integration run is **6 failed, 28 passed**; the broader O target run is **6 failed, 312 passed**. The six combined transport cases fail closed on Z's noncanonical `role`/`role_verified` rows. Z standalone transport tests passed **69** with one no-Chrome skip; the current Z browser-link suite at `5598591` passed **32**. Ownership lint/guard passed, guard self-test **11**. After Z normalizes and publishes its canonical schema, rerun the exact combined suite; there is not yet a green final cross-lane run.
 The no-Chrome laptop pilot was not run. No claim of real Arena behavior, owner
 seat authentication, semantic model judgment, real send/readback, or
 simultaneous owner laptop use follows from these tests.
