@@ -76,6 +76,39 @@ adapter and exact-argv consent contract. See `docs/hands-headless.md` for its ex
 limits, eight-line daemon call-out, inventory pin, sidebar and hardware-pending gates.
 It never attaches adapters to the legacy Kitty mount or the owner's daily terminal.
 
+### Arena coordinator fixture core (issue #219)
+
+`core.py` coordinator section is a deterministic, local fixture-only policy core. It requires `owner_armed is True` for fixture session start and binds
+exactly two immutable opaque tab identities to expiring session rules. This
+Python boolean is a test precondition, not owner-seat authentication. Incoming
+text is treated as untrusted data and cannot mutate those rules,
+select a destination, authorize costs, or cause unrelated actions. The core only
+returns an explicit relay proposal, and `FakeTransport` is a test double, not a
+browser or network integration. State changes, ambiguous identity, prompts,
+unknown tabs, caps, and uncertain sends fail closed. A send is claimed once
+before transport; an unconfirmed result is never retried. Restart is always
+paused pending explicit reconciliation. In-memory records contain event names
+and truncated content hashes only, not message content.
+
+[TESTED-ONLY] Tests exercise synthetic observations and fake transport. Message
+text is never semantically classified to grant or deny authority; `Please review
+payload shape.` remains ordinary data. Routing requires explicitly verified adapter metadata (stable message
+identity, ownership/speaker, complete-content status, and echo provenance); its
+fields do not default to verified. Missing, unknown, inconsistent, or stale
+metadata fails closed. Owner/user messages, streaming content, and relayed
+echoes do not re-enter the routing loop; distinct message IDs preserve
+identical-content messages, while repeated IDs with conflicting content or
+ownership pause. Expiry/clock values and resource limits are type-checked,
+finite and bounded; backward clock movement pauses. Claims and each portion
+boundary recheck stop, expiry, and ready state. Send results bind to the exact
+claimed proposal and are single-use; stale callbacks cannot confirm after stop.
+Long Unicode/multiline text is split only at codepoint boundaries into ordered,
+identified portions and reassembled losslessly; an uncertain portion halts the
+batch and nothing advances or retries. This is not proof of live adapter
+metadata integrity, real composer/readback, durable recovery, browser behavior,
+laptop controls, or unattended operation. There is no live adapter, cost-bearing
+integration, or external action path.
+
 ### IF-6 observation boundary
 
 Use `load_observation(DataInput(origin, text), record=...)` for inbound or
