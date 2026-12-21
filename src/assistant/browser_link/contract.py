@@ -1,14 +1,21 @@
 """Browser-link contract types and caps (issue #223, Phase 2).
 
 The coordinator-side transport (see ``transport.py``) implements the
-protocol proposed for O in #222 and the row contract O's coordinator
-requires (``OwnerScopedRelay._valid_row`` in O's #227 branch, reviewed
-on PR #228): every read row carries ``node_id``, ``text``, ``role``,
-``role_verified``, ``identity_stable``, ``complete``, ``truncated`` and
-``relay_echo``. Missing, ambiguous or contradictory evidence is
-reported as unverified/unknown - nothing here defaults any of those
-fields to verified, and cursor ids are pagination evidence only, never
-identity proof.
+protocol proposed for O in #222 and the canonical public row schema
+(owner review bundle v1, confirmed on PR #228 against O's final
+``OwnerScopedRelay._valid_row``): every read row carries ``node_id``
+(cursor only), ``message_id`` (stable or None), ``text``, ``speaker``
+(``assistant``/``owner``/``user``/None), ``metadata_verified``,
+``identity_stable``, ``completion_state``
+(``complete``/``streaming``/``unknown``), a consistent ``complete``
+bool, ``state`` (``ready``/``streaming``), ``truncated`` and
+``relay_echo``. The page adapter may use internal role vocabulary; the
+transport normalizes at its boundary. Missing, ambiguous or
+contradictory evidence is reported as unverified/unknown - nothing
+defaults any field to verified, completion requires positive
+evidence, and cursor ids are pagination evidence only, never identity
+proof. Unknown completion fails closed (metadata unverified);
+known-streaming rows wait.
 """
 
 from __future__ import annotations
@@ -124,6 +131,17 @@ class HostError(Exception):
 
 class AckLost(HostError):
     """The send may have been dispatched but its result was lost."""
+
+
+class PreDispatchRefused(HostError):
+    """The host proved the refusal happened BEFORE any page dispatch.
+
+    The worker returns this only for refusals decided before injection
+    (binding/stop-latch validation), where zero page effect is proven.
+    Distinct from AckLost (possibly dispatched): a pre-dispatch refusal
+    is safe to classify as refused/stopped - it must never be reported
+    as UNCERTAIN.
+    """
 
 
 class SendState(Enum):

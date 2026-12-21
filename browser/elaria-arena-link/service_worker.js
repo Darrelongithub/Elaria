@@ -217,17 +217,20 @@ async function opSend(msg) {
   const initial = await loadState();
   const binding = initial.bindings[msg.bindingId];
   const initialProblem = bindingProblem(initial, binding);
-  if (initialProblem) return { ok: false, error: initialProblem };
+  // preDispatch: refusal decided before ANY injection — the host can
+  // prove zero page effect, so the transport must never call this
+  // UNCERTAIN (see PreDispatchRefused in contract.py).
+  if (initialProblem) return { ok: false, error: initialProblem, preDispatch: true };
   const sessionId = binding.sessionId;
   return enqueueSession(sessionId, async () => {
     const state = await loadState();
     const problem = bindingProblem(state, binding);
-    if (problem) return { ok: false, error: problem };
+    if (problem) return { ok: false, error: problem, preDispatch: true };
     // Re-check the synchronous latch/generation immediately before any
     // page effect. A stop processed while this send waited in the queue
     // (or during earlier awaits) refuses here, pre-click.
     if (memoryStopped.has(sessionId)) {
-      return { ok: false, error: memoryStopped.get(sessionId) };
+      return { ok: false, error: memoryStopped.get(sessionId), preDispatch: true };
     }
     const generationAtDispatch = generationOf(sessionId);
     // Write-ahead mirror before any click can happen.
@@ -244,20 +247,29 @@ async function opSend(msg) {
         refused.ledger[msg.attemptId].state = "refused";
         await saveState(refused);
       }
-      return { ok: false, error: memoryStopped.get(sessionId) };
+      return { ok: false, error: memoryStopped.get(sessionId), preDispatch: true };
     }
     let result;
     try {
       result = await callAdapter(
         binding.tabId,
-        (text, attemptId, origin, conversationKey, pageInstanceId, stopGeneration) =>
+        (
+          text,
+          attemptId,
+          origin,
+          conversationKey,
+          pageInstanceId,
+          stopGeneration,
+          sessionId
+        ) =>
           globalThis.__elariaAdapter.composeAndSend(
             text,
             attemptId,
             origin,
             conversationKey,
             pageInstanceId,
-            stopGeneration
+            stopGeneration,
+            sessionId
           ),
         [
           msg.text,
@@ -266,6 +278,7 @@ async function opSend(msg) {
           binding.conversationKey,
           binding.pageInstanceId,
           generationAtDispatch,
+          sessionId,
         ]
       );
     } catch (err) {
@@ -320,10 +333,18 @@ async function stopSession(sessionId, reason) {
   for (const tabId of tabIds) {
     executeScriptTimed({
       target: { tabId },
-      func: (gen) => {
-        globalThis.__elariaStopGeneration = gen;
+      // Per-session page flag map: stopping this session must not
+      // block other sessions' dispatches to the same tab.
+      func: (gen, sid) => {
+        const generations =
+          globalThis.__elariaStopGenerations &&
+          typeof globalThis.__elariaStopGenerations === "object"
+            ? globalThis.__elariaStopGenerations
+            : {};
+        generations[sid] = gen;
+        globalThis.__elariaStopGenerations = generations;
       },
-      args: [generation],
+      args: [generation, sessionId],
     }).catch(() => {
       // Best effort: if the flag cannot be set (tab gone etc.), the
       // worker-side latch still blocks every new dispatch; a click in a

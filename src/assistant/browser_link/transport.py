@@ -28,6 +28,7 @@ from .contract import (
     Clock,
     DictStorage,
     HostError,
+    PreDispatchRefused,
     ReadOutcome,
     RealClock,
     SendOutcome,
@@ -410,22 +411,24 @@ class ScopedTabTransport:
             previous_id = raw_id
             node_id = raw_id
             relay_echo = node_id in sent_nodes
+            # Normalize the adapter's internal role vocabulary to the
+            # canonical bundle-v1 public schema at this boundary.
             adapter_role = row.get("role")
             if adapter_role == "assistant":
-                role: str | None = "assistant"
-                role_verified = row.get("roleVerified") is True
+                speaker: str | None = "assistant"
+                speaker_verified = row.get("roleVerified") is True
             elif adapter_role == "own":
-                role = "own"
-                role_verified = row.get("roleVerified") is True
+                speaker = "owner"
+                speaker_verified = row.get("roleVerified") is True
             else:
-                role = None
-                role_verified = False
+                speaker = None
+                speaker_verified = False
             if relay_echo:
                 # Ledger-confirmed node: we dispatched it, so own-ness is
                 # proven unless the page positively attributes the node
                 # to the assistant (contradictory evidence -> unverified).
-                role = "own"
-                role_verified = adapter_role != "assistant"
+                speaker = "owner"
+                speaker_verified = adapter_role != "assistant"
             adapter_message_id = row.get("messageId")
             identity_stable = bool(
                 row.get("identityStable") is True
@@ -433,24 +436,37 @@ class ScopedTabTransport:
                 and adapter_message_id
             )
             page_streaming = row.get("pageStreaming")
-            complete = row.get("complete") is True and page_streaming is False
-            if complete:
+            if row.get("complete") is True and page_streaming is False:
                 completion_state = "complete"
             elif page_streaming is True or row.get("completionState") == "streaming":
                 completion_state = "streaming"
             else:
                 completion_state = "unknown"
+            complete = completion_state == "complete"
+            # metadata_verified bundles every provenance check the
+            # coordinator requires: speaker attribution positively
+            # verified, stable identity present, and completion
+            # evidence determinate. Unknown completion therefore fails
+            # closed (metadata unverified -> coordinator pauses) while
+            # known-streaming rows wait. Positive completion evidence
+            # and stable identity are never weakened.
+            metadata_verified = bool(
+                speaker_verified
+                and identity_stable
+                and completion_state != "unknown"
+            )
             raw_text = row.get("text")
             enriched.append(
                 {
                     "node_id": node_id,
                     "message_id": adapter_message_id if identity_stable else None,
                     "text": raw_text if isinstance(raw_text, str) else "",
-                    "role": role,
-                    "role_verified": bool(role_verified),
+                    "speaker": speaker,
+                    "metadata_verified": metadata_verified,
                     "identity_stable": identity_stable,
-                    "complete": bool(complete),
+                    "complete": complete,
                     "completion_state": completion_state,
+                    "state": "ready" if complete else "streaming",
                     "truncated": bool(row.get("truncated")),
                     "relay_echo": relay_echo,
                 }
@@ -482,7 +498,7 @@ class ScopedTabTransport:
             for row in outcome.messages:
                 # Own-side messages only: our relayed sends and messages
                 # the owner typed by hand in the tab.
-                if (row["relay_echo"] or row["role"] == "own") and (
+                if (row["relay_echo"] or row["speaker"] in ("owner", "user")) and (
                     _hash(row["text"]) == text_hash
                 ):
                     found.append(row["node_id"])
@@ -841,12 +857,37 @@ class ScopedTabTransport:
                 state["ledger"][attempt_id]["dispatch_evidence"] = "ack_lost"
                 self._save(state)
             return self._after_possible_dispatch(binding, attempt_id)
+        except PreDispatchRefused as exc:
+            # Host proved refusal before any page effect (e.g. the
+            # worker's stop latch decided while our local mirror had
+            # not drained the stop event yet). This is proven
+            # pre-dispatch: clean STOPPED, zero clicks - never
+            # UNCERTAIN. (An already-in-flight dispatch that later
+            # meets STOP still lands UNCERTAIN via readback polling.)
+            self._mark_refused(binding, attempt_id, exc.reason)
+            state = self._load()
+            self._stop_locked(state, binding.session_id, exc.reason)
+            self._save(state)
+            return SendOutcome(SendState.STOPPED, exc.reason, attempt_id)
         except HostError as exc:
             return self._mark_uncertain(
                 binding, attempt_id, f"host_error:{exc.reason}"
             )
         if not result.get("clicked"):
             return self._mark_refused(binding, attempt_id, result.get("reason", "refused"))
+        if result.get("stoppedDuringFlight") is True:
+            # The click dispatched, but STOP was processed before the
+            # worker evaluated the outcome. Delivery may or may not be
+            # visible in readback; never confirm after an owner stop
+            # and never retry. Mirror the stop locally, ledger UNCERTAIN.
+            state = self._load()
+            if attempt_id in state["ledger"]:
+                state["ledger"][attempt_id]["dispatch_evidence"] = (
+                    "clicked_stopped_during_flight"
+                )
+            self._stop_locked(state, binding.session_id, "owner_stop")
+            self._save(state)
+            return self._mark_uncertain(binding, attempt_id, "stopped_during_flight")
         state = self._load()
         state["ledger"][attempt_id]["dispatch_evidence"] = "clicked"
         self._save(state)
@@ -867,6 +908,10 @@ class ScopedTabTransport:
     ) -> SendOutcome:
         started = self._clock.monotonic()
         while True:
+            # A worker-side STOP arriving during readback must flip the
+            # outcome to UNCERTAIN, never CONFIRMED: drain host events
+            # before trusting the local stopped set.
+            self._drain_host_events(binding.session_id)
             state = self._load()
             if binding.session_id in state["stopped"]:
                 entry = state["ledger"].get(attempt_id)

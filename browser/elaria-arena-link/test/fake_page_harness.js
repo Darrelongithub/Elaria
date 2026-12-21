@@ -757,12 +757,18 @@ function startBridge() {
   world.env.activeTabId = 101;
   const pages = { 101: page101, 102: page102 };
   let probeGate = null;
+  let composeGate = null;
+  let composeEnteredCount = 0;
+  world.env.holdComposeEntered = () => {
+    composeEnteredCount += 1;
+  };
 
   async function handleControl(cmd) {
     switch (cmd.cmd) {
       case "snapshot":
         return {
           clicks: { 101: page101.clicks, 102: page102.clicks },
+          composeEntered: composeEnteredCount,
           nativePorts: world.stub._nativePorts.length,
           injections: world.env.injections,
           adapterLoaded: {
@@ -809,6 +815,31 @@ function startBridge() {
         }
         if (probeGate) { probeGate.release(); probeGate = null; }
         return { ok: true, released: true };
+      case "holdCompose":
+        if (cmd.hold) {
+          composeGate = armGate(world.env, "compose");
+          // armGate installs its own entered-hook; chain ours so the
+          // snapshot counter still advances.
+          const prevEntered = world.env.holdComposeEntered;
+          world.env.holdComposeEntered = () => {
+            composeEnteredCount += 1;
+            if (prevEntered) prevEntered();
+          };
+          return { ok: true, armed: true };
+        }
+        if (composeGate) { composeGate.release(); composeGate = null; }
+        return { ok: true, released: true };
+      case "armStopAfterCompose":
+        // One-shot: process STOP synchronously after the page executed
+        // composeAndSend but before the worker evaluates the outcome
+        // (mirrors the in-process "stop after click" scenario).
+        world.env.afterCompose = () => {
+          world.runtimeMessage({
+            type: "stop",
+            sessionId: cmd.sessionId || "s3",
+          });
+        };
+        return { ok: true, armed: true };
       case "denyInjection":
         world.env.denyInjection = Boolean(cmd.deny);
         return { ok: true };

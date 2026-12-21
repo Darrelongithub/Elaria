@@ -34,12 +34,17 @@ the pilot.
    worker and the transport's storage. Each operation re-validates
    identity, conversation, page instance, expiry, and stop latch
    against the trusted stored binding before touching the page.
-3. Reads return cursor-bounded rows in O's coordinator contract
-   vocabulary (`node_id`, `text`, `role`, `role_verified`,
-   `identity_stable`, `complete`, `truncated`, `relay_echo`).
+3. Reads return cursor-bounded rows in the canonical bundle-v1
+   vocabulary (`node_id` cursor-only, stable `message_id`, `text`,
+   `speaker`, `metadata_verified`, `identity_stable`,
+   `completion_state`, consistent `complete` bool, `state`,
+   `truncated`, `relay_echo`). The page adapter keeps internal role
+   vocabulary; the transport normalizes at its boundary.
    Completion is `True` only with POSITIVE node-level evidence and no
    page-level busy marker; missing/ambiguous evidence is
-   `complete=false` with `completion_state` `"streaming"`/`"unknown"`.
+   `complete=false` with `completion_state` `"streaming"` (known,
+   coordinator waits) or `"unknown"` (metadata unverified,
+   coordinator pauses fail-closed).
    Stable identity requires a DOM attribute id — cursor `node_id`s are
    pagination evidence only and never prove identity. Missing facts
    surface as `False`/`None`, never defaults; unverified rows make the
@@ -107,13 +112,14 @@ profile or an account you cannot afford to have automated.
    non-active tab, no focus change occurs, the laptop remains fully
    usable (type in another window throughout).
 4. **Read check.** Let the test account's AI reply; verify read
-   returns completed messages with `role_verified`/`identity_stable`
-   true ONLY when a real role marker and a stable DOM id attribute
-   exist (record both, or fix the CONFIG placeholders to the real
-   marks); verify that while the page shows a busy/streaming marker
-   every row reports `complete: false`, and that a node with no
-   completion marker reports `completion_state: "unknown"` — absence
-   of evidence must never read as complete. Also establish whether
+   returns completed messages with `metadata_verified`/
+   `identity_stable` true ONLY when a real speaker marker and a
+   stable DOM id attribute exist (record both, or fix the CONFIG
+   placeholders to the real marks); verify that while the page shows
+   a busy/streaming marker every row reports `complete: false`, and
+   that a node with no completion marker reports
+   `completion_state: "unknown"` with `metadata_verified: false` —
+   absence of evidence must never read as complete. Also establish whether
    the receiving AI waits for continuation portions; if it does not,
    multi-portion relay stays disabled.
 5. **Send check (single, supervised).** Send one short test message

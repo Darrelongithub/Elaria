@@ -36,7 +36,7 @@ import struct
 import sys
 import threading
 
-from .contract import AckLost, HostError
+from .contract import AckLost, HostError, PreDispatchRefused
 from .framing import read_frame, write_frame
 
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
@@ -125,6 +125,8 @@ class ExtensionPortClient:
         reply = pending.reply or {}
         if not reply.get("ok", False):
             error = str(reply.get("error") or "extension_error")
+            if reply.get("preDispatch") is True:
+                raise PreDispatchRefused(error)
             if error == "ack_lost":
                 raise AckLost(error)
             raise HostError(error)
@@ -238,6 +240,13 @@ class NativeHost:
             return {"id": request_id, "ok": True, "result": result}
         except AckLost:
             return {"id": request_id, "ok": False, "error": "ack_lost", "uncertain": True}
+        except PreDispatchRefused as exc:
+            return {
+                "id": request_id,
+                "ok": False,
+                "error": exc.reason,
+                "pre_dispatch": True,
+            }
         except HostError as exc:
             return {"id": request_id, "ok": False, "error": exc.reason}
 
@@ -387,6 +396,8 @@ class DaemonChannel:
                 raise HostError("host_protocol_error")
             if not reply.get("ok", False):
                 error = str(reply.get("error") or "extension_error")
+                if reply.get("pre_dispatch") is True:
+                    raise PreDispatchRefused(error)
                 if error == "ack_lost":
                     raise AckLost(error)
                 raise HostError(error)

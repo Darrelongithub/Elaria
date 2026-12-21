@@ -200,3 +200,87 @@ worker/page worlds, real injection, race + completion repros);
 → 101 passed / 1 presence-only skip; O suite
 `tests/test_o_coordinator.py` → 48 passed (untouched, read-only run);
 ruff clean. Bridge E2E passed 3 consecutive runs (~3.3 s each).
+
+## 9. Addendum — round 2 (PR #228 review 7922191550)
+
+The manager's combined run (O `c5ec6c9` + Z `5598591`) failed 6 tests
+on schema direction and 1 intermittently on Stop classification. O
+then advanced to `126840a`, which further tightens `_valid_row`
+(`completion_state` consistency, explicit unknown handling). Round 2
+aligns to the canonical bundle-v1 public schema as confirmed against
+O's actual final code — the actual coordinator was run over the
+shipped transport, not mirrored predicates.
+
+1. **Public rows normalized to bundle v1 at the transport boundary.**
+   `ScopedTabTransport.read()` now emits exactly:
+   `node_id` (cursor only), `message_id` (stable or None), `text`,
+   `speaker` (`assistant`/`owner`/`user`/None), `metadata_verified`,
+   `identity_stable`, `completion_state`
+   (`complete`/`streaming`/`unknown`), consistent `complete` bool
+   (`complete == (completion_state == "complete")`), `state`
+   (`ready`/`streaming`), `truncated`, `relay_echo`. The page adapter
+   keeps internal role vocabulary (`role`/`roleVerified`); the
+   transport maps `assistant`→`assistant`, `own`→`owner`, relay-echo
+   own-ness from the ledger (unless the page positively attributes
+   the node to the assistant → unverified).
+   `metadata_verified` bundles speaker verification, stable identity,
+   AND determinate completion evidence: unknown completion fails
+   closed (unverified → coordinator pauses), known-streaming waits.
+   Positive completion evidence and stable identity are never
+   weakened. An exact-key-set assertion guards against drift.
+2. **Pre-dispatch refusals are provably distinct from UNCERTAIN.**
+   The worker flags refusals decided before any injection
+   (`preDispatch: true` on binding/latch refusals); the native host
+   maps this to a new `PreDispatchRefused` (contract.py, exported);
+   the transport classifies it clean STOPPED with zero clicks —
+   never UNCERTAIN. This removes the manager-observed
+   `host_error:owner_stop` → UNCERTAIN misclassification when STOP
+   lands after the transport's local event drain but before dispatch.
+3. **`stoppedDuringFlight` is now consumed by the transport.**
+   Previously a click that raced STOP could be readback-CONFIRMED.
+   Now: clicked + stoppedDuringFlight → ledger UNCERTAIN
+   (`stopped_during_flight`), stop mirrored locally, never confirmed,
+   never retried. Readback polling also drains host stop events each
+   iteration so a mid-readback STOP flips UNCERTAIN, never CONFIRMED.
+4. **Per-session page stop generations (bug found by the new test).**
+   The page-side stop flag was a single global while worker
+   generations are per-session: after stopping session A (gen 1) on a
+   tab, fresh session B (gen 0) could never dispatch to that tab.
+   The flag is now a sessionId→generation map
+   (`__elariaStopGenerations`); the adapter checks its own session's
+   entry. Stopping A no longer blocks B; B's in-flight compose still
+   refuses pre-click if B itself stops.
+5. **Shared fixture API restored/updated.** `FakePage.seed(speaker,
+   text, *, message_id=..., complete_state="complete"|"streaming"|
+   "unknown")` with live-mutable stored `speaker`/`complete_state`
+   dicts (legacy `complete=` kwarg kept as a sentinel-guarded alias);
+   `click_count`/`drop_send` unchanged. This is the API O's combined
+   tests import and drive.
+6. **Intermittent Stop test de-raced by construction.** The bridge
+   E2E now has three synchronized phases, each proven by click count
+   and no-retry:
+   - **A** STOP fully processed before dispatch → clean STOPPED
+     (pre-dispatch proof), clicks unchanged.
+   - **B1** STOP while the compose is held in the page queue
+     (harness `composeEntered` signal, not timing) → adapter
+     generation guard refuses pre-click → REFUSED
+     (`session_stopped_in_page`), clicks unchanged; reattempt STOPPED.
+   - **B2** STOP after the click executed but before the worker
+     evaluates the outcome (`armStopAfterCompose` one-shot hook,
+     mirroring the Node scenario) → exactly one click, UNCERTAIN
+     (`stopped_during_flight`); subsequent send STOPPED, clicks frozen.
+   Bridge E2E passed 6/6 isolated runs plus suite runs.
+
+**Verification (this round):** Node harness 16/16 PASS;
+`pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py`
+→ 98 passed / 2 skipped (real-relay guard + Chrome-presence probe);
+main-tree `tests/test_o_coordinator.py` → 48 passed; **overlay run
+with the ACTUAL O coordinator (PR #227 head `126840a`) over the
+shipped Z transport** (O's `core.py` + `test_o_orchestrator.py` in a
+temp tree, Z files unmodified): **133 passed / 1 skipped** — the
+previously-skipped guarded test `test_real_owner_scoped_relay_
+over_shipped_transport` now runs the real `OwnerScopedRelay` for
+real. Ruff clean. Real Arena selectors/completion/background-tab
+behavior/send confirmation remain UNVERIFIED (no browser in this
+environment; owner-supervised pilot still required, still not
+executed). PR #228 stays open; no merge, no live sends.

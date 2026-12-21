@@ -269,7 +269,8 @@ globalThis.__elariaAdapter = (() => {
     expectedOrigin,
     expectedConversationKey,
     expectedPageInstanceId,
-    expectedStopGeneration
+    expectedStopGeneration,
+    sessionId
   ) {
     if (expectedOrigin != null && location.origin !== expectedOrigin) {
       return { clicked: false, reason: "identity_changed" };
@@ -304,11 +305,17 @@ globalThis.__elariaAdapter = (() => {
     // immediately before the write-ahead/click sequence. If the worker
     // processed STOP (and queued its flag task) before this compose task
     // started, the flag is already visible here and the click is refused.
+    // Generations are PER-SESSION: the page flag is a sessionId ->
+    // generation map, so stopping session A never blocks session B's
+    // dispatches to this tab (and vice versa).
     if (typeof expectedStopGeneration === "number") {
+      const generations =
+        globalThis.__elariaStopGenerations &&
+        typeof globalThis.__elariaStopGenerations === "object"
+          ? globalThis.__elariaStopGenerations
+          : {};
       const pageGeneration =
-        typeof globalThis.__elariaStopGeneration === "number"
-          ? globalThis.__elariaStopGeneration
-          : 0;
+        typeof generations[sessionId] === "number" ? generations[sessionId] : 0;
       if (pageGeneration !== expectedStopGeneration) {
         return { clicked: false, reason: "session_stopped_in_page" };
       }

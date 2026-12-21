@@ -70,11 +70,17 @@ class FakeClock:
 class FakePage:
     """Fake Arena-like page speaking the CURRENT adapter wire shapes.
 
-    `role` uses the adapter vocabulary ("assistant"/"own"/None);
-    `complete_state` mirrors the adapter's completion evidence model:
-    "complete" (positive node marker), "streaming" (node marked
-    streaming), "unknown" (no marker). A page-level busy marker
-    downgrades "complete" nodes to streaming, exactly like the adapter.
+    Fixture API is the shared O/Z contract (O's combined orchestrator
+    tests import this class and drive it through the shipped relay):
+    `seed(speaker, text, *, message_id=..., complete_state=...)` with
+    complete_state in {"complete", "streaming", "unknown"} (the
+    legacy `complete=True|False|None` kwarg is accepted as an alias).
+    Speaker uses bundle-v1 values ("assistant"/"owner"/"user"/None;
+    "own" accepted as an alias for "owner"). Stored message dicts keep
+    live `speaker`/`complete_state` keys (O's tests flip
+    `messages[-1]["complete_state"]` to simulate stream completion).
+    read_rows() derives the adapter wire shapes from the stored dicts,
+    with the same page-busy downgrade as the real adapter.
     """
 
     def __init__(self, conversation="conv-main", origin=ARENA):
@@ -95,22 +101,42 @@ class FakePage:
         self.composer_value = ""
         self._next = 0
 
+    _complete_unset = object()
+
     def seed(
         self,
-        role,
+        speaker,
         text,
         *,
         message_id="auto",
         complete_state="complete",
+        complete=_complete_unset,
         truncated=False,
     ):
+        if speaker == "own":
+            speaker = "owner"
+        # Legacy alias: an explicitly passed complete=True/False/None
+        # maps onto the complete_state vocabulary and wins.
+        if complete is not self._complete_unset:
+            if complete is True:
+                complete_state = "complete"
+            elif complete is False:
+                complete_state = "streaming"
+            elif complete is None:
+                complete_state = "unknown"
+            else:
+                raise ValueError("complete must be True, False or None")
+        if complete_state not in ("complete", "streaming", "unknown"):
+            raise ValueError(
+                "complete_state must be 'complete', 'streaming' or 'unknown'"
+            )
         self._next += 1
         mid = f"m-{self._next}" if message_id == "auto" else message_id
         self.messages.append(
             {
                 "nodeId": self._next,
                 "messageId": mid,
-                "role": role,
+                "speaker": speaker,
                 "text": text,
                 "complete_state": complete_state,
                 "truncated": truncated,
@@ -137,16 +163,37 @@ class FakePage:
         for msg in self.messages:
             if msg["nodeId"] <= after:
                 continue
-            completion = msg["complete_state"]
+            # Live complete_state is the contract key; fall back to a
+            # legacy live "complete" mutation if a caller still flips it.
+            if "complete_state" in msg:
+                stored = msg["complete_state"]
+                completion = (
+                    stored
+                    if stored in ("complete", "streaming", "unknown")
+                    else "unknown"
+                )
+            else:
+                raw_complete = msg.get("complete")
+                completion = (
+                    "complete"
+                    if raw_complete is True
+                    else ("streaming" if raw_complete is False else "unknown")
+                )
             if self.page_streaming and completion == "complete":
                 completion = "streaming"
+            speaker = msg["speaker"]
+            wire_role = (
+                "assistant"
+                if speaker == "assistant"
+                else ("own" if speaker in ("owner", "user") else None)
+            )
             out.append(
                 {
                     "nodeId": msg["nodeId"],
                     "messageId": msg["messageId"],
                     "identityStable": bool(msg["messageId"]),
-                    "role": msg["role"],
-                    "roleVerified": msg["role"] is not None,
+                    "role": wire_role,
+                    "roleVerified": speaker is not None,
                     "text": msg["text"],
                     "truncated": msg["truncated"],
                     "complete": completion == "complete",
@@ -185,7 +232,7 @@ class FakePage:
                 {
                     "nodeId": self._next,
                     "messageId": f"own-{self._next}",
-                    "role": "own",
+                    "speaker": "owner",
                     "text": text,
                     "complete_state": "complete",
                     "truncated": False,
@@ -306,18 +353,33 @@ def test_designate_read_send_roundtrip_o_schema(world):
     assert read.ok
     sent = [m for m in read.messages if m["text"].startswith("héllo")]
     assert sent and sent[0]["relay_echo"] is True
-    assert sent[0]["role"] == "own"
-    assert sent[0]["role_verified"] is True
+    assert sent[0]["speaker"] == "owner"
+    assert sent[0]["metadata_verified"] is True
     assert sent[0]["identity_stable"] is True
     assert sent[0]["complete"] is True
     assert sent[0]["completion_state"] == "complete"
+    assert sent[0]["state"] == "ready"
     assert sent[0]["truncated"] is False
+    # Canonical bundle-v1 public row shape (exact key set, no drift).
+    assert set(sent[0]) == {
+        "node_id",
+        "message_id",
+        "text",
+        "speaker",
+        "metadata_verified",
+        "identity_stable",
+        "completion_state",
+        "complete",
+        "state",
+        "truncated",
+        "relay_echo",
+    }
 
 
 def test_unverified_evidence_stays_unverified(world):
     _clock, _host, page, transport = world
     page.seed("assistant", "no dom id", message_id=None)
-    page.seed(None, "no role", message_id="mx")
+    page.seed(None, "no speaker", message_id="mx")
     page.seed("assistant", "unknown completion", complete_state="unknown")
     page.seed("assistant", "still streaming", complete_state="streaming")
     page.seed("assistant", "clipped", truncated=True)
@@ -327,12 +389,19 @@ def test_unverified_evidence_stays_unverified(world):
     by_text = {m["text"]: m for m in read.messages}
     assert by_text["no dom id"]["identity_stable"] is False
     assert by_text["no dom id"]["message_id"] is None
-    assert by_text["no role"]["role"] is None
-    assert by_text["no role"]["role_verified"] is False
+    assert by_text["no dom id"]["metadata_verified"] is False
+    assert by_text["no speaker"]["speaker"] is None
+    assert by_text["no speaker"]["metadata_verified"] is False
+    # Unknown completion: metadata unverified -> coordinator pauses.
     assert by_text["unknown completion"]["complete"] is False
     assert by_text["unknown completion"]["completion_state"] == "unknown"
+    assert by_text["unknown completion"]["metadata_verified"] is False
+    assert by_text["unknown completion"]["state"] == "streaming"
+    # Known streaming: metadata verified, coordinator waits (no relay).
     assert by_text["still streaming"]["complete"] is False
     assert by_text["still streaming"]["completion_state"] == "streaming"
+    assert by_text["still streaming"]["metadata_verified"] is True
+    assert by_text["still streaming"]["state"] == "streaming"
     assert by_text["clipped"]["truncated"] is True
 
 
@@ -346,6 +415,8 @@ def test_busy_page_downgrades_marked_nodes(world):
     row = read.messages[0]
     assert row["complete"] is False
     assert row["completion_state"] == "streaming"
+    assert row["state"] == "streaming"
+    assert row["metadata_verified"] is True  # determinate: relay waits, never sends
 
 
 def test_out_of_order_rows_fail_closed(world):
@@ -391,7 +462,7 @@ def test_long_portions_consent_and_whitespace_exact(world):
     out = transport.send(binding, text, attempt_id="w1", portion_consent=True)
     assert out.state is SendState.CONFIRMED
     assert out.parts_total == 3
-    own = [m["text"] for m in page.messages if m["role"] == "own"]
+    own = [m["text"] for m in page.messages if m["speaker"] == "owner"]
     assert "".join(own) == text
 
 
@@ -458,160 +529,75 @@ def test_no_activation_surface_used(world):
     assert ops <= {"probe", "tab_origin", "read", "compose", "register"}
 
 
-# --------------------------------------------- O coordinator schema + bridge
+# --------------------------------------- actual O coordinator over Z transport
 #
-# The predicates below mirror O's OwnerScopedRelay._valid_row (O branch
-# #227, reviewed on PR #228) verbatim, and the bridge mirrors its
-# poll_once row handling. O's relay orchestration has not merged to main
-# yet, so this test drives the SHIPPED main coordinator core
-# (assistant.hands.core.Coordinator) with rows produced by the SHIPPED
-# Z transport. When #227 merges, OwnerScopedRelay can consume
-# ScopedTabTransport directly (it already implements the
-# ScopedRelayTransport protocol: designate/read/send/reconcile/
-# recover_inflight/stop/status).
+# The public row schema is the canonical bundle v1 both agents agreed on
+# (PR #228 review): node_id (cursor only), message_id (stable), speaker,
+# metadata_verified, identity_stable, completion_state, complete, state,
+# truncated, relay_echo. O's OwnerScopedRelay lands with O's #227; when
+# that code is present (combined tree) this test runs the ACTUAL relay
+# over the shipped transport - no mirrored predicates. When absent (Z-only
+# tree pre-#227-merge) it skips with an explicit reason; the combined
+# overlay run at both final SHAs is reported on PR #228.
 
 
-def _o_valid_row(row, *, allow_incomplete: bool) -> bool:
-    if not isinstance(row, dict):
-        return False
-    if (
-        type(row.get("node_id")) is not int
-        or row["node_id"] < 1
-        or type(row.get("text")) is not str
-        or type(row.get("role")) is not str
-        or row["role"] not in {"assistant", "own"}
-        or row.get("role_verified") is not True
-        or row.get("identity_stable") is not True
-        or type(row.get("complete")) is not bool
-        or type(row.get("truncated")) is not bool
-        or type(row.get("relay_echo")) is not bool
-    ):
-        return False
-    if row["truncated"] or len(row["text"]) > 200_000:
-        return False
-    return allow_incomplete or row["complete"]
+def _relay_classes():
+    import assistant.hands.core as hands
+
+    relay_cls = getattr(hands, "OwnerScopedRelay", None)
+    if relay_cls is None:
+        pytest.skip(
+            "OwnerScopedRelay lands with O #227; combined overlay run "
+            "at both final SHAs is reported on PR #228"
+        )
+    return relay_cls, hands.ConversationTarget, hands.RelayPolicy
 
 
-def _two_tab_world():
+def test_real_owner_scoped_relay_over_shipped_transport():
+    relay_cls, ConversationTarget, RelayPolicy = _relay_classes()
     clock = FakeClock()
     host = FakeHost()
     page_a = FakePage(conversation="conv-a")
     page_b = FakePage(conversation="conv-b")
     host.pages[101] = page_a
-    host.pages[102] = page_b
+    host.pages[202] = page_b
     transport = ScopedTabTransport(host, clock=clock)
-    binding_a = designate(transport, tab_id=101, key="conv-a")
-    binding_b = designate(transport, tab_id=102, key="conv-b")
-    return clock, host, page_a, page_b, transport, binding_a, binding_b
-
-
-def test_rows_satisfy_o_contract_only_with_verified_evidence():
-    _clock, _host, page_a, _page_b, transport, binding_a, _bb = _two_tab_world()
-    page_a.seed("assistant", "verified reply")
-    read = transport.read(binding_a, after_node_id=0)
-    assert read.ok
-    assert all(_o_valid_row(r, allow_incomplete=True) for r in read.messages)
-    assert all(_o_valid_row(r, allow_incomplete=False) for r in read.messages)
-
-    _c, _h, page_a2, _pb, transport2, binding_a2, _b2 = _two_tab_world()
-    page_a2.seed("assistant", "no stable id", message_id=None)
-    read2 = transport2.read(binding_a2, after_node_id=0)
-    assert read2.ok
-    assert not _o_valid_row(read2.messages[0], allow_incomplete=True)
-
-    _c, _h, page_a3, _pb, transport3, binding_a3, _b3 = _two_tab_world()
-    page_a3.seed("assistant", "streaming", complete_state="streaming")
-    read3 = transport3.read(binding_a3, after_node_id=0)
-    assert read3.ok
-    assert _o_valid_row(read3.messages[0], allow_incomplete=True)
-    assert not _o_valid_row(read3.messages[0], allow_incomplete=False)
-
-
-def test_shipped_coordinator_bridge_relays_exactly_once():
-    from assistant.hands.core import (
-        Coordinator,
-        Observation,
-        SessionRules,
-        TabIdentity,
+    targets = (
+        ConversationTarget(101, ARENA, "conv-a"),
+        ConversationTarget(202, ARENA, "conv-b"),
     )
-
-    clock, _host, page_a, page_b, transport, binding_a, binding_b = _two_tab_world()
-    page_a.seed("assistant", "earlier reply from A")
-    page_a.seed("assistant", "relay me please 🚀")
-    tabs = (
-        TabIdentity("101", binding_a.binding_id),
-        TabIdentity("102", binding_b.binding_id),
+    app = relay_cls.start(
+        transport,
+        "z-real-relay",
+        targets,
+        RelayPolicy(ttl_seconds=600, default_action="relay"),
+        owner_armed=True,
+        clock=clock.now,
     )
-    rules = SessionRules("s1", tabs, 20, 10, clock.now() + 3600)
-    coordinator = Coordinator.start(rules, owner_armed=True, now=clock.now())
+    assert transport.status("z-real-relay")["state"] == "ARMED"
 
-    read = transport.read(binding_a, after_node_id=0)
-    assert read.ok
-    relay = None
-    for row in read.messages:
-        # Mirror O #227 poll_once: invalid -> refuse; incomplete -> wait.
-        assert _o_valid_row(row, allow_incomplete=True), row
-        if not row["complete"]:
-            continue
-        observation = Observation(
-            tab=tabs[0],
-            text=row["text"],
-            observed_at=clock.now(),
-            message_id=str(row["node_id"]),
-            speaker="assistant" if row["role"] == "assistant" else "owner",
-            complete=True,
-            state="ready",
-            relay_echo=row["relay_echo"],
-            metadata_verified=True,
-            identity_stable=True,
-        )
-        decision = coordinator.observe(observation, now=clock.now())
-        if decision.status == "relay-ready":
-            relay = decision.relay
-    assert relay is not None and relay.text == "relay me please 🚀"
-
-    assert coordinator.claim_send(relay, now=clock.now(), state="ready")
-    outcome = transport.send(
-        binding_b, relay.text, attempt_id=relay.proposal_id, deadline_seconds=10.0
-    )
-    assert outcome.state is SendState.CONFIRMED
-    assert outcome.attempt_id == relay.proposal_id
-    receipt = coordinator.send_result(relay, confirmed=True, now=clock.now())
-    assert receipt.status == "sent"
+    page_a.seed("assistant", "first reply 🚀")
+    assert app.poll_once().status == "processed"
+    assert [m["text"] for m in page_b.messages if m["speaker"] == "owner"] == [
+        "first reply 🚀"
+    ]
     assert page_b.click_count == 1
-    own_b = [m["text"] for m in page_b.messages if m["role"] == "own"]
-    assert own_b == ["relay me please 🚀"]
+    # Own echo is attributed by the Z ledger: no bounce-back.
+    assert app.poll_once().status == "idle"
+    assert page_b.click_count == 1
 
+    # Known-streaming waits; flipping the live complete_state relays once.
+    page_a.seed("assistant", "partial token stream", complete_state="streaming")
+    assert app.poll_once().status == "waiting"
+    assert page_b.click_count == 1
+    page_a.messages[-1]["complete_state"] = "complete"
+    assert app.poll_once().status == "processed"
+    assert page_b.click_count == 2
 
-def test_shipped_coordinator_bridge_refuses_unverified_and_waits_streaming():
-    from assistant.hands.core import (
-        Coordinator,
-        SessionRules,
-        TabIdentity,
-    )
-
-    clock, _host, page_a, page_b, transport, binding_a, binding_b = _two_tab_world()
-    tabs = (
-        TabIdentity("101", binding_a.binding_id),
-        TabIdentity("102", binding_b.binding_id),
-    )
-    rules = SessionRules("s1", tabs, 20, 10, clock.now() + 3600)
-    coordinator = Coordinator.start(rules, owner_armed=True, now=clock.now())
-
-    page_a.seed("assistant", "unstable identity", message_id=None)
-    read = transport.read(binding_a, after_node_id=0)
-    assert read.ok
-    assert not _o_valid_row(read.messages[0], allow_incomplete=True)
-    assert page_b.click_count == 0  # refused before observe/dispatch
-
-    page_a.seed("assistant", "partial…", complete_state="streaming")
-    read = transport.read(binding_a, after_node_id=1)
-    assert read.ok
-    row = read.messages[0]
-    assert _o_valid_row(row, allow_incomplete=True)
-    assert row["complete"] is False  # O holds cursor: waiting, never dispatched
-    assert page_b.click_count == 0
-    assert coordinator.proposals == {}
+    # Unknown completion evidence pauses fail-closed (no dispatch).
+    page_a.seed("assistant", "unknown completion", complete_state="unknown")
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 2
 
 
 # ------------------------------------------------- native host unit behavior
@@ -1067,7 +1053,14 @@ def test_bridge_end_to_end_real_chain(tmp_path):
 
         read = transport.read(binding, after_node_id=0)
         assert read.ok
-        assert _o_valid_row(read.messages[0], allow_incomplete=False)
+        # Bundle-v1 row quality gates (same checks O applies in
+        # _valid_row, applied here to the shipped row shape).
+        row0 = read.messages[0]
+        assert row0["message_id"] == "m1" and row0["speaker"] == "assistant"
+        assert row0["metadata_verified"] is True and row0["identity_stable"] is True
+        assert row0["complete"] is True and row0["completion_state"] == "complete"
+        assert row0["state"] == "ready" and row0["truncated"] is False
+        assert row0["relay_echo"] is False
 
         out = transport.send(binding, "e2e hello 🚀", attempt_id="e2e-1")
         assert out.state is SendState.CONFIRMED, out
@@ -1076,7 +1069,8 @@ def test_bridge_end_to_end_real_chain(tmp_path):
         read = transport.read(binding, after_node_id=1)
         assert read.ok
         sent = [m for m in read.messages if m["text"].startswith("e2e hello")]
-        assert sent and sent[0]["relay_echo"] is True and sent[0]["role"] == "own"
+        assert sent and sent[0]["relay_echo"] is True
+        assert sent[0]["speaker"] == "owner" and sent[0]["metadata_verified"] is True
         cursor = read.next_cursor
 
         # Timeout: hold the page probe; transport must fail closed fast.
@@ -1127,12 +1121,102 @@ def test_bridge_end_to_end_real_chain(tmp_path):
         snap = rig.control({"cmd": "snapshot"})
         assert snap["clicks"]["101"] == 2, snap
 
-        # Popup STOP (worker-side) blocks further sends on that session.
+        # Phase E2E-A: worker-side STOP BEFORE any send dispatch on the
+        # session -> the worker refuses pre-dispatch (zero page effect);
+        # the transport classifies a clean STOPPED (never UNCERTAIN) and
+        # clicks never move. Synchronized: STOP is processed to
+        # completion before the send is even attempted.
         rig.control({"cmd": "stop", "sessionId": "s2"})
-        blocked = transport2.send(binding2, "blocked", attempt_id="e2e-3")
+        blocked = transport2.send(binding2, "blocked pre-dispatch", attempt_id="e2e-3")
         assert blocked.state is SendState.STOPPED, blocked
         snap = rig.control({"cmd": "snapshot"})
         assert snap["clicks"]["101"] == 2, snap
+
+        # Phase E2E-B1: STOP lands while the compose is HELD in the
+        # page queue (dispatched to the page, not yet executed).
+        # Synchronized via the harness composeEntered signal - no
+        # timing race. The adapter's in-page generation guard must
+        # refuse BEFORE the click: REFUSED, zero additional clicks,
+        # and a later send attempt refuses cleanly (no retry).
+        # Fresh live session (s2 is already stopped by Phase E2E-A).
+        attempt_held = transport2.designate(
+            "s-held",
+            101,
+            expected_origin=ARENA,
+            expected_conversation_key="fake-conv-1",
+            ttl_seconds=3600,
+        )
+        assert attempt_held.ok, attempt_held
+        binding_held = attempt_held.binding
+        comps = rig.control({"cmd": "holdCompose", "hold": True, "tabId": 101})
+        assert comps.get("ok") is True, comps
+        holder: dict = {}
+
+        def _do_send():
+            try:
+                holder["outcome"] = transport2.send(
+                    binding_held,
+                    "held compose stop target",
+                    attempt_id="e2e-4",
+                    deadline_seconds=20.0,
+                )
+            except BaseException as exc:
+                holder["error"] = exc
+
+        sender = threading.Thread(target=_do_send, daemon=True)
+        sender.start()
+        click_deadline = time.monotonic() + 30
+        dispatched = False
+        while time.monotonic() < click_deadline:
+            snap = rig.control({"cmd": "snapshot"})
+            if snap.get("composeEntered", 0) >= 1:
+                dispatched = True
+                break
+            time.sleep(0.05)
+        assert dispatched, "held compose was never entered by the worker"
+        rig.control({"cmd": "stop", "sessionId": "s-held"})
+        rig.control({"cmd": "holdCompose", "hold": False, "tabId": 101})
+        sender.join(timeout=30)
+        assert not sender.is_alive(), "held-compose send thread never finished"
+        assert "error" not in holder, holder.get("error")
+        outcome_b1 = holder["outcome"]
+        assert outcome_b1.state is SendState.REFUSED, outcome_b1
+        assert outcome_b1.reason == "session_stopped_in_page", outcome_b1
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 2, snap  # adapter refused pre-click
+        reattempt = transport2.send(binding_held, "reattempt after refusal", attempt_id="e2e-5")
+        assert reattempt.state is SendState.STOPPED, reattempt
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 2, snap  # no retry, ever
+
+        # Phase E2E-B2: STOP lands AFTER the click executed but BEFORE
+        # the worker evaluates the outcome (already-in-flight send).
+        # The worker reports stoppedDuringFlight; the transport must
+        # classify UNCERTAIN (delivery may have happened - never
+        # confirm after an owner stop), with exactly ONE click for the
+        # attempt and no retry. Fresh session s3 on the same tab.
+        attempt3 = transport2.designate(
+            "s3",
+            101,
+            expected_origin=ARENA,
+            expected_conversation_key="fake-conv-1",
+            ttl_seconds=3600,
+        )
+        assert attempt3.ok, attempt3
+        binding3 = attempt3.binding
+        armed = rig.control({"cmd": "armStopAfterCompose", "sessionId": "s3"})
+        assert armed.get("ok") is True, armed
+        outcome_b2 = transport2.send(
+            binding3, "in-flight stop target", attempt_id="e2e-6", deadline_seconds=20.0
+        )
+        assert outcome_b2.state is SendState.UNCERTAIN, outcome_b2
+        assert outcome_b2.reason == "stopped_during_flight", outcome_b2
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 3, snap  # exactly one dispatch
+        after_b2 = transport2.send(binding3, "after in-flight stop", attempt_id="e2e-7")
+        assert after_b2.state is SendState.STOPPED, after_b2
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 3, snap  # UNCERTAIN never re-clicks
         channel2.close()
     finally:
         rig.close()
