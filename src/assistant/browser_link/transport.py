@@ -348,7 +348,41 @@ class ScopedTabTransport:
             and a["node_id"] is not None
         }
 
+    def _drain_host_events(self, session_id: str) -> None:
+        """Adopt worker-originated stops (e.g. popup STOP) promptly.
+
+        Best-effort: the worker re-validates its latch on every op, so a
+        failed drain never weakens safety - it only delays this local
+        mirror. Hosts without poll support are skipped.
+        """
+        fn = getattr(self._host, "poll_events", None)
+        if not callable(fn):
+            return
+        try:
+            events = fn()
+        except HostError:
+            return
+        if not isinstance(events, list) or not events:
+            return
+        state = self._load()
+        changed = False
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            if (
+                event.get("event") == "session_stopped"
+                and event.get("sessionId") == session_id
+                and session_id not in state["stopped"]
+            ):
+                reason = event.get("reason") or "owner_stop"
+                state["stopped"][session_id] = reason
+                self._audit(state, "stop", session_id=session_id, reason=reason)
+                changed = True
+        if changed:
+            self._save(state)
+
     def read(self, binding: TabBinding, after_node_id: int = 0) -> ReadOutcome:
+        self._drain_host_events(binding.session_id)
         state = self._load()
         problem = self._validate(state, binding)
         if problem is not None:
@@ -362,33 +396,63 @@ class ScopedTabTransport:
             return ReadOutcome(False, (), after_node_id, exc.reason)
         sent_nodes = self._sent_node_ids(self._load(), binding)
         enriched = []
+        previous_id = after_node_id
         for row in rows:
-            node_id = int(row["nodeId"])
+            raw_id = row.get("nodeId") if isinstance(row, dict) else None
+            if type(raw_id) is not int or raw_id <= previous_id:
+                # Cursor/order evidence is broken; never emit rows a
+                # coordinator could misread as a monotonic stream.
+                state = self._load()
+                self._fail(state, binding, "read_order_invalid")
+                return ReadOutcome(
+                    False, (), after_node_id, "read_order_invalid"
+                )
+            previous_id = raw_id
+            node_id = raw_id
             relay_echo = node_id in sent_nodes
-            speaker = row.get("speaker")
-            if relay_echo and speaker not in ("assistant", "owner", "user"):
-                speaker = "assistant"
+            adapter_role = row.get("role")
+            if adapter_role == "assistant":
+                role: str | None = "assistant"
+                role_verified = row.get("roleVerified") is True
+            elif adapter_role == "own":
+                role = "own"
+                role_verified = row.get("roleVerified") is True
+            else:
+                role = None
+                role_verified = False
+            if relay_echo:
+                # Ledger-confirmed node: we dispatched it, so own-ness is
+                # proven unless the page positively attributes the node
+                # to the assistant (contradictory evidence -> unverified).
+                role = "own"
+                role_verified = adapter_role != "assistant"
             adapter_message_id = row.get("messageId")
-            verified = bool(
-                row.get("metadataVerified") is True
+            identity_stable = bool(
+                row.get("identityStable") is True
                 and isinstance(adapter_message_id, str)
                 and adapter_message_id
-                and speaker in ("assistant", "owner", "user")
-                and isinstance(row.get("complete"), bool)
             )
+            page_streaming = row.get("pageStreaming")
+            complete = row.get("complete") is True and page_streaming is False
+            if complete:
+                completion_state = "complete"
+            elif page_streaming is True or row.get("completionState") == "streaming":
+                completion_state = "streaming"
+            else:
+                completion_state = "unknown"
+            raw_text = row.get("text")
             enriched.append(
                 {
                     "node_id": node_id,
-                    "message_id": adapter_message_id
-                    or f"node:{binding.page_instance_id}:{node_id}",
-                    "speaker": speaker,
-                    "text": row.get("text", ""),
-                    "complete": row.get("complete") is True,
-                    "relay_echo": relay_echo,
-                    "metadata_verified": verified,
-                    "identity_stable": True,
-                    "state": "ready",
+                    "message_id": adapter_message_id if identity_stable else None,
+                    "text": raw_text if isinstance(raw_text, str) else "",
+                    "role": role,
+                    "role_verified": bool(role_verified),
+                    "identity_stable": identity_stable,
+                    "complete": bool(complete),
+                    "completion_state": completion_state,
                     "truncated": bool(row.get("truncated")),
+                    "relay_echo": relay_echo,
                 }
             )
         cursor = enriched[-1]["node_id"] if enriched else after_node_id
@@ -418,7 +482,7 @@ class ScopedTabTransport:
             for row in outcome.messages:
                 # Own-side messages only: our relayed sends and messages
                 # the owner typed by hand in the tab.
-                if (row["relay_echo"] or row["speaker"] in ("owner", "user")) and (
+                if (row["relay_echo"] or row["role"] == "own") and (
                     _hash(row["text"]) == text_hash
                 ):
                     found.append(row["node_id"])
@@ -518,6 +582,7 @@ class ScopedTabTransport:
                 parts_total=len(portions),
             )
         full_hash = text_hash(text)
+        self._drain_host_events(binding.session_id)
         state = self._load()
         batch = state["batches"].get(attempt_id)
         if batch is not None:

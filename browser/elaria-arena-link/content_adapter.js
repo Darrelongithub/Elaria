@@ -1,11 +1,12 @@
-// Elaria Arena Link — content adapter (isolated world, injected on demand).
+// Elaria Arena Link — content adapter (isolated world, injected on demand
+// by the service worker via chrome.scripting files injection).
 //
-// PROTOTYPE. Every selector, role marker, streaming marker, conversation
-// identity strategy, and composer assumption below is an UNVERIFIED
-// placeholder for the real Arena site. Nothing here was derived from a
-// real Arena page. The pilot (README.md) must establish the real values
-// before any real-tab use; until then the adapter fails closed whenever
-// a signal it needs is absent or ambiguous.
+// PROTOTYPE. Every selector, role marker, completion marker, stable-id
+// strategy, and composer assumption below is an UNVERIFIED placeholder
+// for the real Arena site. Nothing here was derived from a real Arena
+// page. The pilot (README.md) must establish the real values before any
+// real-tab use; until then the adapter fails closed whenever a signal
+// it needs is absent or ambiguous.
 //
 // Hard rules enforced by construction:
 // - touches only the designated conversation's composer/send/messages DOM;
@@ -13,7 +14,22 @@
 // - NEVER reads cookies or web storage (local/session), NEVER page tokens;
 // - identity (origin + conversation + page instance) is re-checked in-page
 //   immediately before the single send click;
+// - the page-side stop generation is re-checked in-page immediately
+//   before the click: if the service worker processed a STOP after the
+//   compose call was issued but before this page task runs, the click is
+//   refused here (page tasks never interleave mid-task);
 // - the draft's exact value is verified before clicking; mismatch refuses.
+//
+// Evidence discipline (review round for PR #228):
+// - completion requires POSITIVE node-level evidence (data-complete="true")
+//   AND no page-level busy/streaming marker. Absence of markers is
+//   reported as completionState "unknown" with complete=false, never as
+//   complete:true. A global busy marker downgrades even marked nodes.
+// - stable identity requires a DOM attribute id (data-message-id).
+//   Cursor nodeIds are WeakMap-assigned per DOM node object: stable only
+//   while that exact node object lives in the page, so they are used for
+//   pagination cursors ONLY and never reported as identityStable. An
+//   index-based fallback is never used.
 
 globalThis.__elariaAdapter = (() => {
   "use strict";
@@ -26,23 +42,41 @@ globalThis.__elariaAdapter = (() => {
       "form textarea",
       "textarea",
     ],
-    sendSelectors: [
-      "[data-elaria-send]",
-      "button[type='submit']",
-      "form button",
-    ],
+    sendSelectors: ["[data-elaria-send]", "button[type='submit']", "form button"],
+    // Discovery must find message nodes even when they lack stable-id or
+    // role markers, so missing evidence is REPORTED (fail-closed rows),
+    // never silently dropped. Broad placeholders; pilot must narrow.
     messageNodeSelectors: [
-      "[data-message-id]",
       "[data-elaria-message]",
+      "[data-message-id]",
       "[data-message-node-id]",
     ],
     loginSelectors: ["input[type='password']"],
+    // Page-level busy/streaming markers (global generation state).
     streamingSelectors: ["[aria-busy='true']", "[data-streaming='true']"],
+    // Marker attributes. Presence/values are UNVERIFIED placeholders.
+    stableIdAttr: "data-message-id",
+    roleAttr: "data-speaker", // "assistant" | "owner" | "user"
+    completeAttr: "data-complete", // "true" = positively complete; "false" = streaming
+    truncatedAttr: "data-truncated", // "true" = extraction known truncated
     conversationPathPattern: "/chat/([^/?#]+)",
     maxTextChars: 20000,
   };
 
   const PAGE_INSTANCE_ATTR = "data-elaria-page-instance";
+  const VERSION = "2";
+
+  // Per-page adapter state, created once and reused across re-injection
+  // so cursor ids stay monotonic for the life of this page instance.
+  let state = globalThis.__elariaAdapterState;
+  if (!state) {
+    state = {
+      cursorIds: new WeakMap(),
+      nextCursorId: 1,
+      manualOwnSends: 0,
+    };
+    globalThis.__elariaAdapterState = state;
+  }
 
   function documentElement() {
     return document.documentElement;
@@ -106,35 +140,60 @@ globalThis.__elariaAdapter = (() => {
     return [];
   }
 
-  function isStreamingNode(el) {
-    return (
-      el.getAttribute("aria-busy") === "true" ||
-      el.getAttribute("data-streaming") === "true" ||
-      el.getAttribute("data-complete") === "false"
+  // Page-level busy: any global streaming/busy marker present. Absence is
+  // reported as false ONLY as "no busy marker observed"; completion still
+  // requires positive per-node evidence, so a site without these markers
+  // yields completionState "unknown", never a guessed complete:true.
+  function pageStreaming() {
+    return CONFIG.streamingSelectors.some(
+      (selector) => document.querySelector(selector) !== null
     );
   }
 
-  function nodeIdOf(el, index) {
-    const raw =
-      el.getAttribute("data-node-id") ||
-      el.getAttribute("data-message-node-id");
-    const parsed = raw === null ? NaN : Number.parseInt(raw, 10);
-    return Number.isInteger(parsed) ? parsed : index + 1;
+  function cursorIdOf(el) {
+    let id = state.cursorIds.get(el);
+    if (id === undefined) {
+      id = state.nextCursorId;
+      state.nextCursorId += 1;
+      state.cursorIds.set(el, id);
+    }
+    return id;
+  }
+
+  function roleOf(el) {
+    const raw = el.getAttribute(CONFIG.roleAttr);
+    if (raw === "assistant") return { role: "assistant", roleVerified: true };
+    if (raw === "owner" || raw === "user") return { role: "own", roleVerified: true };
+    return { role: null, roleVerified: false };
+  }
+
+  function completionOf(el, busy) {
+    const marker = el.getAttribute(CONFIG.completeAttr);
+    const nodeBusy =
+      el.getAttribute("aria-busy") === "true" ||
+      el.getAttribute("data-streaming") === "true";
+    let nodeState;
+    if (marker === "true" && !nodeBusy) nodeState = "complete";
+    else if (marker === "false" || nodeBusy) nodeState = "streaming";
+    else nodeState = "unknown"; // no positive evidence either way
+    let completionState = nodeState;
+    if (busy && completionState === "complete") {
+      // Page is mid-generation somewhere: a node snapshot cannot be
+      // trusted complete this round. Conservative downgrade.
+      completionState = "streaming";
+    }
+    return { complete: completionState === "complete", completionState };
   }
 
   function probe() {
     const loginWall = CONFIG.loginSelectors.some(
       (selector) => document.querySelector(selector) !== null
     );
-    const nodes = messageNodes();
     let lastNodeId = 0;
-    nodes.forEach((el, i) => {
-      lastNodeId = Math.max(lastNodeId, nodeIdOf(el, i));
-    });
-    const streaming =
-      CONFIG.streamingSelectors.some(
-        (selector) => document.querySelector(selector) !== null
-      );
+    for (const el of messageNodes()) {
+      lastNodeId = Math.max(lastNodeId, cursorIdOf(el));
+    }
+    const busy = pageStreaming();
     return {
       origin: location.origin,
       conversationKey: conversationKey(),
@@ -142,7 +201,8 @@ globalThis.__elariaAdapter = (() => {
       loginWall,
       composerPresent: !loginWall && findComposer() !== null,
       sendPresent: !loginWall && findSendButton() !== null,
-      streaming,
+      streaming: busy,
+      pageStreaming: busy,
       lastNodeId,
       manualOwnSends:
         typeof globalThis.__elariaManualOwnSends === "number"
@@ -153,25 +213,34 @@ globalThis.__elariaAdapter = (() => {
 
   function readMessages(afterNodeId, limit) {
     const cap = Number.isInteger(limit) && limit > 0 ? limit : 50;
+    const busy = pageStreaming();
     const out = [];
-    messageNodes().forEach((el, index) => {
-      const nodeId = nodeIdOf(el, index);
-      if (nodeId <= afterNodeId) return;
+    for (const el of messageNodes()) {
+      const nodeId = cursorIdOf(el);
+      if (nodeId <= afterNodeId) continue;
       const fullText = el.innerText !== undefined ? el.innerText : el.textContent || "";
-      const messageId = el.getAttribute("data-message-id");
-      const speaker = el.getAttribute("data-speaker");
-      const speakerValid =
-        speaker === "assistant" || speaker === "owner" || speaker === "user";
+      const text = String(fullText);
+      const stableRaw = el.getAttribute(CONFIG.stableIdAttr);
+      const messageId =
+        typeof stableRaw === "string" && stableRaw.length > 0 ? stableRaw : null;
+      const { role, roleVerified } = roleOf(el);
+      const { complete, completionState } = completionOf(el, busy);
+      const truncated =
+        el.getAttribute(CONFIG.truncatedAttr) === "true" ||
+        text.length > CONFIG.maxTextChars;
       out.push({
         nodeId,
-        messageId: messageId || null,
-        speaker: speakerValid ? speaker : null,
-        text: String(fullText).slice(0, CONFIG.maxTextChars),
-        truncated: String(fullText).length > CONFIG.maxTextChars,
-        complete: !isStreamingNode(el),
-        metadataVerified: Boolean(messageId && speakerValid),
+        messageId,
+        identityStable: messageId !== null,
+        role,
+        roleVerified,
+        text: text.slice(0, CONFIG.maxTextChars),
+        truncated,
+        complete,
+        completionState,
+        pageStreaming: busy,
       });
-    });
+    }
     out.sort((a, b) => a.nodeId - b.nodeId);
     return out.slice(0, cap);
   }
@@ -180,10 +249,8 @@ globalThis.__elariaAdapter = (() => {
     // Textarea/input only in this prototype. Contenteditable composers are
     // refused by the caller: setting them exact without focus/selection
     // is not established (UNVERIFIED) and must not be guessed.
-    const proto =
-      composer.constructor && composer.constructor.prototype;
-    const descriptor =
-      proto && Object.getOwnPropertyDescriptor(proto, "value");
+    const proto = composer.constructor && composer.constructor.prototype;
+    const descriptor = proto && Object.getOwnPropertyDescriptor(proto, "value");
     if (descriptor && typeof descriptor.set === "function") {
       descriptor.set.call(composer, text);
     } else {
@@ -201,7 +268,8 @@ globalThis.__elariaAdapter = (() => {
     attemptId,
     expectedOrigin,
     expectedConversationKey,
-    expectedPageInstanceId
+    expectedPageInstanceId,
+    expectedStopGeneration
   ) {
     if (expectedOrigin != null && location.origin !== expectedOrigin) {
       return { clicked: false, reason: "identity_changed" };
@@ -226,15 +294,24 @@ globalThis.__elariaAdapter = (() => {
     if (!composer || !button) {
       return { clicked: false, reason: "composer_missing" };
     }
-    if (
-      CONFIG.streamingSelectors.some(
-        (selector) => document.querySelector(selector) !== null
-      )
-    ) {
+    if (pageStreaming()) {
       return { clicked: false, reason: "streaming" };
     }
     if (!("value" in composer)) {
       return { clicked: false, reason: "composer_unsupported" };
+    }
+    // Stop-generation guard, checked synchronously in this page task
+    // immediately before the write-ahead/click sequence. If the worker
+    // processed STOP (and queued its flag task) before this compose task
+    // started, the flag is already visible here and the click is refused.
+    if (typeof expectedStopGeneration === "number") {
+      const pageGeneration =
+        typeof globalThis.__elariaStopGeneration === "number"
+          ? globalThis.__elariaStopGeneration
+          : 0;
+      if (pageGeneration !== expectedStopGeneration) {
+        return { clicked: false, reason: "session_stopped_in_page" };
+      }
     }
     const marker = "data-elaria-attempt-" + attemptId;
     const root = documentElement();
@@ -251,5 +328,5 @@ globalThis.__elariaAdapter = (() => {
     return { clicked: true, reason: "ok" };
   }
 
-  return { probe, readMessages, composeAndSend, _config: CONFIG };
+  return { probe, readMessages, composeAndSend, VERSION, _config: CONFIG };
 })();

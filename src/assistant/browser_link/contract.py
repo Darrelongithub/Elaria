@@ -1,11 +1,14 @@
 """Browser-link contract types and caps (issue #223, Phase 2).
 
 The coordinator-side transport (see ``transport.py``) implements the
-protocol proposed for O in #222 and aligned with the landed O
-coordinator fixture core (`assistant.hands.core`): reads must be able
-to supply `Observation`-shaped metadata (stable message identity,
-speaker, completion, relay-echo provenance, verified/stale flags), and
-nothing here defaults any of that to verified.
+protocol proposed for O in #222 and the row contract O's coordinator
+requires (``OwnerScopedRelay._valid_row`` in O's #227 branch, reviewed
+on PR #228): every read row carries ``node_id``, ``text``, ``role``,
+``role_verified``, ``identity_stable``, ``complete``, ``truncated`` and
+``relay_echo``. Missing, ambiguous or contradictory evidence is
+reported as unverified/unknown - nothing here defaults any of those
+fields to verified, and cursor ids are pagination evidence only, never
+identity proof.
 """
 
 from __future__ import annotations
@@ -230,10 +233,15 @@ class BrowserHost(Protocol):
     platform failure; a lost post-click result raises AckLost. Probe
     dicts use the wire (camelCase) keys produced by the content
     adapter: origin, conversationKey, pageInstanceId, loginWall,
-    composerPresent, sendPresent, streaming, lastNodeId,
-    manualOwnSends (int, or None when the site cannot supply it).
-    Read rows use: nodeId, messageId, speaker, text, complete,
-    metadataVerified, truncated.
+    composerPresent, sendPresent, streaming, pageStreaming,
+    lastNodeId, manualOwnSends (int, or None when the site cannot
+    supply it). Read rows (adapter wire shapes) use: nodeId (cursor
+    id, pagination only), messageId (stable DOM id or None),
+    identityStable, role ("assistant"/"own"/None), roleVerified,
+    text, truncated, complete, completionState
+    ("complete"/"streaming"/"unknown"), pageStreaming. The transport
+    maps these onto the coordinator row contract documented in this
+    module's docstring; unverified evidence stays unverified.
     """
 
     def probe(self, tab_id: int) -> dict:

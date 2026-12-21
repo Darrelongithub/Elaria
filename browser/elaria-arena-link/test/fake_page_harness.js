@@ -1,19 +1,37 @@
 // Local-only Node harness for the Elaria Arena Link prototype.
 //
-// Runs content_adapter.js against a hand-rolled fake DOM and
-// service_worker.js against chrome.* stubs. This proves the prototype's
-// own logic behaves on fake pages. It proves NOTHING about the real
-// Arena site, real Chrome, or real selectors (all UNVERIFIED).
+// Runs the REAL service_worker.js and content_adapter.js in SEPARATE vm
+// contexts (worker globals != page globals), with a chrome.scripting
+// stub that genuinely injects content_adapter.js into the page context
+// (files injection) and evaluates worker-supplied functions there —
+// exactly like Chrome's isolated worlds. The adapter is NEVER preloaded
+// by the harness; loading it is the worker's job, and the scenarios
+// below prove unloaded/missing/navigation/replacement behavior.
 //
-// Usage: node test/fake_page_harness.js   (exit 0 = all checks pass)
+// Native messaging is exercised through the worker's real
+// chrome.runtime.connectNative port listener (no fabricated onConnect
+// port). In bridge mode (ELARIA_HARNESS_BRIDGE=1, used by the pytest
+// end-to-end test) that port is framed over a Unix socket to the real
+// Python native host, and scenarios are driven over a control socket.
+//
+// This proves the prototype's own logic on fake pages. It proves
+// NOTHING about the real Arena site, real Chrome, or real selectors
+// (all UNVERIFIED placeholders in content_adapter.js CONFIG).
+//
+// Usage:
+//   node test/fake_page_harness.js            (scenario checks, exit 0 = pass)
+//   ELARIA_HARNESS_BRIDGE=1 ELARIA_BRIDGE_SOCK=<path> \
+//   ELARIA_HARNESS_CONTROL_SOCK=<path> node test/fake_page_harness.js
 
 "use strict";
-const assert = require("node:assert");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
+const SW_SOURCE = fs.readFileSync(path.join(ROOT, "service_worker.js"), "utf8");
+const BRIDGE_MODE = process.env.ELARIA_HARNESS_BRIDGE === "1";
 
 // ---------------------------------------------------------------- fake DOM
 class FakeEl {
@@ -25,8 +43,7 @@ class FakeEl {
     this.textContent = "";
     this.innerText = undefined;
     this.disabled = false;
-    this._clicks = 0;
-    this._events = [];
+    this._registry = null;
   }
   getAttribute(name) {
     return this.attrs.has(name) ? this.attrs.get(name) : null;
@@ -40,22 +57,35 @@ class FakeEl {
   appendChild(child) {
     child.parent = this;
     this.children.push(child);
-    register(child);
+    if (this._registry && !this._registry.includes(child)) {
+      this._registry.push(child);
+    }
+    return child;
+  }
+  removeChild(child) {
+    this.children = this.children.filter((c) => c !== child);
+    child.parent = null;
+    if (child._registry) {
+      const i = child._registry.indexOf(child);
+      if (i >= 0) child._registry.splice(i, 1);
+    }
     return child;
   }
   dispatchEvent(evt) {
-    this._events.push(evt);
+    this._lastEvent = evt;
     return true;
   }
   click() {
-    this._clicks += 1;
+    this._clicks = (this._clicks || 0) + 1;
     if (typeof this.onclick === "function") this.onclick();
   }
 }
 
-const registry = [];
-function register(el) {
-  if (!registry.includes(el)) registry.push(el);
+class FakeEvent {
+  constructor(type, opts) {
+    this.type = type;
+    this.bubbles = Boolean(opts && opts.bubbles);
+  }
 }
 
 function matchSimple(el, simple) {
@@ -80,403 +110,755 @@ function matchSelector(el, selector) {
   if (!matchSimple(el, parts[parts.length - 1])) return false;
   let ancestor = el.parent;
   for (let i = parts.length - 2; i >= 0; i -= 1) {
-    while (ancestor && !matchSimple(ancestor, parts[i])) {
-      ancestor = ancestor.parent;
-    }
+    while (ancestor && !matchSimple(ancestor, parts[i])) ancestor = ancestor.parent;
     if (!ancestor) return false;
     ancestor = ancestor.parent;
   }
   return true;
 }
 
-const documentElement = new FakeEl("html");
-register(documentElement);
-const body = new FakeEl("body");
-documentElement.appendChild(body);
-const form = new FakeEl("form");
-body.appendChild(form);
-const textarea = new FakeEl("textarea");
-textarea.setAttribute("name", "message");
-textarea.value = ""; // real textareas always expose a string value
-form.appendChild(textarea);
-const sendButton = new FakeEl("button");
-sendButton.setAttribute("type", "submit");
-form.appendChild(sendButton);
-const main = new FakeEl("main");
-body.appendChild(main);
-
-globalThis.document = {
-  documentElement,
-  querySelector(sel) {
-    return registry.find((el) => matchSelector(el, sel)) || null;
-  },
-  querySelectorAll(sel) {
-    return registry.filter((el) => matchSelector(el, sel));
-  },
-};
-globalThis.location = {
-  origin: "https://arena.ai",
-  pathname: "/chat/fake-conv-1",
-};
-globalThis.Event = class Event {
-  constructor(type, opts) {
-    this.type = type;
-    this.bubbles = Boolean(opts && opts.bubbles);
-  }
-};
-
-let msgSeq = 0;
-function seedMessage({ messageId, nodeId, speaker, text, complete = true }) {
-  const el = new FakeEl("div");
-  el.setAttribute("data-message-id", messageId);
-  el.setAttribute("data-message-node-id", String(nodeId));
-  el.setAttribute("data-speaker", speaker);
-  if (!complete) el.setAttribute("data-complete", "false");
-  el.innerText = text;
-  el.textContent = text;
-  main.appendChild(el);
-  return el;
-}
-
-sendButton.onclick = () => {
-  msgSeq += 1;
-  const el = seedMessage({
-    messageId: "own-" + msgSeq,
-    nodeId: 100 + msgSeq,
-    speaker: "owner",
-    text: textarea.value || "",
-  });
-  textarea.value = "";
-  return el;
-};
-
-seedMessage({ messageId: "m1", nodeId: 1, speaker: "assistant", text: "earlier reply", complete: true });
-seedMessage({ messageId: "m2", nodeId: 2, speaker: "owner", text: "owner note", complete: true });
-seedMessage({ messageId: "m3", nodeId: 3, speaker: "assistant", text: "partial…", complete: false });
-
-// ------------------------------------------------------------ load adapter
-vm.runInThisContext(
-  fs.readFileSync(path.join(ROOT, "content_adapter.js"), "utf8"),
-  { filename: "content_adapter.js" }
-);
-const adapter = globalThis.__elariaAdapter;
-assert.ok(adapter, "adapter global missing");
-
-const results = [];
-function check(name, fn) {
-  try {
-    fn();
-    results.push("PASS " + name);
-  } catch (err) {
-    results.push("FAIL " + name + ": " + (err && err.stack ? err.stack : err));
-  }
-}
-
-let probe1;
-check("probe identity + surfaces", () => {
-  probe1 = adapter.probe();
-  assert.strictEqual(probe1.origin, "https://arena.ai");
-  assert.strictEqual(probe1.conversationKey, "fake-conv-1");
-  assert.strictEqual(probe1.composerPresent, true);
-  assert.strictEqual(probe1.sendPresent, true);
-  assert.strictEqual(probe1.loginWall, false);
-  assert.ok(probe1.pageInstanceId, "page instance present");
-  assert.strictEqual(adapter.probe().pageInstanceId, probe1.pageInstanceId);
-});
-
-check("readMessages roles/completion/metadata", () => {
-  const rows = adapter.readMessages(0, 50);
-  assert.strictEqual(rows.length, 3);
-  assert.strictEqual(rows[0].speaker, "assistant");
-  assert.strictEqual(rows[0].complete, true);
-  assert.strictEqual(rows[0].metadataVerified, true);
-  assert.strictEqual(rows[1].speaker, "owner");
-  assert.strictEqual(rows[2].complete, false);
-  const after = adapter.readMessages(2, 50);
-  assert.strictEqual(after.length, 1);
-  assert.strictEqual(after[0].messageId, "m3");
-});
-
-check("composeAndSend happy path clicks once", () => {
-  const before = sendButton._clicks;
-  const out = adapter.composeAndSend(
-    "hello 🚀\nline 2",
-    "att-1",
-    probe1.origin,
-    probe1.conversationKey,
-    probe1.pageInstanceId
-  );
-  assert.strictEqual(out.clicked, true);
-  assert.strictEqual(sendButton._clicks, before + 1);
-  assert.strictEqual(documentElement.getAttribute("data-elaria-attempt-att-1"), "1");
-});
-
-check("composeAndSend duplicate attempt refused in page", () => {
-  const before = sendButton._clicks;
-  const out = adapter.composeAndSend(
-    "hello 🚀\nline 2",
-    "att-1",
-    probe1.origin,
-    probe1.conversationKey,
-    probe1.pageInstanceId
-  );
-  assert.strictEqual(out.clicked, false);
-  assert.strictEqual(out.reason, "duplicate_attempt_in_page");
-  assert.strictEqual(sendButton._clicks, before);
-});
-
-check("composeAndSend identity mismatch refuses", () => {
-  const before = sendButton._clicks;
-  const out = adapter.composeAndSend(
-    "x",
-    "att-2",
-    "https://evil.example",
-    probe1.conversationKey,
-    probe1.pageInstanceId
-  );
-  assert.strictEqual(out.clicked, false);
-  assert.strictEqual(out.reason, "identity_changed");
-  assert.strictEqual(sendButton._clicks, before);
-});
-
-check("draft mismatch refuses before click", () => {
-  let stored = "";
-  Object.defineProperty(textarea, "value", {
-    configurable: true,
-    get() { return stored; },
-    set(v) { stored = String(v).slice(0, 2); }, // corrupt on purpose
-  });
-  try {
-    const before = sendButton._clicks;
-    const out = adapter.composeAndSend(
-      "longer than two chars",
-      "att-3",
-      probe1.origin,
-      probe1.conversationKey,
-      probe1.pageInstanceId
-    );
-    assert.strictEqual(out.clicked, false);
-    assert.strictEqual(out.reason, "draft_mismatch");
-    assert.strictEqual(sendButton._clicks, before);
-  } finally {
-    delete textarea.value;
+function makePage(tabId, { origin = "https://arena.ai", pathname = "/chat/fake-conv-1", corruptDraft = false } = {}) {
+  const page = {
+    tabId,
+    origin,
+    corruptDraft,
+    clicks: 0,
+    _ownSeq: 0,
+    _stored: "",
+  };
+  page.makeEl = (tag) => {
+    const el = new FakeEl(tag);
+    el._registry = page.registry;
+    page.registry.push(el);
+    return el;
+  };
+  page.seedMessage = ({ messageId = null, speaker = null, text = "", completeState = "complete", truncated = false } = {}) => {
+    const el = page.makeEl("div");
+    el.setAttribute("data-elaria-message", "1");
+    if (messageId !== null) el.setAttribute("data-message-id", String(messageId));
+    if (speaker) el.setAttribute("data-speaker", speaker);
+    if (completeState === "complete") el.setAttribute("data-complete", "true");
+    else if (completeState === "streaming") el.setAttribute("data-complete", "false");
+    // "unknown": deliberately no completion marker at all.
+    if (truncated) el.setAttribute("data-truncated", "true");
+    el.innerText = text;
+    el.textContent = text;
+    page.mainEl.appendChild(el);
+    return el;
+  };
+  page.setBusy = (on) => {
+    if (on && !page.busyEl) {
+      page.busyEl = page.makeEl("div");
+      page.busyEl.setAttribute("aria-busy", "true");
+      page.body.appendChild(page.busyEl);
+    } else if (!on && page.busyEl) {
+      page.body.removeChild(page.busyEl);
+      page.busyEl = null;
+    }
+  };
+  page.buildDocument = (newPathname) => {
+    page.pathname = newPathname || page.pathname || pathname;
+    page.registry = [];
+    const docEl = page.makeEl("html");
+    const body = page.makeEl("body");
+    docEl.appendChild(body);
+    const form = page.makeEl("form");
+    body.appendChild(form);
+    const textarea = page.makeEl("textarea");
+    textarea.setAttribute("name", "message");
+    if (page.corruptDraft) {
+      Object.defineProperty(textarea, "value", {
+        configurable: true,
+        get() { return page._stored; },
+        set(v) { page._stored = String(v).slice(0, 2); },
+      });
+    }
     textarea.value = "";
-  }
-});
-
-check("login wall detected and refuses", () => {
-  const input = new FakeEl("input");
-  input.setAttribute("type", "password");
-  body.appendChild(input);
-  try {
-    assert.strictEqual(adapter.probe().loginWall, true);
-    const out = adapter.composeAndSend(
-      "x",
-      "att-4",
-      probe1.origin,
-      probe1.conversationKey,
-      probe1.pageInstanceId
-    );
-    assert.strictEqual(out.reason, "login_wall");
-  } finally {
-    body.children = body.children.filter((c) => c !== input);
-    const i = registry.indexOf(input);
-    if (i >= 0) registry.splice(i, 1);
-  }
-});
-
-check("streaming refuses send", () => {
-  const busy = new FakeEl("div");
-  busy.setAttribute("aria-busy", "true");
-  body.appendChild(busy);
-  try {
-    const out = adapter.composeAndSend(
-      "x",
-      "att-5",
-      probe1.origin,
-      probe1.conversationKey,
-      probe1.pageInstanceId
-    );
-    assert.strictEqual(out.reason, "streaming");
-  } finally {
-    body.children = body.children.filter((c) => c !== busy);
-    const i = registry.indexOf(busy);
-    if (i >= 0) registry.splice(i, 1);
-  }
-});
-
-// ------------------------------------------------------- chrome.* SW stubs
-const sessionStore = {};
-const chromeStub = {
-  _dropNextAck: false,
-  storage: {
-    session: {
-      async get(key) {
-        const v = sessionStore[key];
-        return { [key]: v === undefined ? undefined : JSON.parse(JSON.stringify(v)) };
+    form.appendChild(textarea);
+    const btn = page.makeEl("button");
+    btn.setAttribute("type", "submit");
+    btn.onclick = () => {
+      page.clicks += 1;
+      page.seedMessage({
+        messageId: "own-" + ++page._ownSeq,
+        speaker: "owner",
+        text: textarea.value || "",
+        completeState: "complete",
+      });
+      textarea.value = "";
+    };
+    form.appendChild(btn);
+    const mainEl = page.makeEl("main");
+    body.appendChild(mainEl);
+    page.documentElement = docEl;
+    page.body = body;
+    page.textarea = textarea;
+    page.sendButton = btn;
+    page.mainEl = mainEl;
+    page.busyEl = null;
+    page.sandbox = {
+      console,
+      Event: FakeEvent,
+      document: {
+        documentElement: docEl,
+        querySelector(sel) {
+          return page.registry.find((el) => matchSelector(el, sel)) || null;
+        },
+        querySelectorAll(sel) {
+          return page.registry.filter((el) => matchSelector(el, sel));
+        },
       },
-      async set(obj) {
-        for (const [k, v] of Object.entries(obj)) {
-          sessionStore[k] = JSON.parse(JSON.stringify(v));
-        }
-      },
-    },
-  },
-  scripting: {
-    async executeScript({ func, args }) {
-      const result = func(...(args || []));
-      if (chromeStub._dropNextAck) {
-        chromeStub._dropNextAck = false;
-        throw new Error("injection result lost (simulated)");
-      }
-      return [{ result }];
-    },
-  },
-  tabs: {
-    async query() {
-      return [{ id: 7, url: "https://arena.ai/chat/fake-conv-1" }];
-    },
-    async get(id) {
-      return { id, url: "https://arena.ai/chat/fake-conv-1" };
-    },
-  },
-  runtime: {
+      location: { origin: page.origin, pathname: page.pathname },
+    };
+    page.sandbox.globalThis = page.sandbox;
+    page.ctx = vm.createContext(page.sandbox);
+    page.url = page.origin + page.pathname;
+  };
+  // Navigation/replacement: brand-new document + JS world. The injected
+  // adapter and its state are gone; page clicks counter survives as a
+  // harness-side observation only.
+  page.navigate = (newPathname) => {
+    page.buildDocument(newPathname);
+  };
+  page.buildDocument(pathname);
+  return page;
+}
+
+// ------------------------------------------------------- chrome.* environment
+function makeEnv() {
+  return {
+    tabs: new Map(),
+    storageBacking: {},
+    activeTabId: null,
+    denyInjection: false,
+    injections: 0,
+    holdCompose: false,
+    composeGate: null,
+    holdComposeEntered: null,
+    holdProbe: false,
+    probeGate: null,
+    holdProbeEntered: null,
+    dropNextComposeAck: false,
+    afterCompose: null,
+  };
+}
+
+async function executeScript(env, spec) {
+  const page = env.tabs.get(spec.target && spec.target.tabId);
+  if (!page) throw new Error("tab_gone");
+  if (env.denyInjection) throw new Error("injection_denied");
+  if (spec.files) {
+    env.injections += 1;
+    for (const file of spec.files) {
+      const source = fs.readFileSync(path.join(ROOT, file), "utf8");
+      vm.runInContext(source, page.ctx, { filename: file });
+    }
+    return [{}];
+  }
+  const src = spec.func.toString();
+  const isCompose = src.includes("composeAndSend");
+  const isProbeCall = src.includes("__elariaAdapter.probe()");
+  if (isCompose && env.holdCompose) {
+    if (env.holdComposeEntered) env.holdComposeEntered();
+    await env.composeGate;
+  }
+  if (isProbeCall && env.holdProbe) {
+    if (env.holdProbeEntered) env.holdProbeEntered();
+    await env.probeGate;
+  }
+  const argsJson = JSON.stringify(spec.args || []);
+  const result = vm.runInContext(`(${src})(...${argsJson})`, page.ctx);
+  if (isCompose) {
+    if (env.afterCompose) {
+      const hook = env.afterCompose;
+      env.afterCompose = null;
+      hook();
+    }
+    if (env.dropNextComposeAck) {
+      env.dropNextComposeAck = false;
+      throw new Error("injection result lost (simulated)");
+    }
+  }
+  return [{ result: result === undefined ? null : JSON.parse(JSON.stringify(result)) }];
+}
+
+class FakeNativePort {
+  constructor() {
+    this.name = "com.elaria.arena_link";
+    this.sent = [];
+    this._messageListeners = [];
+    this._disconnectListeners = [];
+    this.onMessage = { addListener: (fn) => this._messageListeners.push(fn) };
+    this.onDisconnect = { addListener: (fn) => this._disconnectListeners.push(fn) };
+  }
+  postMessage(msg) {
+    this.sent.push(JSON.parse(JSON.stringify(msg)));
+    if (this._bridgeSend) this._bridgeSend(msg);
+  }
+  disconnectFromHost() {
+    for (const fn of this._disconnectListeners) fn(this);
+  }
+  receiveFromHost(msg) {
+    const copy = JSON.parse(JSON.stringify(msg));
+    for (const fn of this._messageListeners) fn(copy);
+  }
+}
+
+let bridgeAttach = null; // set in bridge mode
+
+function makeChromeStub(env) {
+  const stub = {
     _messageListeners: [],
-    _connectListeners: [],
-    _nativePosts: [],
-    onMessage: {
-      addListener(fn) { chromeStub.runtime._messageListeners.push(fn); },
+    _nativePorts: [],
+    storage: {
+      session: {
+        async get(key) {
+          const v = env.storageBacking[key];
+          return { [key]: v === undefined ? undefined : JSON.parse(JSON.stringify(v)) };
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) {
+            env.storageBacking[k] = JSON.parse(JSON.stringify(v));
+          }
+        },
+      },
     },
-    onConnect: {
-      addListener(fn) { chromeStub.runtime._connectListeners.push(fn); },
+    scripting: {
+      executeScript: (spec) => executeScript(env, spec),
     },
-    connectNative() {
-      return {
-        postMessage(m) { chromeStub.runtime._nativePosts.push(m); },
-        disconnect() {},
-      };
+    tabs: {
+      async query() {
+        const page = env.tabs.get(env.activeTabId);
+        return page ? [{ id: env.activeTabId, url: page.url }] : [];
+      },
+      async get(id) {
+        const page = env.tabs.get(id);
+        if (!page) throw new Error("tab_gone");
+        return { id, url: page.url };
+      },
     },
-  },
-};
-globalThis.chrome = chromeStub;
+    runtime: {
+      onMessage: {
+        addListener(fn) { stub._messageListeners.push(fn); },
+      },
+      connectNative() {
+        const port = new FakeNativePort();
+        stub._nativePorts.push(port);
+        if (bridgeAttach) bridgeAttach(port);
+        return port;
+      },
+    },
+  };
+  return stub;
+}
 
-vm.runInThisContext(fs.readFileSync(path.join(ROOT, "service_worker.js"), "utf8"), {
-  filename: "service_worker.js",
-});
+function makeWorker(chromeStub) {
+  const sandbox = {
+    console,
+    chrome: chromeStub,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    URL,
+  };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(SW_SOURCE, ctx, { filename: "service_worker.js" });
+  return ctx;
+}
 
-function runtimeMessage(msg) {
+function runtimeMessage(stub, msg) {
   return new Promise((resolve) => {
-    const listener = chromeStub.runtime._messageListeners[0];
+    const listener = stub._messageListeners[0];
     listener(msg, {}, resolve);
   });
 }
 
-function makePort() {
-  const port = {
-    name: "elaria-arena-link",
-    replies: [],
-    _fn: null,
-    onMessage: {
-      addListener(fn) { port._fn = fn; },
-    },
-    postMessage(m) { port.replies.push(m); },
-    disconnect() {},
-  };
-  chromeStub.runtime._connectListeners[0](port);
-  return port;
-}
-
-async function portCall(port, msg) {
-  port._fn(msg);
-  for (let i = 0; i < 50; i += 1) {
-    const reply = port.replies.find((r) => r.id === msg.id);
+async function hostRequest(port, msg) {
+  port.receiveFromHost(msg);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const reply = port.sent.find((r) => r.id === msg.id);
     if (reply) return reply;
     await new Promise((r) => setImmediate(r));
   }
-  throw new Error("no port reply for id " + msg.id);
+  throw new Error("no native port reply for id " + msg.id);
 }
 
-(async () => {
-  let failures = 0;
-  for (const line of results) {
-    console.log(line);
-    if (line.startsWith("FAIL")) failures += 1;
+function waitFor(predicate, timeoutMs, label) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      let value;
+      try { value = predicate(); } catch (err) { reject(err); return; }
+      if (value) { resolve(value); return; }
+      if (Date.now() - started > timeoutMs) {
+        reject(new Error("timeout waiting for " + label));
+        return;
+      }
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+function makeWorld() {
+  const env = makeEnv();
+  const world = { env };
+  world.addPage = (tabId, opts) => {
+    const page = makePage(tabId, opts);
+    env.tabs.set(tabId, page);
+    if (env.activeTabId === null) env.activeTabId = tabId;
+    return page;
+  };
+  world.startWorker = () => {
+    world.stub = makeChromeStub(env);
+    world.workerCtx = makeWorker(world.stub);
+  };
+  world.startWorker();
+  world.runtimeMessage = (msg) => runtimeMessage(world.stub, msg);
+  world.currentPort = () => world.stub._nativePorts[world.stub._nativePorts.length - 1];
+  world.hostRequest = (msg) => hostRequest(world.currentPort(), msg);
+  world.designate = async (sessionId = "s1") => {
+    const res = await world.runtimeMessage({ type: "designate", sessionId, ttlSeconds: 3600 });
+    return res;
+  };
+  return world;
+}
+
+function armGate(env, kind) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let enteredResolve;
+  const entered = new Promise((resolve) => { enteredResolve = resolve; });
+  if (kind === "compose") {
+    env.holdCompose = true;
+    env.composeGate = gate;
+    env.holdComposeEntered = enteredResolve;
+  } else {
+    env.holdProbe = true;
+    env.probeGate = gate;
+    env.holdProbeEntered = enteredResolve;
   }
-  const swChecks = [];
-  const swCheck = (name, fn) => swChecks.push([name, fn]);
+  return {
+    entered,
+    release: () => {
+      if (kind === "compose") { env.holdCompose = false; env.composeGate = null; }
+      else { env.holdProbe = false; env.probeGate = null; }
+      release();
+    },
+  };
+}
 
-  let bindingId = null;
-  swCheck("popup designate binds active tab", async () => {
-    const res = await runtimeMessage({ type: "designate", sessionId: "s1", ttlSeconds: 3600 });
-    assert.strictEqual(res.ok, true, JSON.stringify(res));
-    bindingId = res.result.binding.bindingId;
-    assert.strictEqual(res.result.binding.tabId, 7);
-    assert.strictEqual(res.result.binding.conversationKey, "fake-conv-1");
-    assert.ok(res.result.binding.expiresAt > Date.now() / 1000);
-  });
+// ---------------------------------------------------------------- scenarios
+const results = [];
+let failures = 0;
 
-  swCheck("port probe/read/send happy path", async () => {
-    const port = makePort();
-    const p = await portCall(port, { id: 1, op: "probe", tabId: 7 });
-    assert.strictEqual(p.ok, true);
-    assert.strictEqual(p.result.origin, "https://arena.ai");
-    const r = await portCall(port, { id: 2, op: "read", bindingId, afterNodeId: 0, limit: 50 });
-    assert.strictEqual(r.ok, true);
-    assert.ok(r.result.length >= 3);
-    const clicksBefore = sendButton._clicks;
-    const s = await portCall(port, {
-      id: 3, op: "send", bindingId, text: "via service worker", attemptId: "sw-att-1",
-    });
-    assert.strictEqual(s.ok, true, JSON.stringify(s));
-    assert.strictEqual(s.result.clicked, true);
-    assert.strictEqual(sendButton._clicks, clicksBefore + 1);
-    const dup = await portCall(port, {
-      id: 4, op: "send", bindingId, text: "via service worker", attemptId: "sw-att-1",
-    });
-    assert.strictEqual(dup.result.clicked, false);
-    assert.strictEqual(dup.result.reason, "duplicate_attempt_in_page");
-  });
+function assert(cond, message) {
+  if (!cond) throw new Error(message || "assertion failed");
+}
 
-  swCheck("stop blocks further sends and status shows STOPPED", async () => {
-    const stopRes = await runtimeMessage({ type: "stop", sessionId: "s1" });
-    assert.strictEqual(stopRes.ok, true);
-    const port = makePort();
-    const clicksBefore = sendButton._clicks;
-    const s = await portCall(port, {
-      id: 5, op: "send", bindingId, text: "blocked", attemptId: "sw-att-2",
-    });
-    assert.strictEqual(s.ok, false);
-    assert.strictEqual(s.error, "owner_stop");
-    assert.strictEqual(sendButton._clicks, clicksBefore);
-    const st = await portCall(port, { id: 6, op: "status", sessionId: "s1" });
-    assert.strictEqual(st.result.state, "STOPPED");
-  });
-
-  swCheck("lost injection ack reports uncertain", async () => {
-    const d = await runtimeMessage({ type: "designate", sessionId: "s2", ttlSeconds: 3600 });
-    assert.strictEqual(d.ok, true, JSON.stringify(d));
-    const b2 = d.result.binding.bindingId;
-    const port = makePort();
-    chromeStub._dropNextAck = true;
-    const clicksBefore = sendButton._clicks;
-    const s = await portCall(port, {
-      id: 7, op: "send", bindingId: b2, text: "ack lost", attemptId: "sw-att-3",
-    });
-    assert.strictEqual(s.ok, false);
-    assert.strictEqual(s.error, "ack_lost");
-    assert.strictEqual(s.uncertain, true);
-    assert.strictEqual(sendButton._clicks, clicksBefore + 1); // click did happen
-  });
-
-  for (const [name, fn] of swChecks) {
-    try {
-      await fn();
-      console.log("PASS " + name);
-    } catch (err) {
-      failures += 1;
-      console.log("FAIL " + name + ": " + (err && err.stack ? err.stack : err));
-    }
+async function check(name, fn) {
+  try {
+    await fn();
+    results.push("PASS " + name);
+  } catch (err) {
+    failures += 1;
+    results.push("FAIL " + name + ": " + (err && err.stack ? err.stack : err));
   }
+}
+
+async function runScenarios() {
+  await check("adapter loads on demand via files injection (no preload)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    assert(page.sandbox.__elariaAdapter === undefined, "adapter must start unloaded");
+    const res = await w.designate("s1");
+    assert(res.ok === true, "designate failed: " + JSON.stringify(res));
+    assert(w.env.injections >= 1, "worker never injected content_adapter.js");
+    assert(page.sandbox.__elariaAdapter, "adapter missing after designate");
+  });
+
+  await check("probe through real native port listener", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ messageId: "m1", speaker: "assistant", text: "hi" });
+    await w.designate("s1");
+    const reply = await w.hostRequest({ id: 1, op: "probe", tabId: 101 });
+    assert(reply.ok === true, JSON.stringify(reply));
+    assert(reply.result.origin === "https://arena.ai");
+    assert(reply.result.pageStreaming === false);
+    assert(reply.result.composerPresent === true);
+  });
+
+  await check("read rows: verified role/completion/identity vocabulary", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ messageId: "m1", speaker: "assistant", text: "earlier reply" });
+    page.seedMessage({ messageId: "m2", speaker: "owner", text: "owner note" });
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const reply = await w.hostRequest({ id: 2, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(reply.ok === true, JSON.stringify(reply));
+    const rows = reply.result;
+    assert(rows.length === 2, "expected 2 rows, got " + rows.length);
+    assert(rows[0].role === "assistant" && rows[0].roleVerified === true, JSON.stringify(rows[0]));
+    assert(rows[0].identityStable === true && rows[0].messageId === "m1");
+    assert(rows[0].complete === true && rows[0].completionState === "complete");
+    assert(rows[1].role === "own" && rows[1].roleVerified === true);
+    assert(rows[0].nodeId < rows[1].nodeId, "cursor ids must increase in DOM order");
+  });
+
+  await check("manager completion repro: busy page + unmarked node is NOT complete", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ messageId: "u1", speaker: "assistant", text: "no marker", completeState: "unknown" });
+    page.seedMessage({ messageId: "c1", speaker: "assistant", text: "marked", completeState: "complete" });
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    page.setBusy(true); // global aria-busy, as in the manager repro
+    let reply = await w.hostRequest({ id: 3, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(reply.ok === true, JSON.stringify(reply));
+    const byId = Object.fromEntries(reply.result.map((r) => [r.messageId, r]));
+    assert(byId.u1.complete === false, "unmarked node under busy page must not be complete");
+    assert(byId.u1.completionState === "unknown", "expected unknown, got " + byId.u1.completionState);
+    assert(byId.c1.complete === false, "marked node under busy page must be downgraded");
+    assert(byId.c1.completionState === "streaming");
+    page.setBusy(false);
+    reply = await w.hostRequest({ id: 4, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    const byId2 = Object.fromEntries(reply.result.map((r) => [r.messageId, r]));
+    assert(byId2.c1.complete === true, "marked node, idle page: complete expected");
+    assert(byId2.u1.complete === false, "unmarked node stays unknown-complete-false");
+  });
+
+  await check("missing stable id / role evidence stays unverified", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ speaker: "assistant", text: "no stable id" });
+    page.seedMessage({ messageId: "x1", text: "no role marker" });
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const reply = await w.hostRequest({ id: 5, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(reply.ok === true);
+    const [a, b] = reply.result;
+    assert(a.identityStable === false && a.messageId === null, JSON.stringify(a));
+    assert(Number.isInteger(a.nodeId) && a.nodeId >= 1, "cursor id still numeric");
+    assert(b.role === null && b.roleVerified === false, JSON.stringify(b));
+  });
+
+  await check("send happy path clicks once; duplicate attempt refused in page", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const s = await w.hostRequest({ id: 6, op: "send", bindingId, text: "hello 🚀", attemptId: "att-1" });
+    assert(s.ok === true && s.result.clicked === true, JSON.stringify(s));
+    assert(page.clicks === 1, "expected 1 click, got " + page.clicks);
+    const dup = await w.hostRequest({ id: 7, op: "send", bindingId, text: "hello 🚀", attemptId: "att-1" });
+    assert(dup.ok === true && dup.result.clicked === false, JSON.stringify(dup));
+    assert(dup.result.reason === "duplicate_attempt_in_page");
+    assert(page.clicks === 1);
+  });
+
+  await check("popup stop blocks later sends; status STOPPED", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const stop = await w.runtimeMessage({ type: "stop", sessionId: "s1" });
+    assert(stop.ok === true);
+    const s = await w.hostRequest({ id: 8, op: "send", bindingId, text: "blocked", attemptId: "att-2" });
+    assert(s.ok === false && s.error === "owner_stop", JSON.stringify(s));
+    assert(page.clicks === 0);
+    const st = await w.hostRequest({ id: 9, op: "status", sessionId: "s1" });
+    assert(st.result.state === "STOPPED");
+  });
+
+  await check("STOP/SEND RACE regression: stop during compose dispatch => zero clicks", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const gate = armGate(w.env, "compose");
+    const sendPromise = w.hostRequest({ id: 10, op: "send", bindingId, text: "racy", attemptId: "race-1" });
+    sendPromise.catch(() => {}); // awaited below; silence unhandled-rejection noise
+    await gate.entered; // compose call is issued to the page but held
+    const stop = await w.runtimeMessage({ type: "stop", sessionId: "s1" });
+    assert(stop.ok === true);
+    gate.release();
+    const reply = await sendPromise;
+    assert(page.clicks === 0, "click happened after STOP was processed: " + page.clicks);
+    const clicked = reply.ok === true && reply.result && reply.result.clicked === true;
+    assert(!clicked, "send must not report clicked after stop: " + JSON.stringify(reply));
+  });
+
+  await check("stop after click is surfaced as stoppedDuringFlight (never hidden)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    w.env.afterCompose = () => {
+      // Stop is processed after the page executed composeAndSend but
+      // before the worker evaluates the outcome.
+      w.runtimeMessage({ type: "stop", sessionId: "s1" });
+    };
+    const reply = await w.hostRequest({ id: 11, op: "send", bindingId, text: "in flight", attemptId: "flight-1" });
+    assert(page.clicks === 1, "the in-flight click already happened honestly");
+    assert(reply.ok === true && reply.result.clicked === true, JSON.stringify(reply));
+    assert(reply.result.stoppedDuringFlight === true, "stoppedDuringFlight flag missing: " + JSON.stringify(reply));
+  });
+
+  await check("navigation/replaced page fails closed (stale_page / identity)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    // Same conversation path, brand-new document/world: page instance gone.
+    page.navigate("/chat/fake-conv-1");
+    const read = await w.hostRequest({ id: 12, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(read.ok === false && read.error === "stale_page", JSON.stringify(read));
+    const send = await w.hostRequest({ id: 13, op: "send", bindingId, text: "x", attemptId: "nav-1" });
+    assert(page.clicks === 0, "no click may happen on a replaced page");
+    const clicked = send.ok === true && send.result && send.result.clicked === true;
+    assert(!clicked, JSON.stringify(send));
+  });
+
+  await check("injection denied fails closed with typed error", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    w.env.denyInjection = true;
+    const res = await w.designate("s1");
+    assert(res.ok === false, "designate must fail when injection is denied");
+    assert(/adapter_unavailable/.test(res.error || ""), "expected adapter_unavailable, got " + res.error);
+    assert(page.clicks === 0);
+  });
+
+  await check("native port disconnect triggers reconnect with backoff", async () => {
+    const w = makeWorld();
+    w.addPage(101);
+    const before = w.stub._nativePorts.length;
+    assert(before >= 1);
+    w.currentPort().disconnectFromHost();
+    await waitFor(() => w.stub._nativePorts.length > before, 4000, "native reconnect");
+    const probe = await w.hostRequest({ id: 14, op: "probe", tabId: 101 });
+    assert(probe.ok === true, "requests must work on the reconnected port: " + JSON.stringify(probe));
+  });
+
+  await check("popup designate/stop emit events to the native host", async () => {
+    const w = makeWorld();
+    w.addPage(101);
+    await w.designate("s1");
+    const port = w.currentPort();
+    await waitFor(
+      () => port.sent.some((m) => m.event === "binding_registered"),
+      2000,
+      "binding_registered event"
+    );
+    await w.runtimeMessage({ type: "stop", sessionId: "s1" });
+    await waitFor(
+      () => port.sent.some((m) => m.event === "session_stopped"),
+      2000,
+      "session_stopped event"
+    );
+  });
+
+  await check("worker restart: storage bindings survive, ops validate again", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ messageId: "m1", speaker: "assistant", text: "before restart" });
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    w.startWorker(); // fresh worker globals; same env/storage/scripting
+    const st = await w.hostRequest({ id: 15, op: "status", sessionId: "s1" });
+    assert(st.result.state === "ARMED", JSON.stringify(st));
+    const read = await w.hostRequest({ id: 16, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(read.ok === true && read.result.length === 1, JSON.stringify(read));
+  });
+
+  await check("lost compose ack reports uncertain after an honest click", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    w.env.dropNextComposeAck = true;
+    const s = await w.hostRequest({ id: 17, op: "send", bindingId, text: "ack lost", attemptId: "ack-1" });
+    assert(s.ok === false && s.error === "ack_lost" && s.uncertain === true, JSON.stringify(s));
+    assert(page.clicks === 1, "click did happen before the ack was lost");
+  });
+
+  await check("busy page refuses send at the adapter (streaming)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    page.setBusy(true);
+    const s = await w.hostRequest({ id: 18, op: "send", bindingId, text: "x", attemptId: "str-1" });
+    assert(s.ok === true && s.result.clicked === false && s.result.reason === "streaming", JSON.stringify(s));
+    assert(page.clicks === 0);
+  });
+
+  for (const line of results) console.log(line);
   console.log(failures === 0 ? "ALL PASS" : failures + " FAILURE(S)");
   process.exit(failures === 0 ? 0 : 1);
-})();
+}
+
+// ---------------------------------------------------------------- bridge mode
+function encodeFrame(message) {
+  const payload = Buffer.from(JSON.stringify(message), "utf8");
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(payload.length, 0);
+  return Buffer.concat([header, payload]);
+}
+
+function startBridge() {
+  const bridgeSockPath = process.env.ELARIA_BRIDGE_SOCK;
+  const controlSockPath = process.env.ELARIA_HARNESS_CONTROL_SOCK;
+  if (!bridgeSockPath || !controlSockPath) {
+    console.error("bridge mode requires ELARIA_BRIDGE_SOCK and ELARIA_HARNESS_CONTROL_SOCK");
+    process.exit(2);
+  }
+  // bridgeAttach MUST be installed before the worker loads: the service
+  // worker calls connectNative() at top level during load.
+  bridgeAttach = (port) => {
+    console.error("harness bridge attach");
+    const socket = net.connect(bridgeSockPath);
+    socket.on("connect", () => console.error("harness bridge connected"));
+    let buffer = Buffer.alloc(0);
+    port._bridgeSend = (msg) => {
+      if (!socket.destroyed) socket.write(encodeFrame(msg));
+    };
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 4) {
+        const len = buffer.readUInt32LE(0);
+        if (buffer.length < 4 + len) break;
+        const payload = buffer.subarray(4, 4 + len);
+        buffer = buffer.subarray(4 + len);
+        try {
+          port.receiveFromHost(JSON.parse(payload.toString("utf8")));
+        } catch (err) {
+          console.error("bridge decode error", err);
+        }
+      }
+    });
+    const onGone = () => {
+      console.error("harness bridge socket gone");
+      port._bridgeSend = null;
+      port.disconnectFromHost();
+    };
+    socket.on("close", onGone);
+    socket.on("error", onGone);
+  };
+
+  const world = makeWorld();
+  const page101 = world.addPage(101, { pathname: "/chat/fake-conv-1" });
+  const page102 = world.addPage(102, { pathname: "/chat/fake-conv-2" });
+  world.env.activeTabId = 101;
+  const pages = { 101: page101, 102: page102 };
+  let probeGate = null;
+
+  async function handleControl(cmd) {
+    switch (cmd.cmd) {
+      case "snapshot":
+        return {
+          clicks: { 101: page101.clicks, 102: page102.clicks },
+          nativePorts: world.stub._nativePorts.length,
+          injections: world.env.injections,
+          adapterLoaded: {
+            101: Boolean(page101.sandbox.__elariaAdapter),
+            102: Boolean(page102.sandbox.__elariaAdapter),
+          },
+        };
+      case "designate":
+        return world.runtimeMessage({
+          type: "designate",
+          sessionId: cmd.sessionId || "s1",
+          ttlSeconds: cmd.ttlSeconds || 3600,
+        });
+      case "stop":
+        return world.runtimeMessage({ type: "stop", sessionId: cmd.sessionId || "s1" });
+      case "status":
+        return world.runtimeMessage({ type: "status", sessionId: cmd.sessionId || "s1" });
+      case "hostStatus": {
+        const reply = await world.hostRequest({ id: cmd.id || 9901, op: "status", sessionId: cmd.sessionId || "s1" });
+        return reply;
+      }
+      case "setActive":
+        world.env.activeTabId = cmd.tabId;
+        return { ok: true };
+      case "seed":
+        pages[cmd.tabId].seedMessage({
+          messageId: cmd.messageId ?? null,
+          speaker: cmd.speaker ?? null,
+          text: cmd.text || "",
+          completeState: cmd.completeState || "complete",
+          truncated: Boolean(cmd.truncated),
+        });
+        return { ok: true };
+      case "setBusy":
+        pages[cmd.tabId].setBusy(Boolean(cmd.busy));
+        return { ok: true };
+      case "navigate":
+        pages[cmd.tabId].navigate(cmd.pathname || "/chat/moved");
+        return { ok: true };
+      case "holdProbe":
+        if (cmd.hold) {
+          probeGate = armGate(world.env, "probe");
+          return { ok: true, armed: true };
+        }
+        if (probeGate) { probeGate.release(); probeGate = null; }
+        return { ok: true, released: true };
+      case "denyInjection":
+        world.env.denyInjection = Boolean(cmd.deny);
+        return { ok: true };
+      case "shutdown":
+        return { ok: true, shutdown: true };
+      default:
+        return { ok: false, error: "unsupported_control_cmd" };
+    }
+  }
+
+  const server = net.createServer((conn) => {
+    let buffer = "";
+    conn.on("data", async (chunk) => {
+      buffer += chunk.toString("utf8");
+      let idx;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!line.trim()) continue;
+        let reply;
+        let shutdown = false;
+        try {
+          const cmd = JSON.parse(line);
+          reply = await handleControl(cmd);
+          shutdown = Boolean(reply && reply.shutdown);
+        } catch (err) {
+          reply = { ok: false, error: String((err && err.message) || err) };
+        }
+        conn.write(JSON.stringify(reply) + "\n");
+        if (shutdown) {
+          setTimeout(() => process.exit(0), 10);
+        }
+      }
+    });
+    conn.on("error", () => {});
+  });
+  try { fs.unlinkSync(controlSockPath); } catch (err) { /* fresh path expected */ }
+  server.listen(controlSockPath, () => {
+    console.error("harness bridge control listening on " + controlSockPath);
+  });
+  process.on("unhandledRejection", (err) => {
+    console.error("harness unhandledRejection", err);
+  });
+}
+
+if (BRIDGE_MODE) {
+  startBridge();
+} else {
+  runScenarios().catch((err) => {
+    console.log("FAIL harness crashed: " + (err && err.stack ? err.stack : err));
+    process.exit(1);
+  });
+}

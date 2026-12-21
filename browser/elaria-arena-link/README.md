@@ -18,11 +18,11 @@ the pilot.
 
 | File | Role |
 |---|---|
-| `manifest.json` | MV3 manifest. Permissions: `scripting`, `storage`, `nativeMessaging`; host permission `https://arena.ai/*` (UNVERIFIED pattern). No cookies/tabs/debugger permissions, no `<all_urls>`. |
-| `content_adapter.js` | Isolated-world adapter injected into a designated tab. Probe (identity/login/composer/streaming, manual-own counter), cursor-bounded read, draft-verified single-click send. Sets values via native setter + `input` events; clicks the send button; **never focuses, never synthesizes keys, never uses contenteditable composers**. |
-| `service_worker.js` | Binding registry, monotonic stop latch, attempt ledger, metadata-only audit ring in `chrome.storage.session`; validates every port op against the stored binding and current tab identity; opens the native-messaging port to the host relay. |
-| `popup.html` / `popup.js` | Visible control surface: designate current tab, STOP session, refresh status. Shows no message content. |
-| `test/fake_page_harness.js` | Local-only Node harness (fake DOM + `chrome.*` stubs) exercising the real adapter and worker. `node test/fake_page_harness.js`. |
+| `manifest.json` | MV3 manifest. Permissions: `scripting`, `storage`, `nativeMessaging`; host permission `https://arena.ai/*` (UNVERIFIED pattern). No cookies/tabs/debugger permissions, no `<all_urls>`. The adapter is deliberately NOT a manifest content script: it is injected on demand into designated tabs only (no code runs in non-designated tabs). |
+| `content_adapter.js` | Isolated-world adapter. The worker ping-verifies or injects it via `chrome.scripting` files injection before every page interaction. Probe (identity/login/composer/page-streaming, manual-own counter), cursor-bounded read with positive-evidence completion/role/identity reporting, draft-verified single-click send with an in-page stop-generation guard. Sets values via native setter + `input` events; clicks the send button; **never focuses, never synthesizes keys, never uses contenteditable composers**. |
+| `service_worker.js` | Binding registry, synchronous in-memory stop latch + generation counter and monotonic storage latch in `chrome.storage.session`, attempt ledger, metadata-only audit ring; validates every op against the stored binding and current page instance (navigation/replacement → `stale_page`); owns ONE persistent `connectNative` port to the host relay with disconnect/reconnect backoff. The popup never touches the native port. |
+| `popup.html` / `popup.js` | Visible control surface: designate current tab, STOP session, refresh status (runtime messages to the worker only). Shows no message content. |
+| `test/fake_page_harness.js` | Local-only Node harness: real worker and adapter in SEPARATE vm contexts, real files-injection, real native-port listener. 16 scenario checks (`node test/fake_page_harness.js`); bridge mode drives the full chain with the Python native host for the pytest E2E. |
 | `../../src/assistant/browser_link/` | Python coordinator seam: contract/caps, framed transport (daemon side), native-host relay (`com.elaria.arena_link`). |
 
 ## How a session works
@@ -34,30 +34,47 @@ the pilot.
    worker and the transport's storage. Each operation re-validates
    identity, conversation, page instance, expiry, and stop latch
    against the trusted stored binding before touching the page.
-3. Reads return cursor-bounded messages with adaptation metadata
-   (`metadataVerified`, speaker, completion, relay echo) that the
-   transport maps onto O's coordinator `Observation` fields. Missing
-   site/DOM facts surface as `false`/`None`, never defaults.
-4. Sends assemble one exact-verified draft and click once (multi-part
-   only with explicit portion consent, each part confirmed by
-   readback before the next). A lost ack, ambiguous readback (owner
-   typed the same text, or multiple candidates), identity change,
-   login wall, streaming state, or expiry stops the session and the
-   attempt is UNCERTAIN — never blindly retried.
-5. **STOP** in the popup (or the daemon) latches the session off in
-   both stores; subsequent reads/sends refuse before any page effect.
+3. Reads return cursor-bounded rows in O's coordinator contract
+   vocabulary (`node_id`, `text`, `role`, `role_verified`,
+   `identity_stable`, `complete`, `truncated`, `relay_echo`).
+   Completion is `True` only with POSITIVE node-level evidence and no
+   page-level busy marker; missing/ambiguous evidence is
+   `complete=false` with `completion_state` `"streaming"`/`"unknown"`.
+   Stable identity requires a DOM attribute id — cursor `node_id`s are
+   pagination evidence only and never prove identity. Missing facts
+   surface as `False`/`None`, never defaults; unverified rows make the
+   coordinator refuse, not guess.
+4. Sends assemble and verify ONE exact draft, then click once.
+   Splitting into portions happens only with explicit portion consent
+   (the coordinator's continuation protocol); the receiving AI is NOT
+   assumed to wait for later portions — that semantics is unverified
+   until the pilot, and any uncertainty stops the batch. A lost ack,
+   ambiguous readback (owner typed the same text, or multiple
+   candidates), identity change, login wall, streaming state, or
+   expiry stops the session and the attempt is UNCERTAIN — never
+   blindly retried.
+5. **STOP** (popup or daemon) latches synchronously in the worker —
+   generation bumped and page-side flag set before any dispatch can
+   proceed — and durably in both stores; subsequent reads/sends
+   refuse before any page effect. A click already in flight when STOP
+   lands is reported honestly (`stoppedDuringFlight` → transport
+   UNCERTAIN), never hidden and never retried.
 
-The daemon connects to the native host over a 0600 Unix socket in
-`$XDG_RUNTIME_DIR` (override: `ELARIA_BROWSER_LINK_SOCK`). Stdout of
-the host process is protocol-only; diagnostics go to stderr; no
-message content is logged anywhere (audit rows carry sha256 prefixes,
+The daemon connects to the native host over a 0600 Unix socket in a
+private (0700, euid-owned) directory under `$XDG_RUNTIME_DIR`
+(override: `ELARIA_BROWSER_LINK_SOCK` to a private dir; there is no
+`/tmp` fallback — the host refuses to start otherwise). Binding
+refuses non-socket paths, live sockets, and group/world-accessible
+parents; peer uids are verified (SO_PEERCRED). Stdout of the host
+process is protocol-only; diagnostics go to stderr; no message
+content is logged anywhere (audit rows carry sha256 prefixes,
 lengths, counts, node ids only).
 
 ## Local-only verification (no real browser needed)
 
 ```bash
 node --check browser/elaria-arena-link/content_adapter.js
-node browser/elaria-arena-link/test/fake_page_harness.js   # 12 checks
+node browser/elaria-arena-link/test/fake_page_harness.js   # 16 checks, ALL PASS
 PYTHONPATH=src pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py
 ```
 
@@ -90,9 +107,15 @@ profile or an account you cannot afford to have automated.
    non-active tab, no focus change occurs, the laptop remains fully
    usable (type in another window throughout).
 4. **Read check.** Let the test account's AI reply; verify read
-   returns completed messages with `metadataVerified: true` only
-   when a stable DOM id exists; verify streaming snapshots return
-   `complete: false` and are never relayed onward.
+   returns completed messages with `role_verified`/`identity_stable`
+   true ONLY when a real role marker and a stable DOM id attribute
+   exist (record both, or fix the CONFIG placeholders to the real
+   marks); verify that while the page shows a busy/streaming marker
+   every row reports `complete: false`, and that a node with no
+   completion marker reports `completion_state: "unknown"` — absence
+   of evidence must never read as complete. Also establish whether
+   the receiving AI waits for continuation portions; if it does not,
+   multi-portion relay stays disabled.
 5. **Send check (single, supervised).** Send one short test message
    through the seam; verify exactly one composer fill, one click,
    readback confirmation, and no draft residue. Then test STOP from

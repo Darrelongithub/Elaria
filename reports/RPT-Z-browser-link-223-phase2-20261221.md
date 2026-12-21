@@ -111,3 +111,92 @@ ruff check src/assistant/browser_link tests/test_z_browser_link.py
    both lanes; wiring `ScopedTabTransport` reads into
    `Coordinator.observe()` is a joint follow-up once the pilot
    supplies real metadata semantics.
+
+## 8. Review round — PR #228 comment 7920029488 (manager repros)
+
+The manager reproduced six cross-layer/runtime gaps against `bb68be8`
+(kept open; no install, no live sends). All six are fixed in this
+lane; item 7 (long-message/pilot discipline) is stated explicitly
+below. Where this section differs from §§1–7 above, this section
+supersedes it.
+
+1. **Schema aligned with O (single vocabulary).** `transport.read()`
+   now emits exactly the row contract O's coordinator requires
+   (`_valid_row` in O's #227 branch): `node_id`, `text`, `role`
+   (`assistant`/`own`/`None`), `role_verified`, `identity_stable`,
+   `complete`, `completion_state`, `truncated`, `relay_echo`.
+   `speaker`/`metadata_verified` are gone. Missing evidence → `None`/
+   `False`, never verified. Proven together: `tests/test_z_browser_link.py`
+   mirrors O's `_valid_row` predicates field-by-field and bridges
+   shipped transport rows into the shipped `Coordinator.observe()` →
+   single-use `claim_send` → shipped `transport.send` → `send_result`
+   (`test_shipped_coordinator_bridge_relays_exactly_once`, plus refusal
+   and streaming-wait cases). `OwnerScopedRelay` itself lands with
+   O's #227 (not yet on `main`); `ScopedTabTransport` already
+   implements its `ScopedRelayTransport` protocol methods, so that
+   merge needs no Z-side change.
+2. **Adapter loading implemented.** The worker ping-verifies
+   (`VERSION`) or injects `content_adapter.js` via
+   `chrome.scripting` files injection before every page interaction —
+   never preloaded by any harness. The rewritten Node harness runs
+   worker and page in SEPARATE vm contexts and proves: on-demand load,
+   injection-denied → typed `adapter_unavailable`, navigation/replaced
+   page → `stale_page`/identity refusal with zero clicks, worker
+   restart with surviving storage. The adapter stays out of the
+   manifest as a static content script by design (no code in
+   non-designated tabs); files injection into designated tabs only is
+   the loading mechanism — flagged here for manager confirmation.
+3. **Native messaging connected end to end.** The worker owns ONE
+   persistent `connectNative` port (host requests arrive on its
+   `onMessage`; the fabricated `runtime.onConnect` channel is deleted;
+   the popup never touches the port). Disconnect → bounded-backoff
+   reconnect. The pytest bridge E2E drives the REAL chain
+   (transport → Unix socket → native-host subprocess → framed stdio →
+   real `service_worker.js` → real injection → real adapter → fake
+   page in a separate VM), including a held-probe timeout (host
+   request timeout → fail-closed read) and a **host kill/restart**
+   substep after which a fresh session designates, sends, and STOPs
+   cleanly. No debugger, credentials, cookies, or profile access
+   anywhere.
+4. **Stop/Send race fixed + regression.** Stop latches synchronously
+   (memory + generation) on entry, sets a page-side generation flag,
+   and persists monotonically WITHOUT queueing behind an in-flight
+   send (the queue-behind-send wait was itself part of the bug).
+   Sends re-check latch+generation immediately before dispatch, and
+   the injected compose call re-checks the page flag synchronously
+   before clicking. Harness regression (manager's arrangement: popup
+   STOP processed while compose dispatch is held) → **0 clicks**;
+   the after-click variant surfaces `stoppedDuringFlight` and the
+   transport lands UNCERTAIN, never retried
+   (`test_stop_during_dispatch_is_uncertain_and_never_retried`).
+5. **Completion/identity evidence hardened.** `complete=true` now
+   requires the positive node marker (`data-complete="true"`) AND no
+   page-level busy marker; the manager's exact repro (global
+   `aria-busy`, unmarked node) yields `complete=false`,
+   `completion_state="unknown"`. Cursor `node_id`s are
+   WeakMap-assigned per DOM node and used for pagination ONLY;
+   `identity_stable` requires a DOM attribute id (`data-message-id`).
+   Index-based identity is gone. Covered by harness checks 3–5.
+6. **Local socket hardened.** No unconditional unlink: binding refuses
+   non-socket paths, other users' files, and live sockets, and only
+   ever removes its own stale socket (inode-checked). No `/tmp`
+   fallback: `XDG_RUNTIME_DIR` required (exit 2 otherwise; env
+   override must still pass parent checks). Parent dir must be
+   euid-owned mode 0700; socket created under umask 077; chmod 0600
+   verified (failure → fatal + cleanup); peers verified via
+   SO_PEERCRED. Tests use private tmp dirs and cover each refusal.
+7. **Long messages / pilot discipline (unchanged posture, now
+   explicit).** One exact-verified draft + one send is the only
+   default; portions require explicit consent (coordinator
+   continuation protocol — O gates this in its policy) and never
+   assume the receiving AI waits. Real Arena selectors, completion
+   signals, background-tab behavior, and send confirmation remain
+   UNVERIFIED; the README pilot is concise, supervised, test-account
+   first, and was not executed.
+
+**Verification (this round):** Node harness 16/16 PASS (separate
+worker/page worlds, real injection, race + completion repros);
+`pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py`
+→ 101 passed / 1 presence-only skip; O suite
+`tests/test_o_coordinator.py` → 48 passed (untouched, read-only run);
+ruff clean. Bridge E2E passed 3 consecutive runs (~3.3 s each).
