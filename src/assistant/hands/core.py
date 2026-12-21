@@ -563,9 +563,8 @@ class FakeTransport:
             return coordinator.send_result(relay, confirmed=False, now=last_now)
         return coordinator.send_result(relay, confirmed=True, now=last_now)
 
-# O orchestration contract for Z's isolated browser transport. This protocol
-# intentionally requires richer row metadata than the #222 mock's current
-# ReadOutcome provides; adapters lacking it are refused, never guessed.
+# O orchestration contract for Z's scoped browser transport. Read rows use the
+# shared metadata schema; absent/unknown provenance is refused, never guessed.
 from typing import Protocol
 
 
@@ -589,8 +588,27 @@ class ConversationTarget:
 
 
 @dataclass(frozen=True)
+class OwnerDecisionRule:
+    """Owner-authored exact-match action; peer text cannot create/alter rules."""
+    source_conversation_key: str
+    action: str
+    text_sha256: str | None = None
+
+    def __post_init__(self):
+        if type(self.source_conversation_key) is not str or not self.source_conversation_key:
+            raise ValueError("rule requires one designated source conversation")
+        if type(self.action) is not str or self.action not in {"relay", "hold", "stop"}:
+            raise ValueError("owner rule action must be relay, hold, or stop")
+        if self.text_sha256 is not None and (
+            type(self.text_sha256) is not str or len(self.text_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in self.text_sha256)
+        ):
+            raise ValueError("exact-match key must be a lowercase SHA-256 digest")
+
+
+@dataclass(frozen=True)
 class RelayPolicy:
-    """Bounded deterministic owner rules; not a semantic/model judgment prompt."""
+    """Bounded owner rules; no semantic/model judgment prompt is executed."""
     ttl_seconds: float
     max_messages: int = 20
     max_per_minute: int = 10
@@ -599,6 +617,9 @@ class RelayPolicy:
     continuation_protocol_id: str = ""
     max_read_pages: int = 20
     send_deadline_seconds: float = 10.0
+    default_action: str = "hold"
+    owner_rules: tuple[OwnerDecisionRule, ...] = ()
+    require_semantic_judgment: bool = False
 
     def __post_init__(self):
         if (type(self.ttl_seconds) not in (int, float) or not math.isfinite(self.ttl_seconds)
@@ -623,6 +644,15 @@ class RelayPolicy:
                 or not math.isfinite(self.send_deadline_seconds)
                 or not 0 < self.send_deadline_seconds <= 60):
             raise ValueError("send deadline outside bounds")
+        if type(self.default_action) is not str or self.default_action not in {"relay", "hold", "stop"}:
+            raise ValueError("default action must be relay, hold, or stop")
+        if type(self.owner_rules) is not tuple or any(type(rule) is not OwnerDecisionRule for rule in self.owner_rules):
+            raise ValueError("owner_rules must be an immutable tuple of OwnerDecisionRule")
+        keys = [(rule.source_conversation_key, rule.text_sha256) for rule in self.owner_rules]
+        if len(keys) != len(set(keys)):
+            raise ValueError("ambiguous duplicate owner decision rule")
+        if type(self.require_semantic_judgment) is not bool:
+            raise ValueError("require_semantic_judgment must be a literal bool")
 
 
 @dataclass(frozen=True)
@@ -669,6 +699,8 @@ class OwnerScopedRelay:
         if (type(session_id) is not str or not session_id or len(session_id) > 128
                 or type(policy) is not RelayPolicy or not callable(clock)):
             raise ValueError("invalid session, policy, or clock")
+        if policy.require_semantic_judgment:
+            raise PermissionError("semantic judgment component unavailable; session not armed")
         try:
             inflight = transport.recover_inflight(session_id)
         except Exception as exc:
@@ -691,6 +723,9 @@ class OwnerScopedRelay:
             raise ValueError("exactly two explicitly designated conversation targets are required")
         if targets[0].tab_id == targets[1].tab_id or targets[0].conversation_key == targets[1].conversation_key:
             raise ValueError("two distinct tabs and conversations are required")
+        if any(rule.source_conversation_key not in {t.conversation_key for t in targets}
+               for rule in policy.owner_rules):
+            raise ValueError("owner rule references a conversation outside the designated pair")
         now = clock()
         if type(now) not in (int, float) or not math.isfinite(now):
             raise ValueError("invalid session clock")
@@ -809,20 +844,23 @@ class OwnerScopedRelay:
     def _valid_row(self, row, *, allow_incomplete: bool) -> bool:
         if not isinstance(row, dict):
             return False
-        # This is the required O/Z contract. #222's current fake row does not
-        # provide complete/identity_stable/role_verified/relay_echo fields.
+        # Explicit shared Z schema; missing or weakened provenance is refused.
         if (type(row.get("node_id")) is not int or row["node_id"] < 1
+                or type(row.get("message_id")) is not str or not row["message_id"]
                 or type(row.get("text")) is not str
-                or type(row.get("role")) is not str or row["role"] not in {"assistant", "own"}
-                or row.get("role_verified") is not True
+                or type(row.get("speaker")) is not str
+                or row.get("speaker") not in {"assistant", "owner", "user"}
+                or row.get("metadata_verified") is not True
                 or row.get("identity_stable") is not True
                 or type(row.get("complete")) is not bool
+                or type(row.get("state")) is not str
+                or row.get("state") not in {"ready", "streaming"}
                 or type(row.get("truncated")) is not bool
                 or type(row.get("relay_echo")) is not bool):
             return False
         if row["truncated"] or len(row["text"]) > self.policy.max_message_chars:
             return False
-        return allow_incomplete or row["complete"]
+        return allow_incomplete or (row["complete"] and row["state"] == "ready")
 
     def _transport_state_ready(self) -> bool:
         try:
@@ -838,6 +876,18 @@ class OwnerScopedRelay:
         actual = {(row.get("tab_id"), row.get("conversation_key"))
                   for row in status.get("bindings", ()) if isinstance(row, dict)}
         return actual == expected
+
+    def _owner_action(self, source_index: int, text: str) -> str:
+        """Deterministic owner rules only; input text is compared as opaque bytes."""
+        source = self.bindings[source_index].conversation_key
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for rule in self.policy.owner_rules:
+            if rule.source_conversation_key == source and (
+                rule.text_sha256 == digest
+                or (rule.text_sha256 is None and rule.action in {"hold", "stop"})
+            ):
+                return rule.action
+        return self.policy.default_action
 
     def poll_once(self) -> RelayTick:
         if not self.active:
@@ -886,7 +936,7 @@ class OwnerScopedRelay:
                     if row["node_id"] <= cursor:
                         self.stop("nonmonotonic_message_id")
                         return RelayTick("paused", processed, "nonmonotonic_message_id")
-                    if not row["complete"]:
+                    if not row["complete"] or row["state"] == "streaming":
                         # Keep cursor before this row so the next read can observe
                         # its completed version; never dispatch partial content.
                         self.cursors[source_index] = cursor
@@ -898,9 +948,9 @@ class OwnerScopedRelay:
                         return RelayTick("paused", processed, "invalid_clock")
                     observed = Observation(
                         tab=self.core.rules.tabs[source_index], text=row["text"],
-                        observed_at=observation_now, message_id=str(row["node_id"]),
-                        speaker="assistant" if row["role"] == "assistant" else "owner",
-                        complete=True, state="ready", relay_echo=row["relay_echo"],
+                        observed_at=observation_now, message_id=row["message_id"],
+                        speaker=row["speaker"], complete=row["complete"],
+                        state=row["state"], relay_echo=row["relay_echo"],
                         metadata_verified=True, identity_stable=True,
                     )
                     decision = self.core.observe(observed, now=observation_now)
@@ -913,6 +963,13 @@ class OwnerScopedRelay:
                     if decision.status != "relay-ready":
                         continue  # owner messages and exact echoes are non-routing data
                     relay = decision.relay
+                    action = self._owner_action(source_index, relay.text)
+                    if action == "hold":
+                        self.stop("owner_rule_hold")
+                        return RelayTick("paused", processed, "owner_rule_hold")
+                    if action == "stop":
+                        self.stop("owner_rule_stop")
+                        return RelayTick("stopped", processed, "owner_rule_stop")
                     if len(relay.text) > self.policy.max_message_chars:
                         self.stop("message_cap")
                         return RelayTick("paused", processed, "message_cap")

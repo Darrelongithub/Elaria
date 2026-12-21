@@ -44,29 +44,42 @@ Exact Unicode and line breaks are preserved by the test fake.
 
 ## Z protocol coordination / handoff
 
-The O protocol is implemented without blocking on Z. It is aligned with #222's
-session `designate/read/send/status/stop/recover_inflight` concepts and send
-outcome states. The current merged #222 `ReadOutcome` rows expose `node_id`,
-`role`, `text`, and `truncated`, but not O's required explicit
-`role_verified`, `identity_stable`, `complete`, or `relay_echo` flags (nor a
-readiness snapshot per row). The orchestrator therefore rejects the current
-mock row shape at bootstrap or poll rather than infer semantics. This is a
-specific Z #223 integration handoff: enrich read rows/outcome with trusted role
-and stable message identity, completion/streaming and echo provenance, and fresh
-state; then run shared contract tests. The local O fake demonstrates the
-required contract, not real DOM or browser behavior.
+The combined review identified Z's actual row schema:
+`node_id`, `message_id`, `speaker`, `metadata_verified`, `identity_stable`,
+`complete`, `relay_echo`, `state`, and `truncated`. O now consumes these exact
+names (not the earlier `role`/`role_verified` proposal). Missing or unknown
+metadata pauses; incomplete/streaming rows wait without advancing the source
+cursor. The O tests exercise actual Z `ScopedTabTransport` with Z fake pages
+when that module is available, and keep the O-local protocol fake for isolated
+runs. Cross-lane run used exact unmerged Z PR #228 head `bb68be8` in a temporary
+source overlay (`ELARIA_Z_LINK_SOURCE`); combined
+`tests/test_o_orchestrator.py` passed 34/34. The committed test uses the normal
+package path once Z is merged and skips only combined tests while that Z-owned
+package is absent. No Z-owned files are copied or modified.
+
+Owner-directed decisions are intentionally constrained: immutable
+`RelayPolicy` rules are bound to one designated source conversation and select
+only `relay`, `hold`, or `stop`. Exact SHA-256 rules match only that exact body;
+a digest-free `hold`/`stop` may apply conversation-wide, while a digest-free
+`relay` is deliberately ignored to prevent broad forwarding. Peer text cannot
+alter the rules or destination. Default is hold, so relay must be selected in
+the owner's session setup. There is no semantic/LLM judgment, arbitrary destination,
+external action, or spending path. If `require_semantic_judgment=True`, session
+start explicitly refuses with an unavailable-component error before designating
+tabs; the coordinator never pretends exact-match rules are semantic judgment.
 
 ## Validation and limits
 
-`tests/test_o_orchestrator.py` is a faithful in-memory protocol fake for
-multi-turn routing, baseline isolation, source identity/role/completion,
-streaming, Unicode/newlines, caps, stop/state/expiry, bad/truncated data,
-uncertain/partial sends, recovery, and no-content records. It also imports the
-Z-owned #222 fake as a contract test and verifies the current read schema is
-refused before any click because required metadata is absent. Validation after
-sync: 311 O/coordinator/hands tests passed; the Z transport suite passed 69
-with one honest no-Chrome pilot skip; ownership lint reported zero ownership
-errors and the O guard self-test passed 11. No Chrome/real Arena integration
-or laptop pilot ran. No claim of owner authentication, live AI judgment,
-successful real send/readback, or simultaneous owner laptop use follows from
-these tests.
+`tests/test_o_orchestrator.py` covers a faithful O-local protocol fake and, when
+the Z package is available, the actual Z `ScopedTabTransport` + Z fake pages.
+Combined tests against PR #228 head `bb68be8` passed **34/34** via the temporary
+source overlay. The complete O coordinator/orchestration/hands target run
+passed **318**. Z's own transport suite passed **69**, with one honest no-Chrome
+pilot skip; the PR #228 browser-link suite passed **14**. Ownership lint and the
+trusted O guard passed; guard self-test passed **11**. These tests cover
+multi-turn routing, owner relay/hold/stop rules, source identity/role/completion,
+streaming, exact Unicode/newline fidelity, caps, stop/state/expiry,
+bad/truncated data, uncertain/partial sends, restart and content-free records.
+The no-Chrome laptop pilot was not run. No claim of real Arena behavior, owner
+seat authentication, semantic model judgment, real send/readback, or
+simultaneous owner laptop use follows from these tests.

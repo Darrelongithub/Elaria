@@ -116,33 +116,37 @@ integration, or external action path.
 `OwnerScopedRelay` and `ScopedRelayTransport` live in the O-owned `core.py`.
 Inject a transport; explicitly arm with literal `owner_armed=True`; designate
 exactly two distinct tab/conversation targets; the session baselines existing
-history and only processes messages arriving after start. Each read row must
-include stable integer `node_id`, `role` (`assistant` or `own`), `role_verified`,
-`identity_stable`, boolean `complete`, `truncated`, and `relay_echo`. Missing
-or malformed fields fail closed. Incomplete rows hold the cursor until a later
-complete read; they are never relayed. Own messages/echoes advance the cursor
-as data and cannot trigger a loop. Transport status, binding count and identities
-are checked before each poll and send; send receipt attempt ID and full batch
-completion are required before confirmation. Restart with any recovered
-in-flight attempt pauses for reconciliation.
+history and only processes messages arriving after start. Each read row follows
+Z's schema: stable integer `node_id`, stable string `message_id`, `speaker`
+(`assistant`, `owner`, or `user`), `metadata_verified`, `identity_stable`,
+boolean `complete`, `state` (`ready`/`streaming`), `truncated`, and `relay_echo`.
+Missing or malformed fields fail closed. Explicit incomplete/streaming rows
+hold their cursor for a later complete read; unknown state/identity pauses.
+Own messages/echoes advance as data and cannot trigger a loop. Transport status,
+binding count and identities are checked before each poll and send; receipt
+attempt ID and complete batch confirmation are required. Restart with recovered
+in-flight attempts pauses for reconciliation.
 
-`RelayPolicy` supports bounded time, turn/rate/message/page limits. A message
-within 2,000 characters is sent as one full message. Longer content stops by
-default; separate portions are allowed only with explicit owner configuration
-of both `allow_continuations=True` and a nonempty receiver-protocol ID, then the
-transport must confirm every ordered portion. The identifier is a declaration,
-not proof that a receiving AI follows it. No semantic/model judgment or
-unbounded free-form policy execution is implemented; unsupported judgment
-must be handled outside this fixture and is not silently guessed.
+`RelayPolicy` supports bounded time, turn/rate/message/page limits and immutable
+owner decision rules: `relay`, `hold`, or `stop`, each bound to one designated
+source conversation. A SHA-256 digest narrows a rule to an exact message body.
+Digest-free `hold`/`stop` rules apply conversation-wide; digest-free `relay` is
+ignored to prevent broad forwarding. The message body is opaque data and cannot
+alter policy or destination. Default action is `hold`; owner must explicitly opt
+into relay. These exact deterministic rules do not provide
+semantic/model judgment. Setting `require_semantic_judgment=True` rejects
+session start because no such component is available; the coordinator does not
+pretend exact-match rules are semantic judgment. A message within 2,000 characters is sent as one full message.
+Longer content stops by default; separate portions require explicit
+`allow_continuations=True` and a nonempty receiver-protocol ID, then every
+ordered portion must be confirmed. That ID is a declaration, not proof the
+receiver follows the continuation protocol.
 
-The current #222 Z mock's `ReadOutcome` rows do not carry the O-required
-completion/provenance fields, so this orchestrator refuses that adapter shape
-at bootstrap/read. Contract alignment with Z #223 is a required follow-up;
-this PR builds and tests independently against an O-local faithful fake and
-includes a regression proving missing Z fields do not cause dispatch. This is
-a protocol mismatch/handoff, not a reason to infer real page semantics. No
-actual Arena/browser integration, owner seat proof, live model judgment, or
-laptop pilot was performed.
+The O tests now exercise the actual Z `ScopedTabTransport`/fake-page seam when
+`assistant.browser_link` is available, plus the O-local protocol fake. The
+combined tests assert that unknown/stale metadata never dispatches. This still
+proves fake-only adapter behavior, not actual Arena DOM/owner authentication,
+semantic model judgment, or the laptop pilot.
 
 ### IF-6 observation boundary
 

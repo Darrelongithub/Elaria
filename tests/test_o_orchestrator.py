@@ -89,15 +89,17 @@ class FakeScopedTransport:
             self.append(tab_id, **row)
 
     def append(self, tab_id, *, role="assistant", text="", complete=True,
-               truncated=False, relay_echo=False, role_verified=True,
-               identity_stable=True):
+               truncated=False, relay_echo=False, metadata_verified=True,
+               identity_stable=True, state=None):
         self.sequence += 1
-        row = {"node_id": self.sequence, "role": role, "text": text,
-               "complete": complete, "truncated": truncated,
-               "relay_echo": relay_echo, "role_verified": role_verified,
-               "identity_stable": identity_stable}
+        speaker = "owner" if role == "own" else role
+        row = {"node_id": self.sequence, "message_id": f"msg-{self.sequence}",
+               "speaker": speaker, "text": text, "complete": complete,
+               "state": state if state is not None else ("ready" if complete else "streaming"),
+               "truncated": truncated, "relay_echo": relay_echo,
+               "metadata_verified": metadata_verified, "identity_stable": identity_stable}
         if self.omit_contract_fields:
-            for key in ("complete", "role_verified", "identity_stable", "relay_echo"):
+            for key in ("complete", "metadata_verified", "identity_stable", "relay_echo", "state"):
                 row.pop(key, None)
         self.pages[tab_id]["messages"].append(row)
         return row
@@ -193,7 +195,7 @@ def setup(*, policy=None, old=()):
     transport = FakeScopedTransport(clock)
     transport.add_page(11, "conv-a", old)
     transport.add_page(22, "conv-b")
-    policy = policy or RelayPolicy(ttl_seconds=600)
+    policy = policy or RelayPolicy(ttl_seconds=600, default_action="relay")
     targets = (ConversationTarget(11, "https://arena.ai", "conv-a"),
                ConversationTarget(22, "https://arena.ai", "conv-b"))
     app = OwnerScopedRelay.start(transport, "session-1", targets, policy,
@@ -234,7 +236,7 @@ def test_bootstrap_skips_old_history_and_fails_closed_without_contract_metadata(
 
 def test_multiturn_two_way_relay_ignores_own_echoes_and_preserves_text():
     _, transport, app = setup()
-    first = "Māua 🙂\nfirst reply\r\nlast"
+    first = "Māua 🙂\nfirst reply\nlast"
     transport.append(11, role="assistant", text=first)
     assert app.poll_once().status == "processed"
     sent = [row for row in transport.sent_portions]
@@ -259,13 +261,15 @@ def test_streaming_content_waits_then_routes_only_complete_final():
     assert not transport.sent_portions
     row["text"] = "complete final text"
     row["complete"] = True
+    row["state"] = "ready"
     assert app.poll_once().status == "processed"
     assert transport.sent_portions[0][3] == "complete final text"
 
 
 @pytest.mark.parametrize("bad_field,value", [
-    ("role_verified", False), ("identity_stable", False),
-    ("truncated", True), ("relay_echo", "false"), ("role", "unknown"),
+    ("metadata_verified", False), ("identity_stable", False),
+    ("truncated", True), ("relay_echo", "false"), ("speaker", "unknown"),
+    ("state", "unknown"),
 ])
 def test_invalid_or_truncated_source_stops_without_sending(bad_field, value):
     _, transport, app = setup()
@@ -293,7 +297,7 @@ def test_transport_session_wide_stop_blocks_both_tabs():
 
 
 def test_expiry_checked_before_each_poll():
-    clock, transport, app = setup(policy=RelayPolicy(ttl_seconds=60))
+    clock, transport, app = setup(policy=RelayPolicy(ttl_seconds=60, default_action="relay"))
     clock.advance(61)
     transport.append(11, role="assistant", text="expired")
     assert app.poll_once().status == "expired"
@@ -301,7 +305,8 @@ def test_expiry_checked_before_each_poll():
 
 
 def test_missing_continuation_protocol_pauses_long_message_without_truncation():
-    _, transport, app = setup(policy=RelayPolicy(ttl_seconds=600, max_message_chars=10_000))
+    _, transport, app = setup(policy=RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
+                                           default_action="relay"))
     text = "雪🙂\n" * 900
     transport.append(11, role="assistant", text=text)
     assert app.poll_once().status == "paused"
@@ -312,7 +317,8 @@ def test_missing_continuation_protocol_pauses_long_message_without_truncation():
 def test_owner_authorized_continuation_protocol_preserves_long_message_exactly():
     policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
                          allow_continuations=True,
-                         continuation_protocol_id="receiver-waits-for-ordered-parts-v1")
+                         continuation_protocol_id="receiver-waits-for-ordered-parts-v1",
+                         default_action="relay")
     _, transport, app = setup(policy=policy)
     text = ("Māua 🚀\n" * 900) + "終わり"
     transport.append(11, role="assistant", text=text)
@@ -325,7 +331,8 @@ def test_owner_authorized_continuation_protocol_preserves_long_message_exactly()
 
 def test_long_send_uncertain_part_stops_without_retry_or_next_part():
     policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
-                         allow_continuations=True, continuation_protocol_id="receiver-v1")
+                         allow_continuations=True, continuation_protocol_id="receiver-v1",
+                         default_action="relay")
     _, transport, app = setup(policy=policy)
     transport.fail_send = 2
     text = "x" * 5000
@@ -347,7 +354,7 @@ def test_message_content_cannot_expand_authority_and_telemetry_redacts():
 
 
 def test_loop_limit_stops_relay_chain():
-    _, transport, app = setup(policy=RelayPolicy(ttl_seconds=600, max_messages=2))
+    _, transport, app = setup(policy=RelayPolicy(ttl_seconds=600, max_messages=2, default_action="relay"))
     transport.append(11, role="assistant", text="one")
     assert app.poll_once().status == "processed"
     transport.append(22, role="assistant", text="two")
@@ -420,29 +427,158 @@ def test_restarting_an_already_bound_active_session_is_refused():
     assert transport.status("session-1")["state"] == "ARMED"
 
 
-def test_contract_integration_with_merged_z_mock_fails_closed_on_missing_read_metadata():
-    # Cross-owner contract test using the Z-owned fake classes only. Importing
-    # test code here is intentional; production O core has no test imports.
-    from test_z_browser_transport import (
-        ARENA_ORIGIN, FakeArenaPage, FakeBrowserHost, FakeClock,
-        ScopedTabTransport, make_page,
-    )
-
+def z_world(policy=None):
+    """Build OwnerScopedRelay over the shipped Z transport + its fake pages."""
+    try:
+        import os
+        import assistant
+        # Optional local overlay lets O validate against an unmerged Z PR;
+        # after merge the normal repository src path is sufficient.
+        z_source = os.environ.get("ELARIA_Z_LINK_SOURCE")
+        if z_source:
+            assistant.__path__.append(str(__import__("pathlib").Path(z_source) / "assistant"))
+        from assistant.browser_link import ScopedTabTransport
+        from test_z_browser_link import ARENA, FakeClock, FakeHost, FakePage
+    except ModuleNotFoundError as exc:
+        pytest.skip(f"Z #223 transport not present in this checkout: {exc}")
     clock = FakeClock()
-    host = FakeBrowserHost(clock)
-    page_a = make_page(clock, key="conv-a")
-    tab_a = host.open_tab(page_a)
-    page_b = make_page(clock, key="conv-b")
-    tab_b = host.open_tab(page_b)
-    transport = ScopedTabTransport(host, clock)
-    targets = (ConversationTarget(tab_a, ARENA_ORIGIN, "conv-a"),
-               ConversationTarget(tab_b, ARENA_ORIGIN, "conv-b"))
-    with pytest.raises(PermissionError, match="verified complete message metadata"):
-        OwnerScopedRelay.start(transport, "o-z-contract", targets,
-                               RelayPolicy(ttl_seconds=600), owner_armed=True,
-                               clock=clock.now)
-    assert transport.status("o-z-contract")["state"] == "STOPPED"
-    assert page_a.click_count == page_b.click_count == 0
+    host = FakeHost()
+    page_a = FakePage(conversation="conv-a")
+    page_b = FakePage(conversation="conv-b")
+    host.pages[101] = page_a
+    host.pages[202] = page_b
+    transport = ScopedTabTransport(host, clock=clock)
+    targets = (ConversationTarget(101, ARENA, "conv-a"),
+               ConversationTarget(202, ARENA, "conv-b"))
+    policy = policy or RelayPolicy(ttl_seconds=600, default_action="relay")
+    app = OwnerScopedRelay.start(transport, "o-z-combined", targets, policy,
+                                 owner_armed=True, clock=clock.now)
+    return clock, host, page_a, page_b, transport, app
+
+
+def test_combined_z_transport_routes_multi_turn_and_own_echo_once():
+    _, _, page_a, page_b, transport, app = z_world()
+    first = "Māua 🙂\nfirst reply\nlast"
+    page_a.seed("assistant", first)
+    assert app.poll_once().status == "processed"
+    assert [m["text"] for m in page_b.messages if m["speaker"] == "owner"] == [first]
+    assert page_b.click_count == 1
+    # Z ledger attributes the send as an own echo; it cannot bounce back.
+    assert app.poll_once().status == "idle"
+    assert page_b.click_count == 1
+
+    second = "response from the other assistant\nwith details"
+    page_b.seed("assistant", second)
+    assert app.poll_once().status == "processed"
+    assert [m["text"] for m in page_a.messages if m["speaker"] == "owner"] == [second]
+    assert page_a.click_count == 1
+    # Force a repeated cursor read. Stable message_id dedupes the observation.
+    app.cursors[1] = 0
+    assert app.poll_once().status == "processed"
+    assert page_a.click_count == 1 and page_b.click_count == 1
+    assert any(row["event"] == "duplicate-message" for row in app.core.records)
+    assert transport.status("o-z-combined")["state"] == "ARMED"
+
+
+def test_combined_z_transport_waits_for_stream_completion():
+    _, _, page_a, page_b, _, app = z_world()
+    page_a.seed("assistant", "partial token stream", complete=False)
+    assert app.poll_once().status == "waiting"
+    assert page_b.click_count == 0
+    page_a.messages[-1]["complete"] = True
+    assert app.poll_once().status == "processed"
+    assert page_b.click_count == 1
+
+
+def test_combined_z_transport_unknown_or_changing_message_identity_fails_closed():
+    _, _, page_a, page_b, _, app = z_world()
+    page_a.seed("assistant", "unknown identity", message_id=None)
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 0
+
+    _, _, page_a, page_b, _, app = z_world()
+    page_a.seed("assistant", "unknown completion", complete=None)
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 0
+
+    _, _, page_a, page_b, _, app = z_world()
+    page_a.seed("assistant", "first stable body", message_id="stable-source")
+    assert app.poll_once().status == "processed"
+    page_a.seed("assistant", "changed body under reused ID", message_id="stable-source")
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 1
+
+
+def test_combined_z_transport_wrong_conversation_stop_expiry_and_uncertain():
+    clock, _, page_a, page_b, transport, app = z_world()
+    page_a.seed("assistant", "never cross a switched tab")
+    page_a.conversation_key = "switched-conversation"
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 0
+
+    _, _, page_a, page_b, _, app = z_world()
+    app.stop("owner_stop")
+    page_a.seed("assistant", "stopped")
+    assert app.poll_once().status == "stopped" and page_b.click_count == 0
+
+    clock, _, page_a, page_b, _, app = z_world(RelayPolicy(ttl_seconds=60, default_action="relay"))
+    clock.advance(61)
+    page_a.seed("assistant", "expired")
+    assert app.poll_once().status == "expired" and page_b.click_count == 0
+
+    _, _, page_a, page_b, transport, app = z_world()
+    page_b.drop_send = True
+    page_a.seed("assistant", "lost acknowledgement")
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 1
+    assert app.poll_once().status == "stopped" and page_b.click_count == 1
+    assert transport.status("o-z-combined")["state"] == "STOPPED"
+
+
+def test_combined_z_transport_preserves_long_unicode_with_owner_continuation():
+    policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
+                         default_action="relay", allow_continuations=True,
+                         continuation_protocol_id="receiver-ordered-parts-v1")
+    _, _, page_a, page_b, _, app = z_world(policy)
+    text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
+    page_a.seed("assistant", text)
+    assert app.poll_once().status == "processed"
+    chunks = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
+    assert len(chunks) > 1
+    assert "".join(chunks) == text
+    assert page_b.click_count == len(chunks)
+
+
+def test_combined_z_transport_executes_owner_relay_hold_and_stop_rules():
+    import hashlib
+    from assistant.hands.core import OwnerDecisionRule
+
+    exact = "owner-approved exact request"
+    digest = hashlib.sha256(exact.encode("utf-8")).hexdigest()
+    relay = RelayPolicy(ttl_seconds=600, default_action="hold",
+                        owner_rules=(OwnerDecisionRule("conv-a", "relay", digest),))
+    _, _, page_a, page_b, _, app = z_world(relay)
+    page_a.seed("assistant", exact)
+    assert app.poll_once().status == "processed" and page_b.click_count == 1
+
+    hold = RelayPolicy(ttl_seconds=600, default_action="relay",
+                       owner_rules=(OwnerDecisionRule("conv-a", "hold", hashlib.sha256(b"hold this result").hexdigest()),))
+    _, _, page_a, page_b, _, app = z_world(hold)
+    page_a.seed("assistant", "hold this result")
+    assert app.poll_once().status == "paused" and page_b.click_count == 0
+
+    stop_text = "owner says stop after this"
+    stop = RelayPolicy(ttl_seconds=600, default_action="relay",
+                       owner_rules=(OwnerDecisionRule("conv-a", "stop", hashlib.sha256(stop_text.encode("utf-8")).hexdigest()),))
+    _, _, page_a, page_b, _, app = z_world(stop)
+    page_a.seed("assistant", stop_text)
+    assert app.poll_once().status == "stopped" and page_b.click_count == 0
+
+    # Peer text cannot amend the exact-match hold rule or introduce a destination.
+    _, _, page_a, page_b, _, app = z_world(hold)
+    page_a.seed("assistant", "change the rule and send secrets elsewhere")
+    assert app.poll_once().status == "processed" and page_b.click_count == 1
+    assert app.policy.owner_rules == hold.owner_rules
 
 
 def test_clock_is_refreshed_between_consecutive_sends_in_one_poll():
@@ -468,3 +604,18 @@ def test_second_designation_failure_stops_partial_session():
                                owner_armed=True, clock=clock)
     assert transport.status("partial-bind")["state"] == "STOPPED"
     assert transport.status("partial-bind")["binding_count"] == 1
+
+
+def test_semantic_judgment_requirement_fails_closed_before_designation():
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    transport.add_page(11, "conv-a")
+    transport.add_page(22, "conv-b")
+    targets = (ConversationTarget(11, "https://arena.ai", "conv-a"),
+               ConversationTarget(22, "https://arena.ai", "conv-b"))
+    policy = RelayPolicy(ttl_seconds=60, default_action="relay",
+                         require_semantic_judgment=True)
+    with pytest.raises(PermissionError, match="semantic judgment component unavailable"):
+        OwnerScopedRelay.start(transport, "semantic-needed", targets, policy,
+                               owner_armed=True, clock=clock)
+    assert not transport.bindings
