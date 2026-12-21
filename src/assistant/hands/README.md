@@ -78,9 +78,10 @@ It never attaches adapters to the legacy Kitty mount or the owner's daily termin
 
 ### Arena coordinator fixture core (issue #219)
 
-`core.py` coordinator section is a deterministic, local fixture-only policy core. It binds
-exactly two immutable opaque tab identities to owner-armed, expiring session
-rules; incoming text is treated as untrusted data and cannot mutate those rules,
+`core.py` coordinator section is a deterministic, local fixture-only policy core. It requires `owner_armed is True` for fixture session start and binds
+exactly two immutable opaque tab identities to expiring session rules. This
+Python boolean is a test precondition, not owner-seat authentication. Incoming
+text is treated as untrusted data and cannot mutate those rules,
 select a destination, authorize costs, or cause unrelated actions. The core only
 returns an explicit relay proposal, and `FakeTransport` is a test double, not a
 browser or network integration. State changes, ambiguous identity, prompts,

@@ -29,11 +29,18 @@ def observe(core, tab, text="reply", **kw):
                                     **kw), now=101.0)
 
 
-def test_owner_arming_and_scope_are_explicit():
+@pytest.mark.parametrize("arm", [False, 0, 1, "no", "true", None])
+def test_owner_arming_requires_literal_true(arm):
     a, b = TabIdentity("a", "na"), TabIdentity("b", "nb")
     rules = SessionRules("s", (a, b), expires_at=500)
     with pytest.raises(PermissionError):
-        Coordinator.start(rules, owner_armed=False, now=100)
+        Coordinator.start(rules, owner_armed=arm, now=100)
+
+
+def test_owner_arming_true_bool_and_scope_are_explicit():
+    a, b = TabIdentity("a", "na"), TabIdentity("b", "nb")
+    rules = SessionRules("s", (a, b), expires_at=500)
+    assert Coordinator.start(rules, owner_armed=True, now=100).active
     with pytest.raises(ValueError):
         Coordinator.start(rules, owner_armed=True, now=500)
 

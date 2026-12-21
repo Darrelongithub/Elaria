@@ -359,8 +359,8 @@ class Coordinator:
         if type(now) not in (int, float) or not math.isfinite(now):
             raise ValueError("start time must be a finite numeric timestamp")
         now = float(now)
-        if not owner_armed:
-            raise PermissionError("explicit owner arming is required")
+        if owner_armed is not True:
+            raise PermissionError("explicit boolean owner arming is required")
         if rules.expires_at <= now or rules.expires_at - now > 86_400:
             raise ValueError("session expiry must be future and at most 24 hours away")
         return cls(rules=rules, started_at=now, last_clock=now)
