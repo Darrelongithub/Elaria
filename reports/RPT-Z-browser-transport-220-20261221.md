@@ -113,7 +113,13 @@ prototype implements the discipline proposed for production:
    is `ambiguous_readback`: DOM cannot attribute the node, so the
    attempt stays UNCERTAIN **and the session stops**
    (`ambiguous_identity`) for owner resolution. "Button clicked" is
-   never confirmation.
+   never confirmation. **Scan precedence:** confirmation requires a
+   *complete* scan (paged to exhaustion, every read validated). Any
+   page failure — stop, identity, lifecycle — makes the scan
+   incomplete, and incomplete beats candidate evidence already
+   collected: no confirmation is ever claimed from a partial scan
+   (round-2 repro: stop landing inside the first readback read after
+   the click now yields UNCERTAIN + STOPPED, never CONFIRMED).
 2a. **Identity is checked against trusted storage, around dispatch.**
    Validation compares *every* presented binding field — including
    `expires_at` — against the stored binding and enforces the stored
@@ -125,7 +131,10 @@ prototype implements the discipline proposed for production:
    adapter re-checks origin/conversation/page-instance inside the same
    injected unit before clicking. One send may be in flight per
    session; a concurrent/reentrant send is REFUSED `send_in_progress`
-   before any ledger write or click.
+   before any ledger write or click. The stop latch is also monotonic
+   across saves: a state snapshot taken before a stop landed can never
+   clobber the latch when later persisted (regression found via the
+   stop-around-dispatch test).
 3. **REFUSED vs UNCERTAIN.** Pre-dispatch refusals (streaming in
    progress, composer missing, login wall before click, invalid text)
    are REFUSED and may be retried with the same attempt id. Anything
@@ -185,7 +194,8 @@ class ArenaTabTransport(Protocol):
                   expected_conversation_key, ttl_seconds) -> BindOutcome: ...
     def read(self, binding, after_node_id=0) -> ReadOutcome: ...
     def send(self, binding, text, *, attempt_id,
-             deadline_seconds=10.0) -> SendOutcome: ...
+             deadline_seconds=10.0, portion_consent=False) -> SendOutcome: ...
+    def batch_status(self, attempt_id) -> dict: ...  # completion, NO content
     def reconcile(self, binding, attempt_id) -> SendOutcome: ...  # read-only
     def recover_inflight(self, session_id) -> list[str]: ...  # SW-restart hook
     def stop(self, session_id, reason="owner_stop") -> None: ...
@@ -201,11 +211,34 @@ blocks sends to tab B (`uncertain_pending`) until reconciled/stopped.
 
 Contract points O must honor (all enforced/surfaced by the mock):
 
-- `attempt_id` is minted by the coordinator, binds exactly one
-  `(binding, sha256(text))`; reuse with different text is refused as
-  `duplicate_attempt`. UNCERTAIN blocks new sends
-  (`uncertain_pending`) until `reconcile()` resolves it or the owner
-  stops the session.
+- `attempt_id` is minted by the coordinator as a **logical batch id**:
+  before any part dispatches, the transport reserves it bound to
+  `(session, binding, sha256(full text), parts_total)` — per-part ids
+  alone are not the intent record (round-2 repro: a 2001-char message
+  under id `batch`, then a different short message under `batch`,
+  previously both confirmed; now changed-content, replayed-confirmed,
+  and uncertain reuse are all REFUSED `duplicate_attempt` before any
+  click). The reservation survives service-worker death: `active`
+  batches resume from the confirmed prefix (with self-heal if the
+  crash landed between a part's ledger confirmation and the batch
+  counter update — a confirmed part is never re-clicked), `uncertain`
+  batches resolve only via read-only `reconcile()` of the pending
+  part, and `recover_inflight()` marks a crashed in-flight part and
+  its batch UNCERTAIN together. UNCERTAIN (part or batch) blocks new
+  sends session-wide (`uncertain_pending`) until reconciled or the
+  owner stops the session.
+- **Completion semantics:** `batch_status(attempt_id)` reports
+  `{state, complete, parts_confirmed, parts_total}` with no content.
+  A batch is complete only when `confirmed`. Real-chat hazard: the
+  receiving AI may reply after portion 1 and act on an incomplete
+  request — the coordinator must treat every non-complete batch as
+  *not yet a complete request* (wait, or escalate on
+  uncertain/stopped), never as finished. The transport adds no
+  framing bytes to message content (exact fidelity); any END/continue
+  framing *inside* the text is the coordinator's own content decision,
+  validated with the receiving AI at pilot time — the mock models the
+  hazard (premature reply interleaved mid-batch, completion false
+  until the end) without claiming real-site behavior.
 - Integrity failures (wrong tab, origin/conversation mismatch, stale
   page, tab gone/discarded, extension unavailable, host permission
   missing, login wall, expired, stopped) return STOPPED, latch the
@@ -213,10 +246,19 @@ Contract points O must honor (all enforced/surfaced by the mock):
   silently re-bound; re-designation needs a fresh owner act after stop.
 - Time values are hostile-checked (NaN/inf/≤0/over-cap rejected);
   deadlines are total across the whole send, not per poll (I3).
-- Caps and long messages: one Arena message portion is ≤ 2000 chars;
-  longer logical messages are carried as **ordered portions** with a
-  visible continuation (`SendOutcome.part_index/parts_total/
-  parts_confirmed`). Each portion is draft-verified exactly
+- Caps and long messages: **prefer one composed, exact-verified draft
+  and a single send** whenever the text fits one portion (and, in the
+  real pilot, whenever the site draft verifiably accepts it). Only
+  where a single draft genuinely cannot carry the text may the caller
+  opt into ordered portions with `portion_consent=True` (owner/session
+  consent to visible continuation; otherwise REFUSED
+  `portion_consent_required` before any click). Portion size ≤ 2000
+  chars; `SendOutcome.part_index/parts_total/parts_confirmed` make the
+  continuation visible. Whole-message **and every portion are
+  preflight-validated before the first dispatch** — a whitespace-only
+  internal portion is exact content, never a mid-batch refusal
+  (round-2 repro fixed); a bad control byte in portion 3 refuses
+  before portion 1 is clicked. Each portion is draft-verified exactly
   (composer value must equal the portion before the single click;
   `draft_mismatch` is a pre-click REFUSED), dispatched once, and
   readback-confirmed before the next portion is attempted — portions
@@ -286,7 +328,7 @@ gate, the uinput sink, and the #218 watcher are all untouched.
 
 Verified in this sandbox (no Chrome, no network to Arena, no profiles):
 
-- `tests/test_z_browser_transport.py`: **61 passed, 1 skipped**.
+- `tests/test_z_browser_transport.py`: **69 passed, 1 skipped**.
   The skip is a browser *presence* probe only
   (`test_real_chrome_pilot_probe`): it reports no Chrome/Chromium on
   PATH here, and — stated plainly — **it never executes a pilot under
@@ -319,6 +361,16 @@ Verified in this sandbox (no Chrome, no network to Arena, no profiles):
   text (exact reassembly, astral-safe splitting, draft-mismatch
   pre-click refusal with safe retry, uncertain/stopped portion halts
   the logical message with no retry, explicit `text_too_long` bound);
+  **round-2 regressions** — whitespace-only portion preserved exactly
+  with later-portion control bytes preflighted before any click,
+  `portion_consent_required` refusal, logical-batch changed-content/
+  replay rejection, stop during the first readback scan never
+  confirming (incomplete-scan precedence) and halting a multi-portion
+  batch mid-way, monotonic stop latch across stale saves, crash
+  between portions resuming without re-clicking the confirmed part,
+  crash during a portion recovering via `recover_inflight` + batch
+  `reconcile` + resume, premature mid-batch AI reply leaving
+  `batch_status.complete` false until the final portion;
   canary privacy of audit/status; manifest least-privilege assertions;
   `node --check` on both JS skeletons (including draft verification);
   static guard that skeleton code never calls `focus()` or touches

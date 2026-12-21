@@ -468,6 +468,25 @@ def _validate_text(text) -> str | None:
     return None
 
 
+def _validate_portion(portion) -> str | None:
+    """One ordered portion of an already-validated logical message.
+
+    Deliberately NOT strip-based: a whitespace-only portion is exact,
+    legitimate content when it is part of a larger message (review
+    #222 round 2 repro). Whole-message emptiness is rejected once by
+    `_validate_text` at preflight, before any portion is dispatched.
+    """
+    if not isinstance(portion, str) or len(portion) == 0:
+        return "text_rejected"
+    if len(portion) > PORTION_CHARS:
+        return "text_rejected"
+    for ch in portion:
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and ch not in "\n\t") or 0x80 <= code <= 0x9F:
+            return "text_rejected"
+    return None
+
+
 def _split_portions(text: str, cap: int = PORTION_CHARS) -> list[str]:
     """Split into ordered portions whose concatenation is EXACTLY `text`.
 
@@ -507,10 +526,27 @@ class ScopedTabTransport:
     def _load(self) -> dict:
         state = self._host.storage.get("state")
         if state is None:
-            state = {"bindings": {}, "stopped": {}, "ledger": {}, "audit": []}
+            state = {
+                "bindings": {},
+                "batches": {},
+                "stopped": {},
+                "ledger": {},
+                "audit": [],
+            }
+        state.setdefault("batches", {})
         return state
 
     def _save(self, state: dict) -> None:
+        # The stop latch is monotonic: a save built from a snapshot taken
+        # before a stop landed must never clobber that stop (found by the
+        # stop-around-dispatch regression). Existing latch reasons win.
+        current = self._host.storage.get("state")
+        if current:
+            merged = dict(current.get("stopped", {}))
+            merged.update(
+                {k: v for k, v in state.get("stopped", {}).items() if k not in merged}
+            )
+            state = {**state, "stopped": merged}
         self._host.storage.set("state", state)
 
     def _audit(self, state: dict, event: str, **fields) -> None:
@@ -736,26 +772,27 @@ class ScopedTabTransport:
         self, binding: TabBinding, after: int, text_hash: str
     ) -> tuple[list[int], str]:
         """All own-message node ids matching `text_hash` STRICTLY AFTER
-        `after` (the attempt's persisted pre-dispatch cursor). Returns
-        ([], reason) when a validated read fails."""
+        `after` (the attempt's persisted pre-dispatch cursor).
+
+        Returns (nodes, complete, reason). `complete` is False when ANY
+        page read fails (stop/identity/lifecycle): the candidate set is
+        then a partial observation and must NEVER confirm — stop,
+        identity failure, and incompleteness take precedence over
+        candidate evidence collected so far (review #222 round 2).
+        """
         found: list[int] = []
         cursor = after
-        for page_index in range(20):  # bounded paging
+        for _ in range(20):  # bounded paging
             outcome = self.read(binding, cursor)
             if not outcome.ok:
-                # A failure on a later page (e.g. stop landing mid-scan)
-                # does not erase candidates already observed; a failure
-                # on the first page proves nothing.
-                if page_index == 0 and not found:
-                    return [], outcome.reason
-                break
+                return found, False, outcome.reason
             for row in outcome.messages:
                 if row["role"] == "own" and _text_hash(row["text"]) == text_hash:
                     found.append(row["node_id"])
             if not outcome.messages or outcome.next_cursor == cursor:
-                break
+                return found, True, "ok"
             cursor = outcome.next_cursor
-        return found, "ok"
+        return found, True, "ok"
 
     def _evaluate_readback(
         self, binding: TabBinding, attempt_id: str, confirm_reason: str = "readback_found"
@@ -771,11 +808,14 @@ class ScopedTabTransport:
         """
         state = self._load()
         entry = state["ledger"][attempt_id]
-        nodes, reason = self._scan_candidates(
+        nodes, complete, _reason = self._scan_candidates(
             binding, entry["pre_cursor"], entry["text_hash"]
         )
-        if reason != "ok":
-            return None  # validation/stop handled by caller paths
+        if not complete:
+            # Incomplete scan (stop/identity/failure landed mid-scan):
+            # partial candidates prove nothing. Callers resolve this as
+            # stopped/uncertain — never as confirmation.
+            return None
         if not nodes:
             return None
         ambiguous = len(nodes) > 1
@@ -811,6 +851,39 @@ class ScopedTabTransport:
 
     # -- send ---------------------------------------------------------------------
 
+    @staticmethod
+    def _part_attempt_id(attempt_id: str, index: int, total: int) -> str:
+        return attempt_id if total == 1 else f"{attempt_id}-p{index}"
+
+    def batch_status(self, attempt_id: str) -> dict:
+        """Protocol-level completion semantics for portioned messages.
+
+        A multi-portion logical message is COMPLETE only when its batch
+        is `confirmed`. Anything else (active/uncertain/stopped/refused)
+        is an incomplete request: the coordinator must not act on a
+        partial batch (e.g. an AI reply arriving after portion 1) as if
+        it were the complete message. Carries no message content.
+        """
+        batch = self._load()["batches"].get(attempt_id)
+        if batch is None:
+            return {
+                "known": False,
+                "attempt_id": attempt_id,
+                "state": "unknown",
+                "complete": False,
+                "parts_confirmed": 0,
+                "parts_total": 0,
+            }
+        return {
+            "known": True,
+            "attempt_id": attempt_id,
+            "state": batch["state"],
+            "complete": batch["state"] == "confirmed",
+            "parts_confirmed": batch["parts_confirmed"],
+            "parts_total": batch["parts_total"],
+            "session_id": batch["session_id"],
+        }
+
     def send(
         self,
         binding: TabBinding,
@@ -818,39 +891,183 @@ class ScopedTabTransport:
         *,
         attempt_id: str,
         deadline_seconds: float = 10.0,
+        portion_consent: bool = False,
     ) -> SendOutcome:
-        """Send one logical message. Texts longer than one portion are
-        carried as ordered portions (see `_split_portions`): each portion
-        is draft-verified, dispatched once, and readback-confirmed before
-        the next is attempted. An UNCERTAIN or STOPPED portion stops the
-        whole logical message — no later portion is sent and the uncertain
-        portion is never retried. Concatenated confirmed portions always
-        reassemble to the exact original text."""
+        """Send one logical message, preferably as ONE exact-verified draft.
+
+        Preferred path: when the text fits one portion (and the site
+        draft accepts it — pilot-verified there), it is composed,
+        draft-verified byte-exactly, and sent once. Only when a single
+        draft genuinely cannot carry it may the caller opt into ordered
+        portions with `portion_consent=True` (the owner/session-rule
+        consent to visible continuation). Portions are confirmed in
+        order, never pipelined; `batch_status()` defines completion.
+        The transport adds no framing bytes to the content itself.
+        """
         deadline = _check_seconds(
             deadline_seconds, name="deadline_seconds", maximum=MAX_DEADLINE_SECONDS
         )
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", attempt_id or ""):
             raise ValueError("attempt_id must be a bounded atom")
+        # --- Preflight EVERYTHING before the first dispatch ---------------
         bad_text = _validate_text(text)
         if bad_text is not None:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
         portions = _split_portions(text)
-        confirmed = 0
+        for portion in portions:
+            bad_portion = _validate_portion(portion)
+            if bad_portion is not None:
+                return SendOutcome(
+                    SendState.REFUSED,
+                    bad_portion,
+                    attempt_id,
+                    parts_total=len(portions),
+                )
+        if len(portions) > 1 and not portion_consent:
+            return SendOutcome(
+                SendState.REFUSED,
+                "portion_consent_required",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        full_hash = _text_hash(text)
+        state = self._load()
+        batch = state["batches"].get(attempt_id)
+        if batch is not None:
+            if batch["binding_id"] != binding.binding_id or (
+                batch["text_hash"] != full_hash
+            ):
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "duplicate_attempt",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                )
+            if batch["state"] in ("confirmed", "uncertain", "stopped"):
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "duplicate_attempt",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+            # active (crash/partial) or refused (proven pre-dispatch):
+            # fall through to resume/restart below.
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._stop_locked(state, binding.session_id, problem)
+            self._save(state)
+            return SendOutcome(
+                SendState.STOPPED,
+                problem,
+                attempt_id,
+                parts_total=len(portions),
+            )
+        inflight = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "dispatched"
+        ]
+        if inflight:
+            return SendOutcome(
+                SendState.REFUSED,
+                "send_in_progress",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        uncertain = [
+            a
+            for a in state["ledger"].values()
+            if a["session_id"] == binding.session_id and a["state"] == "uncertain"
+        ] + [
+            b
+            for b in state["batches"].values()
+            if b["session_id"] == binding.session_id and b["state"] == "uncertain"
+        ]
+        if uncertain:
+            return SendOutcome(
+                SendState.REFUSED,
+                "uncertain_pending",
+                attempt_id,
+                parts_total=len(portions),
+            )
+        # --- Reserve the logical batch BEFORE any part can dispatch -------
+        part_ids = [
+            self._part_attempt_id(attempt_id, i, len(portions))
+            for i in range(len(portions))
+        ]
+        if batch is None:
+            batch = {
+                "attempt_id": attempt_id,
+                "session_id": binding.session_id,
+                "binding_id": binding.binding_id,
+                "text_hash": full_hash,
+                "state": "active",
+                "parts_total": len(portions),
+                "parts_confirmed": 0,
+                "part_attempt_ids": part_ids,
+            }
+            state["batches"][attempt_id] = batch
+            self._audit(
+                state,
+                "batch_reserve",
+                session_id=binding.session_id,
+                attempt_id=attempt_id,
+                text_sha256=full_hash[:16],
+                parts_total=len(portions),
+            )
+        else:
+            batch["state"] = "active"
+            if batch["parts_confirmed"] > 0 and all(
+                state["ledger"].get(pid, {}).get("state") != "confirmed"
+                for pid in part_ids[: batch["parts_confirmed"]]
+            ):
+                batch["parts_confirmed"] = 0  # refused restart: nothing landed
+        confirmed = batch["parts_confirmed"]
+        self._save(state)
+        # --- Ordered portion loop (sequential, never pipelined) -----------
         last_node: int | None = None
         for index, portion in enumerate(portions):
-            part_attempt = (
-                attempt_id if len(portions) == 1 else f"{attempt_id}-p{index}"
-            )
+            part_id = part_ids[index]
+            if index < confirmed:
+                entry = self._load()["ledger"].get(part_id)
+                if entry is not None:
+                    last_node = entry["node_id"]
+                continue
+            # Self-heal the crash window between a part's ledger CONFIRMED
+            # and the batch counter update: never re-click a confirmed part.
+            entry = self._load()["ledger"].get(part_id)
+            if entry is not None and entry["state"] == "confirmed":
+                confirmed = index + 1
+                last_node = entry["node_id"]
+                state = self._load()
+                state["batches"][attempt_id]["parts_confirmed"] = confirmed
+                self._save(state)
+                continue
             outcome = self._send_one(
                 binding,
                 portion,
-                attempt_id=part_attempt,
+                attempt_id=part_id,
                 deadline_seconds=deadline,
             )
             if outcome.state is SendState.CONFIRMED:
-                confirmed += 1
+                confirmed = index + 1
                 last_node = outcome.message_node_id
+                state = self._load()
+                state["batches"][attempt_id]["parts_confirmed"] = confirmed
+                self._save(state)
                 continue
+            # Halted: persist batch state; no later portion is attempted.
+            state = self._load()
+            live = state["batches"][attempt_id]
+            live["parts_confirmed"] = confirmed
+            if outcome.state is SendState.REFUSED:
+                live["state"] = "refused" if confirmed == 0 else "active"
+            elif outcome.state is SendState.UNCERTAIN:
+                live["state"] = "uncertain"
+            else:  # STOPPED
+                live["state"] = "stopped"
+            self._save(state)
             return replace(
                 outcome,
                 attempt_id=attempt_id,
@@ -859,6 +1076,17 @@ class ScopedTabTransport:
                 parts_confirmed=confirmed,
                 message_node_id=last_node,
             )
+        state = self._load()
+        state["batches"][attempt_id]["state"] = "confirmed"
+        state["batches"][attempt_id]["parts_confirmed"] = confirmed
+        self._audit(
+            state,
+            "batch_confirmed",
+            session_id=binding.session_id,
+            attempt_id=attempt_id,
+            parts_total=len(portions),
+        )
+        self._save(state)
         return SendOutcome(
             SendState.CONFIRMED,
             "readback_found",
@@ -918,7 +1146,7 @@ class ScopedTabTransport:
             return SendOutcome(
                 SendState.REFUSED, "uncertain_pending", attempt_id
             )
-        bad_text = _validate_text(text)
+        bad_text = _validate_portion(text)
         if bad_text is not None:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
         probe = self._host.scripting_execute(binding.tab_id, "probe")
@@ -1093,8 +1321,115 @@ class ScopedTabTransport:
 
     # -- reconciliation (read-only; the only exit from UNCERTAIN) ----------------
 
+    def _refresh_batch(self, state: dict, batch: dict) -> None:
+        """Recompute a batch's confirmed prefix from part ledger entries."""
+        confirmed = 0
+        for pid in batch["part_attempt_ids"]:
+            entry = state["ledger"].get(pid)
+            if entry is not None and entry["state"] == "confirmed":
+                confirmed += 1
+            else:
+                break
+        batch["parts_confirmed"] = confirmed
+        if confirmed >= batch["parts_total"]:
+            batch["state"] = "confirmed"
+
     def reconcile(self, binding: TabBinding, attempt_id: str) -> SendOutcome:
+        """Read-only resolution of an UNCERTAIN attempt or batch.
+
+        Batch form: reconciles the first unconfirmed part, refreshes the
+        batch counter, and reports protocol-level completion via the
+        parts fields (`batch_status` is the durable view). Legacy form
+        (a bare part ledger entry, e.g. written pre-batch) is retained.
+        An incomplete scan never confirms: if the session stopped or
+        identity failed during the scan, the outcome is STOPPED.
+        """
         state = self._load()
+        batch = state["batches"].get(attempt_id)
+        if batch is not None:
+            if batch["binding_id"] != binding.binding_id:
+                return SendOutcome(
+                    SendState.REFUSED, "attempt_unknown", attempt_id
+                )
+            if batch["state"] == "confirmed":
+                last = state["ledger"].get(batch["part_attempt_ids"][-1], {})
+                return SendOutcome(
+                    SendState.CONFIRMED,
+                    "reconciled",
+                    attempt_id,
+                    last.get("node_id"),
+                    part_index=batch["parts_total"] - 1,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_total"],
+                )
+            if batch["state"] not in ("uncertain", "active"):
+                return SendOutcome(
+                    SendState.REFUSED, "not_reconcilable", attempt_id
+                )
+            self._refresh_batch(state, batch)
+            target_id = None
+            target_index = None
+            for index in range(
+                batch["parts_confirmed"], batch["parts_total"]
+            ):
+                pid = batch["part_attempt_ids"][index]
+                entry = state["ledger"].get(pid)
+                if entry is not None and entry["state"] in (
+                    "uncertain",
+                    "dispatched",
+                ):
+                    target_id, target_index = pid, index
+                    break
+            if target_id is None:
+                return SendOutcome(
+                    SendState.UNCERTAIN,
+                    "still_uncertain",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+            problem = self._validate(state, binding)
+            if problem is not None:
+                self._stop_locked(state, binding.session_id, problem)
+                self._save(state)
+                return SendOutcome(
+                    SendState.STOPPED, problem, attempt_id
+                )
+            outcome = self._evaluate_readback(
+                binding, target_id, confirm_reason="reconciled"
+            )
+            if outcome is None:
+                fresh = self._load()
+                latch = fresh["stopped"].get(binding.session_id)
+                if latch is not None:
+                    return SendOutcome(
+                        SendState.STOPPED, latch, attempt_id
+                    )
+                return SendOutcome(
+                    SendState.UNCERTAIN,
+                    "still_uncertain",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
+            state = self._load()
+            live = state["batches"][attempt_id]
+            if outcome.state is SendState.CONFIRMED:
+                self._refresh_batch(state, live)
+                if live["state"] == "confirmed":
+                    pass
+                elif live["state"] == "uncertain":
+                    live["state"] = "active"  # resumable remainder
+            else:  # ambiguous: UNCERTAIN + session already stopped
+                live["state"] = "uncertain"
+            self._save(state)
+            return replace(
+                outcome,
+                attempt_id=attempt_id,
+                part_index=target_index,
+                parts_total=live["parts_total"],
+                parts_confirmed=live["parts_confirmed"],
+            )
         entry = state["ledger"].get(attempt_id)
         if entry is None or entry["binding_id"] != binding.binding_id:
             return SendOutcome(SendState.REFUSED, "attempt_unknown", attempt_id)
@@ -1116,13 +1451,18 @@ class ScopedTabTransport:
         )
         if outcome is not None:
             return outcome  # CONFIRMED(reconciled) or UNCERTAIN+STOPPED(ambiguous)
+        fresh = self._load()
+        latch = fresh["stopped"].get(binding.session_id)
+        if latch is not None:
+            return SendOutcome(SendState.STOPPED, latch, attempt_id)
         return SendOutcome(
             SendState.UNCERTAIN, "still_uncertain", attempt_id
         )
 
     def recover_inflight(self, session_id: str) -> list[str]:
         """After a SW restart: DISPATCHED-without-confirmation becomes
-        UNCERTAIN (possibly sent). Call before any new send."""
+        UNCERTAIN (possibly sent), including its logical batch. Call
+        before any new send."""
         state = self._load()
         recovered = []
         for entry in state["ledger"].values():
@@ -1135,6 +1475,18 @@ class ScopedTabTransport:
                     "send_uncertain",
                     session_id=session_id,
                     attempt_id=entry["attempt_id"],
+                    reason="sw_restarted",
+                )
+        for batch in state["batches"].values():
+            if batch["session_id"] != session_id or batch["state"] != "active":
+                continue
+            if any(pid in recovered for pid in batch["part_attempt_ids"]):
+                batch["state"] = "uncertain"
+                self._audit(
+                    state,
+                    "batch_uncertain",
+                    session_id=session_id,
+                    attempt_id=batch["attempt_id"],
                     reason="sw_restarted",
                 )
         if recovered:
@@ -1921,7 +2273,7 @@ def test_stop_landing_before_dispatch_blocks_click(world):
     def wrapped(tab_id_, func, args=()):
         if func == "probe":
             probes["n"] += 1
-            if probes["n"] == 3:  # validate=1, pre-cursor probe=2, revalidate=3
+            if probes["n"] == 3:  # preflight validate=1, send validate=2, pre-cursor=3
                 transport.stop("s1")
         return original(tab_id_, func, args)
 
@@ -1983,7 +2335,9 @@ def test_split_portions_exact_assembly_and_astral_safety():
 def test_long_message_sent_in_ordered_confirmed_portions(world):
     _clock, _host, page, tab_id, _owner_tab, transport = world
     binding = designate(transport, tab_id)
-    out = transport.send(binding, LONG_TEXT, attempt_id="long1")
+    out = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+    )
     assert out.state is SendState.CONFIRMED
     assert out.parts_total >= 3
     assert out.parts_confirmed == out.parts_total
@@ -2002,7 +2356,11 @@ def test_uncertain_portion_stops_long_send_without_retry(world):
 
     page.read_hook = hook
     out = transport.send(
-        binding, LONG_TEXT, attempt_id="long1", deadline_seconds=2
+        binding,
+        LONG_TEXT,
+        attempt_id="long1",
+        deadline_seconds=2,
+        portion_consent=True,
     )
     assert out.state is SendState.UNCERTAIN
     assert out.parts_confirmed == 1
@@ -2010,24 +2368,34 @@ def test_uncertain_portion_stops_long_send_without_retry(world):
     assert page.click_count == 2  # portion 3 was never attempted
     own = [m for m in page.messages if m.role == "own"]
     assert len(own) == 1
-    retry = transport.send(binding, LONG_TEXT, attempt_id="long1")
-    assert retry.state is SendState.REFUSED  # confirmed portion 1 is duplicate
+    status = transport.batch_status("long1")
+    assert status["state"] == "uncertain" and status["complete"] is False
+    retry = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+    )
+    assert retry.state is SendState.REFUSED  # batch intent already consumed
     assert page.click_count == 2
 
 
-def test_stop_between_portions_halts_logical_message(world):
+def test_stop_during_portion_readback_halts_without_confirming(world):
+    # Stop lands during portion 2's readback scan: incomplete scan beats
+    # candidate evidence, portion 2 stays UNCERTAIN, portion 3 never sent.
     _clock, _host, page, tab_id, _owner_tab, transport = world
     binding = designate(transport, tab_id)
 
     def hook(p):
-        if any(m.role == "own" for m in p.messages):
+        if sum(1 for m in p.messages if m.role == "own") >= 2:
             transport.stop("s1")
 
     page.read_hook = hook
-    out = transport.send(binding, LONG_TEXT, attempt_id="long1")
-    assert out.state is SendState.STOPPED
+    out = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+    )
+    assert out.state is SendState.UNCERTAIN
+    assert out.reason == "stopped_during_readback"
     assert out.parts_confirmed == 1
-    assert page.click_count == 1  # no later portion dispatched after stop
+    assert page.click_count == 2  # portion 3 was never attempted
+    assert transport.status("s1")["state"] == "STOPPED"
 
 
 def test_draft_mismatch_refused_pre_click_then_safe_retry(world):
@@ -2053,6 +2421,180 @@ def test_short_unicode_message_roundtrips_exactly(world):
     assert out.parts_total == 1
     own = [m.text for m in page.messages if m.role == "own"]
     assert own == [text]
+
+
+# ---------------------------------------------------------------------------
+# Review #222 round 2: portion preflight, scan precedence, logical batches
+# ---------------------------------------------------------------------------
+
+
+def test_whitespace_only_portion_preserved_exact(world):
+    # Reviewer repro: a whitespace-only internal portion is exact content,
+    # never a reason to partially deliver then refuse.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    text = "a" * 2000 + " " * 2000 + "b"
+    binding = designate(transport, tab_id)
+    out = transport.send(binding, text, attempt_id="ws1", portion_consent=True)
+    assert out.state is SendState.CONFIRMED
+    assert out.parts_total == 3 and out.parts_confirmed == 3
+    own = [m.text for m in page.messages if m.role == "own"]
+    assert "".join(own) == text
+    # Preflight: a control byte in a LATER portion refuses before any click.
+    bad = "a" * 2000 + "\x00" + "b" * 10
+    refused = transport.send(
+        binding, bad, attempt_id="badlater", portion_consent=True
+    )
+    assert refused.state is SendState.REFUSED
+    assert refused.reason == "text_rejected"
+    assert page.click_count == 3
+
+
+def test_portions_require_explicit_consent(world):
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    refused = transport.send(binding, LONG_TEXT, attempt_id="long1")
+    assert refused.state is SendState.REFUSED
+    assert refused.reason == "portion_consent_required"
+    assert refused.parts_total >= 3
+    assert page.click_count == 0
+    assert transport.batch_status("long1")["known"] is False
+    out = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED
+
+
+def test_logical_batch_id_binds_exact_content(world):
+    # Reviewer repro: per-part ids alone let the same logical id confirm
+    # two different messages. The logical batch is reserved first.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    msg = "a" * 2001
+    out = transport.send(binding, msg, attempt_id="batch", portion_consent=True)
+    assert out.state is SendState.CONFIRMED
+    assert out.parts_total == 2
+    assert page.click_count == 2
+    changed = transport.send(binding, "hi", attempt_id="batch")
+    assert changed.state is SendState.REFUSED
+    assert changed.reason == "duplicate_attempt"
+    assert page.click_count == 2
+    replay = transport.send(binding, msg, attempt_id="batch", portion_consent=True)
+    assert replay.state is SendState.REFUSED
+    assert replay.reason == "duplicate_attempt"
+    assert page.click_count == 2
+
+
+def test_stop_during_first_readback_scan_never_confirms(world):
+    # Stop lands inside the first scan read (message already landed):
+    # the scan is incomplete, so candidate evidence must not confirm.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    page.read_hook = lambda _p: transport.stop("s1")
+    out = transport.send(binding, "landed but unconfirmed", attempt_id="a1")
+    assert out.state is SendState.UNCERTAIN
+    assert out.reason == "stopped_during_readback"
+    assert transport.status("s1")["state"] == "STOPPED"
+    assert page.click_count == 1
+    assert len([m for m in page.messages if m.role == "own"]) == 1
+
+
+def test_batch_crash_between_portions_resumes_without_resend(world):
+    _clock, host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    original = transport._send_one
+    calls = {"n": 0}
+
+    def flaky(binding_, text, *, attempt_id, deadline_seconds):
+        result = original(
+            binding_, text, attempt_id=attempt_id, deadline_seconds=deadline_seconds
+        )
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated service-worker death between portions")
+        return result
+
+    transport._send_one = flaky
+    with pytest.raises(RuntimeError):
+        transport.send(
+            binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+        )
+    assert page.click_count == 1  # portion 1 landed before the crash
+    fresh = ScopedTabTransport(host, _clock)
+    assert fresh.recover_inflight("s1") == []
+    crashed = fresh.batch_status("long1")
+    assert crashed["state"] == "active" and crashed["complete"] is False
+    assert crashed["parts_confirmed"] == 0  # counter lagged the part ledger
+    out = fresh.send(binding, LONG_TEXT, attempt_id="long1", portion_consent=True)
+    assert out.state is SendState.CONFIRMED
+    assert out.parts_confirmed == out.parts_total
+    assert page.click_count == out.parts_total  # portion 1 never re-clicked
+    own = [m.text for m in page.messages if m.role == "own"]
+    assert "".join(own) == LONG_TEXT
+
+
+def test_batch_crash_during_portion_recovers_and_resumes(world):
+    _clock, host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    fired = {"once": False}
+
+    def hook(_p):
+        if not fired["once"]:
+            fired["once"] = True
+            raise RuntimeError("service-worker death during portion readback")
+
+    page.read_hook = hook
+    with pytest.raises(RuntimeError):
+        transport.send(
+            binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+        )
+    page.read_hook = None
+    fresh = ScopedTabTransport(host, _clock)
+    assert fresh.recover_inflight("s1") == ["long1-p0"]
+    status = fresh.batch_status("long1")
+    assert status["state"] == "uncertain" and status["complete"] is False
+    rec = fresh.reconcile(binding, "long1")
+    assert rec.state is SendState.CONFIRMED
+    assert rec.parts_confirmed == 1 and rec.parts_total >= 3
+    assert fresh.batch_status("long1")["complete"] is False  # 1 of 3 only
+    out = fresh.send(binding, LONG_TEXT, attempt_id="long1", portion_consent=True)
+    assert out.state is SendState.CONFIRMED
+    assert fresh.batch_status("long1")["complete"] is True
+    assert page.click_count == out.parts_total
+    own = [m.text for m in page.messages if m.role == "own"]
+    assert "".join(own) == LONG_TEXT
+
+
+def test_premature_reply_does_not_complete_batch(world):
+    # Real-chat hazard: the other AI may reply after portion 1. That reply
+    # is data about an INCOMPLETE batch; completion is batch_status only.
+    _clock, _host, page, tab_id, _owner_tab, transport = world
+    binding = designate(transport, tab_id)
+    captured: dict = {}
+
+    def hook(p):
+        owns = [m for m in p.messages if m.role == "own"]
+        if len(owns) >= 1 and "status" not in captured:
+            p.seed("assistant", "premature reply")
+            captured["status"] = transport.batch_status("long1")
+
+    page.read_hook = hook
+    out = transport.send(
+        binding, LONG_TEXT, attempt_id="long1", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED
+    mid = captured["status"]
+    assert mid["complete"] is False and mid["parts_total"] >= 3
+    assert transport.batch_status("long1")["complete"] is True
+    own = [m.text for m in page.messages if m.role == "own"]
+    assert "".join(own) == LONG_TEXT
+    assistant_texts = [m.text for m in page.messages if m.role == "assistant"]
+    assert "premature reply" in assistant_texts
+
+
+def test_batch_status_unknown_attempt(world):
+    _clock, _host, _page, _tab_id, _owner_tab, transport = world
+    status = transport.batch_status("never-seen")
+    assert status["known"] is False and status["complete"] is False
 
 
 # ---------------------------------------------------------------------------
