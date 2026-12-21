@@ -874,7 +874,19 @@ class ScopedTabTransport:
                 binding, attempt_id, f"host_error:{exc.reason}"
             )
         if not result.get("clicked"):
-            return self._mark_refused(binding, attempt_id, result.get("reason", "refused"))
+            reason = result.get("reason", "refused")
+            outcome = self._mark_refused(binding, attempt_id, reason)
+            if reason in ("composer_not_empty", "draft_mismatch"):
+                # Ambiguous manual activity in the designated tab
+                # (an owner draft exists the adapter must not
+                # overwrite, or the written draft did not verify).
+                # Stop the session rather than let any coordinator
+                # retry into the owner's draft. Reason codes only —
+                # draft content never enters outcomes or audit.
+                state = self._load()
+                self._stop_locked(state, binding.session_id, reason)
+                self._save(state)
+            return outcome
         if result.get("stoppedDuringFlight") is True:
             # The click dispatched, but STOP was processed before the
             # worker evaluated the outcome. Delivery may or may not be

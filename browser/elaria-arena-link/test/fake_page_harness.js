@@ -698,6 +698,65 @@ async function runScenarios() {
     assert(page.clicks === 0);
   });
 
+  await check("pre-existing owner draft is never overwritten or submitted", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    page.textarea.value = "UNSENT OWNER DRAFT";
+    const s = await w.hostRequest({ id: 19, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-1" });
+    assert(s.ok === true && s.result.clicked === false, JSON.stringify(s));
+    assert(s.result.reason === "composer_not_empty", JSON.stringify(s));
+    assert(!JSON.stringify(s).includes("UNSENT"), "draft content leaked into reply: " + JSON.stringify(s));
+    assert(page.clicks === 0, "owner draft must never be submitted, clicks=" + page.clicks);
+    assert(page.textarea.value === "UNSENT OWNER DRAFT", "owner draft overwritten: " + JSON.stringify(page.textarea.value));
+    // Refusal is value-based, not sticky: once the owner clears the
+    // draft, a fresh attempt clicks exactly once.
+    page.textarea.value = "";
+    const s2 = await w.hostRequest({ id: 20, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-2" });
+    assert(s2.ok === true && s2.result.clicked === true, JSON.stringify(s2));
+    assert(page.clicks === 1);
+  });
+
+  await check("whitespace-only owner draft also blocks the send", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    page.textarea.value = "  \n\t ";
+    const s = await w.hostRequest({ id: 21, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-3" });
+    assert(s.ok === true && s.result.clicked === false && s.result.reason === "composer_not_empty", JSON.stringify(s));
+    assert(page.clicks === 0);
+    assert(page.textarea.value === "  \n\t ", "whitespace draft must be preserved verbatim");
+  });
+
+  await check("owner edits during held compose dispatch are caught in-page", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const gate = armGate(w.env, "compose");
+    const sendPromise = w.hostRequest({ id: 22, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-4" });
+    sendPromise.catch(() => {});
+    await gate.entered; // compose issued to the page but held (async stage)
+    page.textarea.value = "typed while dispatch was held";
+    gate.release();
+    const s = await sendPromise;
+    assert(s.ok === true && s.result.clicked === false && s.result.reason === "composer_not_empty", JSON.stringify(s));
+    assert(page.clicks === 0);
+    assert(page.textarea.value === "typed while dispatch was held", "mid-flight owner edit overwritten");
+  });
+
+  await check("draft mismatch after write refuses the click (no submit)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101, { corruptDraft: true });
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const s = await w.hostRequest({ id: 23, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-5" });
+    assert(s.ok === true && s.result.clicked === false && s.result.reason === "draft_mismatch", JSON.stringify(s));
+    assert(page.clicks === 0, "unverified draft must never be clicked");
+  });
+
   for (const line of results) console.log(line);
   console.log(failures === 0 ? "ALL PASS" : failures + " FAILURE(S)");
   process.exit(failures === 0 ? 0 : 1);
@@ -768,6 +827,7 @@ function startBridge() {
       case "snapshot":
         return {
           clicks: { 101: page101.clicks, 102: page102.clicks },
+          composerValue: { 101: page101.textarea.value, 102: page102.textarea.value },
           composeEntered: composeEnteredCount,
           nativePorts: world.stub._nativePorts.length,
           injections: world.env.injections,
@@ -829,6 +889,9 @@ function startBridge() {
         }
         if (composeGate) { composeGate.release(); composeGate = null; }
         return { ok: true, released: true };
+      case "setDraft":
+        pages[cmd.tabId].textarea.value = cmd.text || "";
+        return { ok: true };
       case "armStopAfterCompose":
         // One-shot: process STOP synchronously after the page executed
         // composeAndSend but before the worker evaluates the outcome

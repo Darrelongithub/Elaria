@@ -284,3 +284,77 @@ real. Ruff clean. Real Arena selectors/completion/background-tab
 behavior/send confirmation remain UNVERIFIED (no browser in this
 environment; owner-supervised pilot still required, still not
 executed). PR #228 stays open; no merge, no live sends.
+
+## 10. Addendum — round 3 (PR #228 review 7922650053)
+
+Manager's independent final check (O `126840a` + Z `dfd71d4`: 417
+passed / 1 skip; Node 16/16; bridge 8/8 repeats) reproduced a
+concurrent-owner safety failure in the shipped worker+adapter: with
+`UNSENT OWNER DRAFT` in the designated tab's textarea, a relay send
+returned `clicked:true`, submitted the automated text, and destroyed
+the owner draft. `composeAndSend` overwrote the composer without
+requiring it to be empty. O #227 has since merged to main
+(`564aaa9`); this branch merged `origin/main` first (clean, disjoint
+paths), so the combined tree is now in-repo.
+
+**Fix (in-lane, adapter + transport):**
+
+1. **Owner-draft guard in `composeAndSend`.** Immediately before the
+   write, the adapter requires the composer value to be exactly
+   `""`. ANY existing content — owner draft, whitespace-only, or
+   text identical to ours (e.g. leftover from a crashed attempt) —
+   refuses with `composer_not_empty` without touching the composer:
+   never overwritten, never submitted. The post-write exact verify
+   (`draft_mismatch`) already refused clicks when a written draft
+   did not stick; it is unchanged.
+2. **Defined atomicity boundary.** Empty-check → write → verify →
+   click all run synchronously inside one page task, so no owner
+   input task can interleave between them. Edits made during
+   earlier async stages (queue/probe/injection) are caught by the
+   in-page check at the last possible moment. Framework handlers
+   fired synchronously by our own `input` event are covered by the
+   post-write exact-content verify. IME composition state and
+   framework async rewrites after the verify remain real-site
+   unknowns (pilot items, below).
+3. **Transport stop/pause semantics.** On `composer_not_empty` or
+   `draft_mismatch` the attempt is REFUSED (no click) and the
+   transport stops the session: no automatic retry into a draft the
+   owner is writing, even after the draft is cleared — resuming is
+   a human re-designation decision.
+4. **Content-free reporting (proven).** Refusals carry reason codes
+   only. Tests assert the draft string appears in neither the
+   adapter reply, the transport outcome, `status()`, nor stored
+   ledger/audit state.
+
+**Coverage (real worker + injected adapter over fake DOM):**
+
+- Node harness (now 20 scenarios): pre-existing draft preserved +
+  never submitted + content-free reply + fresh-attempt success
+  after owner clears; whitespace-only draft blocks and is preserved
+  verbatim; owner edit during held compose dispatch caught in-page;
+  corrupt-draft mismatch refuses the click.
+- Python transport-level: refusal preserves draft, stops session,
+  no retry after clear; whitespace variant; mismatch variant stops.
+- Bridge E2E Phase C over the full real chain (socket → native host
+  → worker → injected adapter → fake page): REFUSED
+  `composer_not_empty`, clicks frozen, draft preserved verbatim in
+  snapshot, content-free storage asserted, cleared-draft send still
+  STOPPED.
+
+**Verification (this round):** Node harness **20/20 PASS**; merged
+tree suites `test_z_browser_link.py` + `test_z_browser_transport.py`
++ `test_o_orchestrator.py` (now on main) + `test_o_coordinator.py` →
+**183 passed / 1 skipped** (Chrome-presence probe only; the
+real-relay test now runs unguarded against main's `OwnerScopedRelay`
+— skip count dropped accordingly); bridge E2E 3/3 isolated repeats;
+ruff clean.
+
+**Still UNVERIFIED (owner-supervised pilot, not executed):** whether
+real Arena ever leaves whitespace/fixtures in the composer (a
+whitespace fixture would make the guard refuse every send — safe but
+availability-blocking; pilot step 5 now includes the draft-guard
+check); IME composition behavior; framework async draft rewrites;
+background-tab usability while the owner keeps typing in the
+designated conversation — the guard makes concurrent use safe
+(refuse + stop), not seamless. PR #228 stays open; no merge, no
+activation, no real sends.

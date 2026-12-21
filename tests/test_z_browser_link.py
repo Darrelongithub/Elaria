@@ -220,6 +220,11 @@ class FakePage:
             return {"clicked": False, "reason": "streaming"}
         if attempt_id in self.sent_attempts:
             return {"clicked": False, "reason": "duplicate_attempt_in_page"}
+        if self.composer_value != "":
+            # Mirrors the adapter's owner-draft guard: any existing
+            # composer content (whitespace included) refuses without
+            # touching the draft.
+            return {"clicked": False, "reason": "composer_not_empty"}
         self.composer_value = text[:-1] if self.corrupt_draft else text
         if self.composer_value != text:
             return {"clicked": False, "reason": "draft_mismatch"}
@@ -527,6 +532,52 @@ def test_no_activation_surface_used(world):
     )
     ops = {call[0] for call in host.calls}
     assert ops <= {"probe", "tab_origin", "read", "compose", "register"}
+
+
+def test_owner_draft_never_overwritten_and_session_stops(world):
+    # Concurrent-owner safety (review 7922650053): an unsent owner
+    # draft in the designated tab must never be overwritten or
+    # submitted; the attempt refuses, the session stops, and no
+    # retry follows even after the draft is cleared. Draft content
+    # must not appear in outcomes, reasons, or stored audit state.
+    _clock, _host, page, transport = world
+    binding = designate(transport)
+    page.composer_value = "UNSENT OWNER DRAFT"
+    out = transport.send(binding, "AUTOMATED RELAY", attempt_id="d1")
+    assert out.state is SendState.REFUSED, out
+    assert out.reason == "composer_not_empty", out
+    assert page.click_count == 0
+    assert page.composer_value == "UNSENT OWNER DRAFT"  # untouched
+    assert "UNSENT" not in repr(out)
+    assert "UNSENT" not in repr(transport._load())  # content-free reporting
+    assert "UNSENT" not in repr(transport.status("s1"))
+
+    # Whitespace-only also counts as an existing draft.
+    page.composer_value = "  \n "
+    out2 = transport.send(binding, "AUTOMATED RELAY", attempt_id="d2")
+    assert out2.state is SendState.STOPPED, out2  # session already stopped
+    assert page.click_count == 0
+    assert page.composer_value == "  \n "
+
+    # Even after the owner clears the draft, the stopped session
+    # refuses — re-designation is a human decision, never auto-retry.
+    page.composer_value = ""
+    out3 = transport.send(binding, "AUTOMATED RELAY", attempt_id="d3")
+    assert out3.state is SendState.STOPPED, out3
+    assert page.click_count == 0
+
+
+def test_draft_mismatch_refuses_click_and_stops_session(world):
+    _clock, _host, page, transport = world
+    binding = designate(transport)
+    page.corrupt_draft = True  # written draft does not verify exactly
+    out = transport.send(binding, "AUTOMATED RELAY", attempt_id="dm1")
+    assert out.state is SendState.REFUSED, out
+    assert out.reason == "draft_mismatch", out
+    assert page.click_count == 0
+    again = transport.send(binding, "AUTOMATED RELAY", attempt_id="dm2")
+    assert again.state is SendState.STOPPED, again
+    assert page.click_count == 0
 
 
 # --------------------------------------- actual O coordinator over Z transport
@@ -1217,6 +1268,37 @@ def test_bridge_end_to_end_real_chain(tmp_path):
         assert after_b2.state is SendState.STOPPED, after_b2
         snap = rig.control({"cmd": "snapshot"})
         assert snap["clicks"]["101"] == 3, snap  # UNCERTAIN never re-clicks
+
+        # Phase E2E-C: concurrent owner draft in the designated tab.
+        # The adapter must refuse WITHOUT overwriting or submitting
+        # the owner's draft; the transport stops the session (no
+        # automatic retry); draft content never enters outcomes or
+        # stored audit state (content-free reporting).
+        attempt4 = transport2.designate(
+            "s4",
+            101,
+            expected_origin=ARENA,
+            expected_conversation_key="fake-conv-1",
+            ttl_seconds=3600,
+        )
+        assert attempt4.ok, attempt4
+        binding4 = attempt4.binding
+        rig.control({"cmd": "setDraft", "tabId": 101, "text": "UNSENT OWNER DRAFT"})
+        outcome_c = transport2.send(binding4, "AUTOMATED RELAY", attempt_id="e2e-8")
+        assert outcome_c.state is SendState.REFUSED, outcome_c
+        assert outcome_c.reason == "composer_not_empty", outcome_c
+        assert "UNSENT" not in repr(outcome_c)
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 3, snap  # draft never submitted
+        assert snap["composerValue"]["101"] == "UNSENT OWNER DRAFT", snap  # preserved
+        assert "UNSENT" not in repr(transport2._load())
+        # Even after the owner clears the draft, the stopped session
+        # refuses: re-designation is a human decision, never a retry.
+        rig.control({"cmd": "setDraft", "tabId": 101, "text": ""})
+        after_c = transport2.send(binding4, "AUTOMATED RELAY", attempt_id="e2e-9")
+        assert after_c.state is SendState.STOPPED, after_c
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 3, snap
         channel2.close()
     finally:
         rig.close()

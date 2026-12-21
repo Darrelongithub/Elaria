@@ -325,6 +325,22 @@ globalThis.__elariaAdapter = (() => {
     if (root.getAttribute(marker) === "1") {
       return { clicked: false, reason: "duplicate_attempt_in_page" };
     }
+    // Owner-draft guard — the atomicity boundary for concurrent use
+    // of the designated tab. From this empty-check through the click
+    // below, everything runs SYNCHRONOUSLY in this one page task: no
+    // owner input task can interleave between check, write, verify,
+    // and click. (Framework handlers fired synchronously by our own
+    // `input` event are covered by the post-write exact verify.)
+    // Edits made during earlier ASYNC stages (worker queue, probe,
+    // injection) are therefore seen here, at the last possible moment.
+    // A non-empty composer — ANY content, whitespace-only included,
+    // or text identical to ours (e.g. leftover from a crashed
+    // attempt) — is treated as an existing owner draft: never
+    // overwrite it, never submit it, refuse without touching it.
+    // The refusal carries only a reason code, never draft content.
+    if (draftValue(composer) !== "") {
+      return { clicked: false, reason: "composer_not_empty" };
+    }
     setDraftValue(composer, text);
     if (draftValue(composer) !== text) {
       return { clicked: false, reason: "draft_mismatch" };

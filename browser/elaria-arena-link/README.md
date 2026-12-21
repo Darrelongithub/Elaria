@@ -57,7 +57,19 @@ the pilot.
    ambiguous readback (owner typed the same text, or multiple
    candidates), identity change, login wall, streaming state, or
    expiry stops the session and the attempt is UNCERTAIN — never
-   blindly retried.
+   blindly retried. **Owner-draft guard:** the designated tab is
+   shared with the owner. The adapter refuses (`composer_not_empty`)
+   without touching the composer whenever it already holds ANY text
+   — an unsent owner draft, whitespace included — and refuses
+   (`draft_mismatch`) if a written draft does not verify exactly
+   before the click. The check/write/verify/click sequence is
+   synchronous within one page task (the atomicity boundary; edits
+   during earlier async stages are caught at this last moment), the
+   transport then stops the session (REFUSED attempt, no automatic
+   retry), and draft content never appears in reasons or audit
+   (content-free reporting). Whether Arena ever populates the
+   composer with whitespace fixtures of its own is UNVERIFIED and is
+   a pilot check item.
 5. **STOP** (popup or daemon) latches synchronously in the worker —
    generation bumped and page-side flag set before any dispatch can
    proceed — and durably in both stores; subsequent reads/sends
@@ -124,8 +136,12 @@ profile or an account you cannot afford to have automated.
    multi-portion relay stays disabled.
 5. **Send check (single, supervised).** Send one short test message
    through the seam; verify exactly one composer fill, one click,
-   readback confirmation, and no draft residue. Then test STOP from
-   the popup mid-session and confirm the latch blocks further sends.
+   readback confirmation, and no draft residue. Verify the
+   owner-draft guard: type (don't send) a draft in the designated
+   tab, trigger a relay send, and confirm refusal with the draft
+   preserved verbatim and the session stopped; clear the draft and
+   confirm no automatic retry occurs. Then test STOP from the popup
+   mid-session and confirm the latch blocks further sends.
 6. **Failure drills.** (a) Restart Chrome mid-session → binding must
    die as stale, not resurrect. (b) Navigate the designated tab to a
    different conversation → send must refuse. (c) Let the binding
