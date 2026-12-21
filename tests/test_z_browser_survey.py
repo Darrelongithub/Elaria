@@ -87,11 +87,12 @@ class FakePage:
         self.sent_attempts: set[str] = set()
         self.click_count = 0
         self.drop_send = False
+        self.truncated_echo = False
         self.composer_value = ""
         self.composer_kind = "textarea"
         self._next = 0
 
-    def seed(self, speaker, text, *, complete_state="complete"):
+    def seed(self, speaker, text, *, complete_state="complete", truncated=False):
         self._next += 1
         self.messages.append(
             {
@@ -100,7 +101,7 @@ class FakePage:
                 "speaker": speaker,
                 "text": text,
                 "complete_state": complete_state,
-                "truncated": False,
+                "truncated": truncated,
             }
         )
         return self._next
@@ -145,7 +146,7 @@ class FakePage:
                     ),
                     "roleVerified": speaker is not None,
                     "text": msg["text"],
-                    "truncated": msg["truncated"],
+                    "truncated": msg.get("truncated", False),
                     "complete": completion == "complete",
                     "completionState": completion,
                     "pageStreaming": self.page_streaming,
@@ -172,6 +173,8 @@ class FakePage:
             return {"clicked": False, "reason": "composer_not_empty"}
         self.sent_attempts.add(attempt_id)
         self.click_count += 1
+        if self.drop_send and self.truncated_echo:
+            self.seed("owner", text, truncated=True)
         if not self.drop_send:
             self._next += 1
             self.messages.append(
@@ -191,6 +194,7 @@ class FakeHost:
     def __init__(self):
         self.pages: dict[int, FakePage] = {}
         self.calls: list[tuple] = []
+        self.on_compose = None
 
     def _page(self, tab_id):
         page = self.pages.get(tab_id)
@@ -212,7 +216,10 @@ class FakeHost:
 
     def compose_and_send(self, tab_id, text, attempt_id, identity):
         self.calls.append(("compose", tab_id))
-        return self._page(tab_id).compose(text, attempt_id, identity)
+        result = self._page(tab_id).compose(text, attempt_id, identity)
+        if self.on_compose is not None:
+            self.on_compose()
+        return result
 
     def register_binding(self, binding):
         self.calls.append(("register", binding["tabId"]))
@@ -266,7 +273,7 @@ def make_survey(**overrides):
         "pageInstanceId": "page-test-1",
         "href": {
             "pathTemplate": "/chat/<conversationKey>",
-            "searchParamNames": [],
+            "searchParamCount": 0,
             "hashPresent": False,
         },
         "conversation": {
@@ -302,7 +309,15 @@ def make_survey(**overrides):
                 "disabled": False,
             }
         ],
-        "sendButtons": [{"tag": "button", "typeAttr": "submit", "disabled": True}],
+        "sendButtons": [
+            {
+                "tag": "button",
+                "typeAttr": "submit",
+                "disabled": True,
+                "textLength": 4,
+                "textFingerprint": "abcd1234",
+            }
+        ],
     }
     report.update(overrides)
     return report
@@ -347,7 +362,7 @@ def test_survey_owner_confirmation_upgrades_only_confirmed_facts():
 def test_survey_ambiguous_and_missing_fail_closed():
     report = make_survey()
     report["conversation"]["sources"].append(
-        {"source": "canonical", "patternMatched": True, "keyFingerprint": "zzzz9999"}
+        {"source": "canonical", "patternMatched": True, "keyFingerprint": "ffff0000"}
     )
     verdict = assess_survey_report(report)
     assert verdict["conversation_identity"]["status"] == "ambiguous"
@@ -599,14 +614,26 @@ def test_portions_verified_continuation_in_order_exact():
     assert "".join(own) == text  # ordered, exact, untruncated
 
 
-def test_legacy_portion_consent_behavior_unchanged():
-    # O-coordinator compatibility: no new kwargs -> portion_consent governs.
+def test_portion_default_fails_closed_without_verified_continuation():
+    # Production default: consent alone NEVER dispatches portions.
+    # (The explicit require_verified_continuation=False opt-out exists
+    # only for fixtures modelling an already-verified receiver.)
     _clock, _host, page, transport = make_world()
     binding = designate(transport)
     refused = transport.send(binding, "y" * 3000, attempt_id="legacy-1")
     assert refused.state is SendState.REFUSED
     assert refused.reason == "portion_consent_required"
-    out = transport.send(binding, "y" * 3000, attempt_id="legacy-1", portion_consent=True)
+    blocked = transport.send(binding, "y" * 3000, attempt_id="legacy-1", portion_consent=True)
+    assert blocked.state is SendState.REFUSED
+    assert blocked.reason == "continuation_unverified"
+    assert page.click_count == 0
+    out = transport.send(
+        binding,
+        "y" * 3000,
+        attempt_id="legacy-1",
+        portion_consent=True,
+        require_verified_continuation=False,
+    )
     assert out.state is SendState.CONFIRMED
     assert out.parts_total == 2
     assert page.click_count == 2
@@ -726,9 +753,15 @@ def test_o_relay_long_message_gates_and_exact_reassembly():
     assert tick.status == "paused" and tick.detail == "continuation_protocol_missing"
     assert page_b.click_count == 0
 
-    # With an explicit continuation protocol O relays ordered portions;
-    # the shipped transport confirms each, exact reassembly, no truncation.
+    # With an explicit continuation protocol PLUS registered verified
+    # continuation evidence (the pilot seam O does not pass itself),
+    # O relays ordered portions; the shipped transport confirms each,
+    # exact reassembly, no truncation.
     _c2, _h2, page_a2, page_b2, _t2, relay2 = run_relay(True, "receiver-v1", "o-long-ok")
+    reg = _t2.register_long_message_evidence(
+        relay2.bindings[1], continuation_verified=True
+    )
+    assert reg["ok"] is True, reg
     page_a2.seed("assistant", long_text)
     assert relay2.poll_once().status == "processed"
     own = [m["text"] for m in page_b2.messages if m["speaker"] == "owner"]
@@ -795,3 +828,209 @@ def test_node_harness_survey_scenarios_pass():
         "probe reports non-empty composer",
     ):
         assert name in proc.stdout
+
+
+# ------------------------------------------------- review round: hostile inputs
+
+
+def test_survey_hostile_canaries_never_survive_scrub():
+    report = make_survey()
+    report["sendButtons"][0]["textVerbatim"] = "PRIVATE CONVERSATION TITLE"
+    report["sendButtons"][0]["text"] = "PRIVATE CONVERSATION TITLE"
+    report["href"]["pathTemplate"] = "/PRIVATECONVERSATIONTITLE/chat/<conversationKey>"
+    report["href"]["searchParamNames"] = ["privatequeryname"]
+    report["messages"]["nodes"][0]["attrs"][1]["enumValue"] = "private-conversation-title"
+    report["messages"]["nodes"][0]["attrs"].append(
+        {"name": "data-note", "enumValue": "extra-secret-slug", "value": "NESTED SECRET"}
+    )
+    report["unexpected"] = {"deeply": {"nested": "NESTED SECRET"}}
+    report["composers"][0]["value"] = "DRAFT SECRET"
+    report["composers"][0]["typeAttr"] = "PRIVATE-TYPE-SECRET"
+    report["origin"] = "https://arena.ai"
+    for blob in (
+        json.dumps(scrub_survey_report(report)),
+        json.dumps(assess_survey_report(report)),
+        json.dumps(compare_survey_reports(report, report)),
+    ):
+        for canary in (
+            "PRIVATE CONVERSATION TITLE",
+            "PRIVATECONVERSATIONTITLE",
+            "privatequeryname",
+            "private-conversation-title",
+            "extra-secret-slug",
+            "NESTED SECRET",
+            "DRAFT SECRET",
+            "PRIVATE-TYPE-SECRET",
+            "textVerbatim",
+            "searchParamNames",
+        ):
+            assert canary not in blob
+    scrubbed = scrub_survey_report(report)
+    assert scrubbed["href"]["pathTemplate"] == "/<segment>/chat/<conversationKey>"
+    assert "unexpected" not in scrubbed
+    # Malformed shapes fail closed instead of passing through.
+    weird = scrub_survey_report(
+        {"surveyVersion": 1, "messages": {"nodeCount": "many", "nodes": "nope"},
+         "composers": [42, {"kind": ["textarea"]}], "sendButtons": "nope"}
+    )
+    assert weird["messages"] == {"nodeCount": 0, "nodes": []}
+    assert weird["sendButtons"] == []
+    assert weird["composers"][0]["kind"] == "other"
+
+
+def test_pilot_evidence_rejects_string_flags():
+    flags = (
+        "mapping_ready",
+        "background_readonly_passed",
+        "draft_preservation_passed",
+        "supervised_send_passed",
+        "stop_drill_passed",
+        "navigation_drill_passed",
+        "uncertain_send_drill_passed",
+        "continuation_verified",
+        "session_stopped",
+        "uncertain_pending",
+    )
+    for flag in flags:
+        kwargs = {name: True for name in flags}
+        kwargs[flag] = "false"  # truthy string masquerading as evidence
+        with pytest.raises(TypeError):
+            PilotEvidence(**kwargs)
+    # The reviewer's exact repro pack must not construct at all.
+    with pytest.raises(TypeError):
+        PilotEvidence(
+            mapping_ready="false",
+            background_readonly_passed="false",
+            draft_preservation_passed="false",
+            supervised_send_passed="false",
+            stop_drill_passed="false",
+            navigation_drill_passed="false",
+            uncertain_send_drill_passed="false",
+            continuation_verified="false",
+        )
+
+
+def test_authorize_long_send_blocked_until_all_phases_complete():
+    # Capacity measured but supervised send + drills not yet evidenced:
+    # a long send must NOT be authorized at the supervised phase.
+    ev = PilotEvidence(
+        mapping_ready=True,
+        background_readonly_passed=True,
+        draft_preservation_passed=True,
+        single_draft_capacity_chars=8000,
+    )
+    decision = authorize_long_send(ev, 5000)
+    assert decision["authorized"] is False
+    assert decision["step"] == "supervised_single_send"
+
+
+def test_truncated_readback_row_never_confirms():
+    _clock, _host, page, transport = make_world()
+    page.drop_send = True
+    page.truncated_echo = True  # click lands a TRUNCATED exact-text row
+    binding = designate(transport)
+    out = transport.send(
+        binding, "exact-looking truncated target", attempt_id="trunc-1", deadline_seconds=1
+    )
+    assert out.state is SendState.UNCERTAIN, out  # never confirmed, never retried
+    assert page.click_count == 1
+    assert page.messages[-1]["text"] == "exact-looking truncated target"
+    assert page.messages[-1]["truncated"] is True
+
+
+def test_scan_page_cap_exhaustion_is_incomplete_never_confirms():
+    _clock, host, page, transport = make_world()
+    binding = designate(transport)
+
+    def flood_after_click():
+        for _ in range(1100):
+            page.seed("assistant", "filler reply")
+
+    host.on_compose = flood_after_click
+    out = transport.send(
+        binding, "candidate-before-the-flood", attempt_id="scan-1", deadline_seconds=1
+    )
+    # The candidate is found on page 1, but 20 pages exhaust without
+    # reaching the end: later ambiguous duplicates cannot be ruled
+    # out, so the scan is incomplete and the attempt is UNCERTAIN.
+    assert out.state is SendState.UNCERTAIN, out
+    assert page.click_count == 1
+
+
+def test_utf16_units_helper():
+    from assistant.browser_link.contract import utf16_units
+
+    assert utf16_units("") == 0
+    assert utf16_units("abc") == 3
+    assert utf16_units("🚀") == 2
+    assert utf16_units("a🚀b") == 4
+
+
+def test_register_evidence_rejects_forged_binding():
+    from dataclasses import replace
+
+    _clock, _host, _page, transport = make_world()
+    binding = designate(transport)
+    forged = replace(binding, expires_at=binding.expires_at + 9999)
+    reg = transport.register_long_message_evidence(
+        forged, single_draft_capacity_chars=8000
+    )
+    assert reg["ok"] is False
+    assert reg["reason"] == "wrong_tab"
+    assert transport.status("s1")["state"] == "STOPPED"
+
+
+def test_o_relay_registered_capacity_one_click_and_default_blocked():
+    from assistant.hands.core import ConversationTarget, OwnerScopedRelay, RelayPolicy
+
+    def run_relay(session):
+        clock, host, _p, transport = make_world(conversation="conv-a")
+        page_a = host.pages[101]
+        page_b = FakePage(conversation="conv-b")
+        host.pages[202] = page_b
+        targets = (
+            ConversationTarget(101, ARENA, "conv-a"),
+            ConversationTarget(202, ARENA, "conv-b"),
+        )
+        policy = RelayPolicy(
+            ttl_seconds=600,
+            default_action="relay",
+            allow_continuations=True,
+            continuation_protocol_id="receiver-v1",
+        )
+        relay = OwnerScopedRelay.start(
+            transport, session, targets, policy, owner_armed=True, clock=clock.now
+        )
+        return transport, page_a, page_b, relay
+
+    long_text = "capacity-relay-" * 300  # 4500 chars
+
+    # Default (no evidence registered): O attempts, transport refuses
+    # continuation_unverified, O pauses. ZERO multi-sends.
+    _t, page_a, page_b, relay = run_relay("o-ev-default-blocked")
+    page_a.seed("assistant", long_text)
+    assert relay.poll_once().status == "paused"
+    assert page_b.click_count == 0
+
+    # Evidence registered on the WRONG (source) binding does not apply.
+    _t, page_a, page_b, relay = run_relay("o-ev-wrong-binding")
+    reg = _t.register_long_message_evidence(
+        relay.bindings[0], single_draft_capacity_chars=8000
+    )
+    assert reg["ok"] is True
+    page_a.seed("assistant", long_text)
+    assert relay.poll_once().status == "paused"
+    assert page_b.click_count == 0
+
+    # Evidence on the DESTINATION binding: O passes no kwargs, the
+    # transport consults its registry -> ONE click, ONE exact message.
+    _t, page_a, page_b, relay = run_relay("o-ev-capacity")
+    reg = _t.register_long_message_evidence(
+        relay.bindings[1], single_draft_capacity_chars=8000
+    )
+    assert reg["ok"] is True
+    page_a.seed("assistant", long_text)
+    assert relay.poll_once().status == "processed"
+    assert page_b.click_count == 1
+    own = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
+    assert own == [long_text]

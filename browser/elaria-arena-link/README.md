@@ -22,7 +22,7 @@ the pilot.
 | `content_adapter.js` | Isolated-world adapter. The worker ping-verifies or injects it via `chrome.scripting` files injection before every page interaction. Probe (identity/login/composer shape + emptiness/page-streaming, manual-own counter), cursor-bounded read with positive-evidence completion/role/identity reporting, draft-verified single-click send with an in-page stop-generation guard, and the **read-only `survey()`** census (candidate shapes only — no text, no composer value, no raw keys/ids leave the page). Sets values via native setter + `input` events; clicks the send button; **never focuses, never synthesizes keys, never uses contenteditable composers**. |
 | `service_worker.js` | Binding registry, synchronous in-memory stop latch + generation counter and monotonic storage latch in `chrome.storage.session`, attempt ledger, metadata-only audit ring; validates every op against the stored binding and current page instance (navigation/replacement → `stale_page`); owns ONE persistent `connectNative` port to the host relay with disconnect/reconnect backoff. The popup never touches the native port. The popup-only `survey` message runs the read-only census on the active tab; it is deliberately **not** a native-port op, so the daemon can never trigger a survey. |
 | `popup.html` / `popup.js` | Visible control surface: survey this tab (read-only, with JSON download), designate current tab, STOP session, refresh status (runtime messages to the worker only). Shows no message content. |
-| `test/fake_page_harness.js` | Local-only Node harness: real worker and adapter in SEPARATE vm contexts, real files-injection, real native-port listener. 24 scenario checks (`node test/fake_page_harness.js`); bridge mode drives the full chain with the Python native host for the pytest E2E. |
+| `test/fake_page_harness.js` | Local-only Node harness: real worker and adapter in SEPARATE vm contexts, real files-injection, real native-port listener. 26 scenario checks (`node test/fake_page_harness.js`); bridge mode drives the full chain with the Python native host for the pytest E2E. |
 | `../../src/assistant/browser_link/` | Python coordinator seam: contract/caps, framed transport (daemon side), native-host relay (`com.elaria.arena_link`), offline survey assessment (`survey.py`), pilot phase gates (`pilot.py`). |
 
 ## How a session works
@@ -52,10 +52,12 @@ the pilot.
 4. Sends assemble and verify ONE exact draft, then click once.
    Long messages prefer that same single draft whenever pilot-
    measured capacity evidence covers the whole text
-   (`single_draft_capacity_chars`); splitting into portions happens
-   only with explicit portion consent (the coordinator's
-   continuation protocol — and, in pilot/real mode, verified
-   continuation evidence); the receiving AI is NOT assumed to wait
+   (`single_draft_capacity_chars`, passed directly or registered
+   per-binding via `register_long_message_evidence` — the seam O's
+   coordinator uses, since it passes no kwargs); splitting into
+   portions happens only with explicit portion consent AND verified
+   continuation evidence (the default fails closed); the receiving
+   AI is NOT assumed to wait
    for later portions — that semantics is unverified until the
    pilot, and any uncertainty stops the batch. Nothing truncates. A lost ack,
    ambiguous readback (owner typed the same text, or multiple
@@ -103,9 +105,12 @@ It never clicks, focuses, types, navigates, or writes page content
 the same stamp `probe()` already makes). It reports candidate
 *shapes* only: origin, path template (`<conversationKey>` redacted),
 conversation-key sources with lengths/fingerprints, busy/login
-marker counts, message-node attribute shapes (enum vocabulary
-verbatim; ids as fingerprints), composer candidates (tag/kind,
-value *length* only), and send-button candidates.
+marker counts, message-node attribute shapes (only allowlisted
+structural enum values verbatim — assistant/owner/true/false and
+similar; everything else, including button labels, path segments,
+and query names, is length+fingerprint or collapsed), composer
+candidates (tag/kind, value *length* only), and send-button
+candidates (length+fingerprint, never label text).
 
 Assess it offline (content-free verdict):
 
@@ -132,18 +137,26 @@ records measured marks into `CONFIG`.
 The transport prefers assembling the WHOLE logical message into one
 exact-verified draft and submitting once. That path needs
 pilot-measured evidence: after the draft drill (Phase 3 below)
-passes at a given size, pass
-`single_draft_capacity_chars=<measured>` to
-`ScopedTabTransport.send()` — if it covers the text, the send is one
+passes at a given size, register it per binding with
+`ScopedTabTransport.register_long_message_evidence(binding,
+single_draft_capacity_chars=<measured>)` (or pass
+`single_draft_capacity_chars=<measured>` to `send()` directly) —
+if it covers the text, the send is one
 draft/one click with `parts_total == 1` and **no** portion consent
 and **no** assumption that the receiver waits. Nothing is ever
 truncated to the capacity; an over-capacity text refuses rather
-than clips. Portions (multiple messages, in order, never merged or
-reordered) remain available only with explicit consent, and in
-pilot/real mode additionally require
-`require_verified_continuation=True` plus
-`continuation_verified=True` — set the latter ONLY after observing
-the receiving AI actually wait for later portions. Any uncertainty
+than clips. Readback is exact at any sendable size: the adapter
+returns full text up to a 1,000,000 UTF-16-unit cap (a send whose
+worst-case UTF-16 length exceeds it refuses BEFORE dispatch), and
+truncated rows / incomplete scans (page-cap exhaustion) can never
+confirm. Portions (multiple messages, in order, never merged or
+reordered) remain available only with explicit consent AND
+verified continuation evidence — `require_verified_continuation`
+defaults to True, evidence via kwarg or the per-binding registry —
+set it ONLY after observing the receiving AI actually wait for
+later portions. O's coordinator passes no kwargs, so pilot setup
+registers evidence per destination binding; without it, O's
+long-message relays pause with zero sends. Any uncertainty
 mid-batch (lost ack, ambiguous readback, STOP, navigation) lands
 the attempt UNCERTAIN, stops the session, and is never retried;
 reconciliation is read-only.
@@ -152,7 +165,7 @@ reconciliation is read-only.
 
 ```bash
 node --check browser/elaria-arena-link/content_adapter.js
-node browser/elaria-arena-link/test/fake_page_harness.js   # 24 checks, ALL PASS
+node browser/elaria-arena-link/test/fake_page_harness.js   # 26 checks, ALL PASS
 PYTHONPATH=src pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py tests/test_z_browser_survey.py
 ```
 

@@ -60,10 +60,22 @@ globalThis.__elariaAdapter = (() => {
     completeAttr: "data-complete", // "true" = positively complete; "false" = streaming
     truncatedAttr: "data-truncated", // "true" = extraction known truncated
     conversationPathPattern: "/chat/([^/?#]+)",
-    maxTextChars: 20000,
+    // Hard readback cap in UTF-16 code units (JS string length). At or
+    // below it, read text is returned FULL and exact (a verified
+    // single draft of any sendable size must confirm by exact
+    // readback — slicing at 20000 silently made >20000-unit sends
+    // unconfirmable). Above it the row is truncated evidence and can
+    // never confirm. The transport refuses sends whose worst-case
+    // UTF-16 length exceeds this BEFORE dispatch.
+    readbackMaxUnits: 1000000,
   };
 
   const PAGE_INSTANCE_ATTR = "data-elaria-page-instance";
+  const TYPE_ALLOWLIST = new Set(["text", "search", "submit", "button", "reset", "password"]);
+  function typeAttrOf(el) {
+    const raw = el.getAttribute("type");
+    return raw !== null && TYPE_ALLOWLIST.has(raw) ? raw : null;
+  }
   const VERSION = "3";
   const SURVEY_VERSION = 1;
   const SURVEY_MAX_ELEMENTS = 5000;
@@ -209,16 +221,27 @@ globalThis.__elariaAdapter = (() => {
     return hash.toString(16).padStart(8, "0");
   }
 
+  // Strict allowlist of structural enum values that may be exported
+  // verbatim. ANY other string — however slug/enum-shaped it looks —
+  // is potential private text (a title, a name, a label) and is only
+  // ever fingerprinted. Field named enumValue (never "value"): the
+  // offline scrubber treats any "value" string as content and shapes it.
+  const STRUCTURAL_ENUM = new Set([
+    "true",
+    "false",
+    "assistant",
+    "owner",
+    "user",
+    "ai",
+    "human",
+  ]);
+
   function attrShape(name, value) {
-    // Short enum-like UI vocabulary (role/complete/busy values) is
-    // structural and exported verbatim; everything else fingerprint.
     if (
       typeof value === "string" &&
-      /^[a-z][a-z0-9_-]{0,31}$/.test(value) &&
+      STRUCTURAL_ENUM.has(value) &&
       /speaker|role|complete|stream|busy|state|truncated/i.test(name)
     ) {
-      // Field named enumValue (never "value"): the offline scrubber
-      // treats any "value" string as potential content and shapes it.
       return { name, enumValue: value };
     }
     return { name, length: String(value).length, fingerprint: fingerprint(value) };
@@ -273,13 +296,18 @@ globalThis.__elariaAdapter = (() => {
     return out;
   }
 
+  // Only a tiny allowlist of generic route words is exported
+  // literally. Any other segment (which could be a private title or
+  // token) collapses to <segment>; the key itself to <conversationKey>.
+  const ROUTE_ALLOWLIST = new Set(["chat", "c", "conversation", "conversations", "new", "share"]);
+
   function pathTemplateOf(pathname, key) {
     return String(pathname || "")
       .split("/")
       .map((segment) => {
         if (segment === "") return "";
         if (key && segment === key) return "<conversationKey>";
-        if (/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(segment)) return segment;
+        if (ROUTE_ALLOWLIST.has(segment)) return segment;
         return "<segment>";
       })
       .join("/");
@@ -336,7 +364,7 @@ globalThis.__elariaAdapter = (() => {
       (el) => ({
         tag: String(el.tagName || "").toLowerCase(),
         kind: composerKindOf(el),
-        typeAttr: el.getAttribute("type"),
+        typeAttr: typeAttrOf(el),
         contentEditableAttr: el.getAttribute("contenteditable"),
         hasValueProperty: "value" in el,
         readOnly: el.readOnly === true,
@@ -355,15 +383,14 @@ globalThis.__elariaAdapter = (() => {
         const label = String(el.innerText !== undefined ? el.innerText : el.textContent || "").trim();
         return {
           tag: String(el.tagName || "").toLowerCase(),
-          typeAttr: el.getAttribute("type"),
+          typeAttr: typeAttrOf(el),
           disabled: el.disabled === true,
           ariaLabel: attrShape("aria-label", el.getAttribute("aria-label") || ""),
+          // Button text is NEVER exported verbatim: a button can carry
+          // a conversation title or other private label. Length +
+          // change-detection fingerprint only.
           textLength: label.length,
-          // Short button labels are UI chrome ("Send"), not content.
-          textVerbatim:
-            label.length >= 1 && label.length <= 40 && !label.includes("\n")
-              ? label
-              : null,
+          textFingerprint: fingerprint(label),
         };
       }
     );
@@ -389,13 +416,13 @@ globalThis.__elariaAdapter = (() => {
       ...keyEvidenceOf(location.pathname || ""),
     });
 
-    const searchNames = [];
-    try {
-      const params = new URLSearchParams(location.search || "");
-      for (const name of params.keys()) searchNames.push(name);
-    } catch (err) {
-      // opaque/unparseable query: names stay empty, shape stays honest
-    }
+    // Query NAMES are not exported (they can carry private words);
+    // only the parameter count is structural. Manual parse: no
+    // URLSearchParams dependency, no name materialisation beyond a
+    // transient split that is immediately discarded.
+    const searchParamCount = String(location.search || "")
+      .split("&")
+      .filter((part) => part.length > 0).length;
 
     return {
       surveyVersion: SURVEY_VERSION,
@@ -405,7 +432,7 @@ globalThis.__elariaAdapter = (() => {
       pageInstanceId: pageInstanceId(),
       href: {
         pathTemplate: pathTemplateOf(location.pathname || "", primaryKey),
-        searchParamNames: searchNames.slice(0, 16),
+        searchParamCount,
         hashPresent: Boolean(location.hash),
       },
       conversation: {
@@ -487,16 +514,20 @@ globalThis.__elariaAdapter = (() => {
         typeof stableRaw === "string" && stableRaw.length > 0 ? stableRaw : null;
       const { role, roleVerified } = roleOf(el);
       const { complete, completionState } = completionOf(el, busy);
+      // JS string length is UTF-16 code units. Full exact text is
+      // returned up to the readback cap; beyond it the row is
+      // truncated evidence (transport must never confirm from it).
+      const overReadbackCap = text.length > CONFIG.readbackMaxUnits;
       const truncated =
-        el.getAttribute(CONFIG.truncatedAttr) === "true" ||
-        text.length > CONFIG.maxTextChars;
+        el.getAttribute(CONFIG.truncatedAttr) === "true" || overReadbackCap;
       out.push({
         nodeId,
         messageId,
         identityStable: messageId !== null,
         role,
         roleVerified,
-        text: text.slice(0, CONFIG.maxTextChars),
+        text: overReadbackCap ? text.slice(0, CONFIG.readbackMaxUnits) : text,
+        textLength: text.length,
         truncated,
         complete,
         completionState,

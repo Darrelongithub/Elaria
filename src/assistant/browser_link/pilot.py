@@ -39,6 +39,23 @@ class PilotEvidence:
     uncertain_pending: bool = False
 
     def __post_init__(self) -> None:
+        # Every flag must be a LITERAL bool. Strings like "false" are
+        # truthy in Python and must never masquerade as evidence:
+        # hostile/coerced types fail closed at construction.
+        for name in (
+            "mapping_ready",
+            "background_readonly_passed",
+            "draft_preservation_passed",
+            "supervised_send_passed",
+            "stop_drill_passed",
+            "navigation_drill_passed",
+            "uncertain_send_drill_passed",
+            "continuation_verified",
+            "session_stopped",
+            "uncertain_pending",
+        ):
+            if type(getattr(self, name)) is not bool:
+                raise TypeError(f"PilotEvidence.{name} must be a literal bool")
         if self.single_draft_capacity_chars is not None:
             check_single_draft_capacity(self.single_draft_capacity_chars)
 
@@ -84,7 +101,11 @@ def authorize_long_send(evidence: PilotEvidence, text_len: int) -> dict:
     if type(text_len) is not int or not 1 <= text_len <= MAX_TOTAL_CHARS:
         return {"authorized": False, "reason": "text_len_invalid"}
     step = next_authorized_step(evidence)
-    if not step["send_authorized"]:
+    # Long sends are authorized ONLY at the completed phase: the
+    # supervised single send and every failure drill must already be
+    # evidenced. (The supervised-send phase itself authorizes a SHORT
+    # test send through the transport directly — never a long one.)
+    if step["step"] != "pilot_complete_for_single_draft":
         return {"authorized": False, "reason": step["reason"], "step": step["step"]}
     capacity = evidence.single_draft_capacity_chars
     if capacity is not None and text_len <= capacity:

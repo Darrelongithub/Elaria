@@ -32,10 +32,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
-
-from .contract import text_hash
 
 SURVEY_VERSION = 1
 MAX_SURVEY_BYTES = 1_000_000
@@ -46,22 +45,6 @@ MAX_ATTR_STATS = 64
 MAX_ATTR_VALUES = 8
 MAX_SHORT_STRING = 512
 
-# Fields that must never survive scrubbing, whatever a future/buggy
-# adapter emits. Message/draft bodies have no place in a pilot report.
-_DENY_KEYS = frozenset(
-    {
-        "text",
-        "value",
-        "draft",
-        "body",
-        "html",
-        "outerhtml",
-        "innertext",
-        "textcontent",
-        "innerhtml",
-        "content",
-    }
-)
 _CONFIRMABLE = frozenset(
     {"conversation_identity", "messages", "composer", "send_button", "completion"}
 )
@@ -75,47 +58,243 @@ class SurveyError(ValueError):
         self.reason = reason
 
 
-def _sha_prefix(value: str) -> str:
-    return text_hash(value)[:16]
+# Strict allowlists for the scrub rebuild below. Anything not named
+# here does not survive scrubbing — unknown keys at every level are
+# DROPPED, never passed through. Verbatim strings survive only when
+# they are generic structural vocabulary (route words, enum values,
+# element kinds/types); everything else becomes a length+fingerprint
+# shape or is dropped. This is deliberately stricter than the adapter:
+# a hostile/buggy survey producer cannot smuggle content through.
+_STRUCTURAL_ENUM = frozenset(
+    {"true", "false", "assistant", "owner", "user", "ai", "human"}
+)
+_ROUTE_ALLOWLIST = frozenset(
+    {"chat", "c", "conversation", "conversations", "new", "share"}
+)
+_KIND_ALLOWLIST = frozenset({"textarea", "input", "contenteditable", "other"})
+_TYPE_ALLOWLIST = frozenset(
+    {"text", "search", "submit", "button", "reset", "password"}
+)
+_SOURCE_ALLOWLIST = frozenset({"data-conversation-id", "canonical", "pathname"})
+_ORIGIN_RE = re.compile(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?$")
+_PAGE_INSTANCE_RE = re.compile(r"^page-[a-z0-9][a-z0-9-]{0,79}$")
+_FP_RE = re.compile(r"^[0-9a-f]{8,64}$")
+_TAG_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
+_ATTR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_SELECTOR_RE = re.compile(r"^\[[a-zA-Z0-9_=' \-]{1,80}\]$")
 
 
-def _shape(value: str) -> dict:
-    return {"length": len(value), "sha256_prefix": _sha_prefix(value)}
+def _clean_int(value, cap: int = 10_000_000) -> int | None:
+    if type(value) is int and 0 <= value <= cap:
+        return value
+    return None
+
+
+def _clean_bool(value) -> bool:
+    return value is True
+
+
+def _clean_fp(value) -> str | None:
+    return value if isinstance(value, str) and _FP_RE.fullmatch(value) else None
+
+
+def _clean_tag(value) -> str:
+    return value if isinstance(value, str) and _TAG_RE.fullmatch(value) else "other"
+
+
+def _clean_attr_entry(entry) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not _ATTR_RE.fullmatch(name):
+        return None
+    out: dict = {"name": name}
+    enum_value = entry.get("enumValue")
+    if isinstance(enum_value, str) and enum_value in _STRUCTURAL_ENUM:
+        out["enumValue"] = enum_value
+    length = _clean_int(entry.get("length"))
+    if length is not None:
+        out["length"] = length
+    fp = _clean_fp(entry.get("fingerprint"))
+    if fp is not None:
+        out["fingerprint"] = fp
+    return out
+
+
+def _clean_path_template(value) -> str | None:
+    if not isinstance(value, str) or len(value) > MAX_SHORT_STRING:
+        return None
+    parts = []
+    for segment in value.split("/"):
+        if segment == "" or segment in ("<conversationKey>", "<segment>"):
+            parts.append(segment)
+        elif segment in _ROUTE_ALLOWLIST:
+            parts.append(segment)
+        else:
+            parts.append("<segment>")
+    return "/".join(parts)
 
 
 def scrub_survey_report(raw) -> dict:
-    """Whitelist-scrub a survey report down to metadata-only shapes.
+    """Rebuild a survey report under a strict allowlist schema.
 
-    Deny-listed content fields are replaced by length+hash shapes,
-    over-long strings are fingerprinted, and non-dict/list payloads
-    are rejected. The input is never trusted to be content-free.
+    Unknown keys are dropped at every level; verbatim strings survive
+    only as allowlisted structural vocabulary. Returns a fresh dict
+    containing only known-safe fields.
     """
     if not isinstance(raw, dict):
         raise SurveyError("survey_not_object")
+    out: dict = {}
+    if type(raw.get("surveyVersion")) is int:
+        out["surveyVersion"] = raw["surveyVersion"]
+    adapter_version = raw.get("adapterVersion")
+    if isinstance(adapter_version, str) and re.fullmatch(r"[0-9]+", adapter_version):
+        out["adapterVersion"] = adapter_version
+    ts = _clean_int(raw.get("ts"), cap=99_999_999_999_999)
+    if ts is not None:
+        out["ts"] = ts
+    origin = raw.get("origin")
+    if isinstance(origin, str) and _ORIGIN_RE.fullmatch(origin):
+        out["origin"] = origin
+    page_instance = raw.get("pageInstanceId")
+    if isinstance(page_instance, str) and _PAGE_INSTANCE_RE.fullmatch(page_instance):
+        out["pageInstanceId"] = page_instance
 
-    def walk(node, key: str = ""):
-        lowered = key.lower()
-        # Content fields, plus any raw-key-ish field (rawKey, key, ...) —
-        # fingerprint/length companions are already shapes, not secrets.
-        if isinstance(node, str) and (
-            lowered in _DENY_KEYS
-            or (
-                "key" in lowered
-                and "fingerprint" not in lowered
-                and "length" not in lowered
-                and "present" not in lowered
-            )
-        ):
-            return _shape(node)
-        if isinstance(node, dict):
-            return {str(k): walk(v, str(k)) for k, v in node.items()}
-        if isinstance(node, list):
-            return [walk(item) for item in node]
-        if isinstance(node, str) and len(node) > MAX_SHORT_STRING:
-            return _shape(node)
-        return node
+    href_in = raw.get("href") if isinstance(raw.get("href"), dict) else {}
+    href: dict = {}
+    template = _clean_path_template(href_in.get("pathTemplate"))
+    if template is not None:
+        href["pathTemplate"] = template
+    count = _clean_int(href_in.get("searchParamCount"), cap=1000)
+    href["searchParamCount"] = count if count is not None else 0
+    href["hashPresent"] = _clean_bool(href_in.get("hashPresent"))
+    out["href"] = href
 
-    return walk(raw)  # type: ignore[return-value]
+    conv_in = raw.get("conversation") if isinstance(raw.get("conversation"), dict) else {}
+    sources = []
+    for source in conv_in.get("sources") or []:
+        if not isinstance(source, dict) or len(sources) >= 8:
+            continue
+        name = source.get("source")
+        sources.append(
+            {
+                "source": name
+                if isinstance(name, str) and name in _SOURCE_ALLOWLIST
+                else "unknown",
+                "patternMatched": _clean_bool(source.get("patternMatched")),
+                "keyLength": _clean_int(source.get("keyLength"), cap=100_000) or 0,
+                "keyFingerprint": _clean_fp(source.get("keyFingerprint")),
+            }
+        )
+    out["conversation"] = {
+        "primaryKeyPresent": _clean_bool(conv_in.get("primaryKeyPresent")),
+        "primaryKeyLength": _clean_int(conv_in.get("primaryKeyLength"), cap=100_000) or 0,
+        "primaryKeyFingerprint": _clean_fp(conv_in.get("primaryKeyFingerprint")),
+        "sources": sources,
+    }
+
+    login_in = raw.get("login") if isinstance(raw.get("login"), dict) else {}
+    out["login"] = {
+        "passwordInputCount": _clean_int(login_in.get("passwordInputCount"), cap=1000) or 0
+    }
+
+    busy_in = raw.get("busy") if isinstance(raw.get("busy"), dict) else {}
+    hits: dict = {}
+    raw_hits = busy_in.get("streamingSelectorHits")
+    if isinstance(raw_hits, dict):
+        for key, val in list(raw_hits.items())[:16]:
+            if isinstance(key, str) and _SELECTOR_RE.fullmatch(key):
+                cleaned = _clean_int(val, cap=100_000)
+                if cleaned is not None:
+                    hits[key] = cleaned
+    out["busy"] = {
+        "pageStreaming": _clean_bool(busy_in.get("pageStreaming")),
+        "ariaBusyCount": _clean_int(busy_in.get("ariaBusyCount"), cap=100_000) or 0,
+        "streamingSelectorHits": hits,
+    }
+
+    scan_in = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
+    out["scan"] = {
+        "elementsScanned": _clean_int(scan_in.get("elementsScanned")) or 0,
+        "scanTruncated": _clean_bool(scan_in.get("scanTruncated")),
+        "rootTag": _clean_tag(scan_in.get("rootTag")),
+    }
+
+    msgs_in = raw.get("messages") if isinstance(raw.get("messages"), dict) else {}
+    nodes = []
+    for node in (msgs_in.get("nodes") or [])[:MAX_NODES]:
+        if not isinstance(node, dict):
+            continue
+        attrs = []
+        for entry in (node.get("attrs") or [])[:MAX_ATTRS_PER_NODE]:
+            cleaned = _clean_attr_entry(entry)
+            if cleaned is not None:
+                attrs.append(cleaned)
+        nodes.append(
+            {
+                "tag": _clean_tag(node.get("tag")),
+                "textLength": _clean_int(node.get("textLength")) or 0,
+                "attrs": attrs,
+            }
+        )
+    out["messages"] = {
+        "nodeCount": _clean_int(msgs_in.get("nodeCount")) or 0,
+        "nodes": nodes,
+    }
+
+    composers = []
+    for comp in (raw.get("composers") or [])[:MAX_CANDIDATES]:
+        if not isinstance(comp, dict):
+            continue
+        kind = comp.get("kind")
+        type_attr = comp.get("typeAttr")
+        editable = comp.get("contentEditableAttr")
+        name_attr = _clean_attr_entry(comp.get("nameAttr") or {})
+        aria = _clean_attr_entry(comp.get("ariaLabel") or {})
+        composers.append(
+            {
+                "tag": _clean_tag(comp.get("tag")),
+                "kind": kind if isinstance(kind, str) and kind in _KIND_ALLOWLIST else "other",
+                "typeAttr": type_attr
+                if isinstance(type_attr, str) and type_attr in _TYPE_ALLOWLIST
+                else None,
+                "contentEditableAttr": (
+                    editable
+                    if isinstance(editable, str) and editable in ("true", "false", "")
+                    else None
+                ),
+                "hasValueProperty": _clean_bool(comp.get("hasValueProperty")),
+                "readOnly": _clean_bool(comp.get("readOnly")),
+                "disabled": _clean_bool(comp.get("disabled")),
+                "nameAttr": name_attr or {"name": "name"},
+                "ariaLabel": aria or {"name": "aria-label"},
+                "placeholderPresent": _clean_bool(comp.get("placeholderPresent")),
+                "valueLength": _clean_int(comp.get("valueLength"), cap=1_000_000),
+                "textLength": _clean_int(comp.get("textLength")) or 0,
+            }
+        )
+    out["composers"] = composers
+
+    buttons = []
+    for btn in (raw.get("sendButtons") or [])[:MAX_CANDIDATES]:
+        if not isinstance(btn, dict):
+            continue
+        type_attr = btn.get("typeAttr")
+        aria = _clean_attr_entry(btn.get("ariaLabel") or {})
+        buttons.append(
+            {
+                "tag": _clean_tag(btn.get("tag")),
+                "typeAttr": type_attr
+                if isinstance(type_attr, str) and type_attr in _TYPE_ALLOWLIST
+                else None,
+                "disabled": _clean_bool(btn.get("disabled")),
+                "ariaLabel": aria or {"name": "aria-label"},
+                "textLength": _clean_int(btn.get("textLength")) or 0,
+                "textFingerprint": _clean_fp(btn.get("textFingerprint")),
+            }
+        )
+    out["sendButtons"] = buttons
+    return out
 
 
 def load_survey_report(path: str | Path) -> dict:

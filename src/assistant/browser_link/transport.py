@@ -19,8 +19,10 @@ from dataclasses import asdict, dataclass, replace
 from .contract import (
     AUDIT_RING,
     MAX_DEADLINE_SECONDS,
+    MAX_MESSAGE_CHARS,
     PORTION_CHARS,
     MAX_READ_BATCH,
+    READBACK_MAX_UTF16_UNITS,
     MAX_TTL_SECONDS,
     POLL_INTERVAL_SECONDS,
     AckLost,
@@ -42,6 +44,7 @@ from .contract import (
     check_single_draft_capacity,
     split_portions,
     text_hash,
+    utf16_units,
     valid_conversation_key,
     validate_portion,
     validate_text,
@@ -95,7 +98,76 @@ class ScopedTabTransport:
                 "audit": [],
             }
         state.setdefault("batches", {})
+        state.setdefault("long_evidence", {})
         return state
+
+    @staticmethod
+    def _binding_fingerprint(binding: TabBinding) -> str:
+        return text_hash(
+            repr(
+                (
+                    binding.session_id,
+                    binding.tab_id,
+                    binding.origin,
+                    binding.conversation_key,
+                    binding.page_instance_id,
+                    binding.expires_at,
+                )
+            )
+        )
+
+    def register_long_message_evidence(
+        self,
+        binding: TabBinding,
+        *,
+        single_draft_capacity_chars: int | None = None,
+        continuation_verified: bool = False,
+    ) -> dict:
+        """Register pilot-measured long-message evidence for ONE binding.
+
+        This is the shared O/Z seam: O's coordinator never passes
+        capacity/continuation kwargs itself, so the owner-supervised
+        pilot registers measured evidence here (after designation,
+        before relay start) and `send()` consults it. Evidence is
+        bound to the exact immutable binding (fingerprint incl.
+        expiry) and dies with the binding/session stop. Registration
+        re-validates the binding like every other operation; a
+        validation problem stops the session (fail closed).
+        """
+        capacity = (
+            None
+            if single_draft_capacity_chars is None
+            else check_single_draft_capacity(single_draft_capacity_chars)
+        )
+        if type(continuation_verified) is not bool:
+            raise TypeError("continuation_verified must be a literal bool")
+        state = self._load()
+        problem = self._validate(state, binding)
+        if problem is not None:
+            self._fail(state, binding, problem)
+            return {"ok": False, "reason": problem}
+        state = self._load()
+        state["long_evidence"][binding.binding_id] = {
+            "fingerprint": self._binding_fingerprint(binding),
+            "single_draft_capacity_chars": capacity,
+            "continuation_verified": continuation_verified,
+        }
+        self._audit(
+            state,
+            "evidence_register",
+            session_id=binding.session_id,
+            continuation_verified=continuation_verified,
+        )
+        self._save(state)
+        return {"ok": True, "reason": "ok"}
+
+    def _stored_long_evidence(self, state: dict, binding: TabBinding) -> dict:
+        entry = state.get("long_evidence", {}).get(binding.binding_id)
+        if not isinstance(entry, dict):
+            return {}
+        if entry.get("fingerprint") != self._binding_fingerprint(binding):
+            return {}
+        return entry
 
     def _save(self, state: dict) -> None:
         # Monotonic stop latch: a stale snapshot must never drop a stop.
@@ -458,18 +530,23 @@ class ScopedTabTransport:
                 and completion_state != "unknown"
             )
             raw_text = row.get("text")
+            text_value = raw_text if isinstance(raw_text, str) else ""
+            # Truncated evidence is computed here too (code points):
+            # an over-cap row can never confirm a send or be relayed
+            # as complete content, whatever the adapter claimed.
+            truncated = bool(row.get("truncated")) or len(text_value) > MAX_MESSAGE_CHARS
             enriched.append(
                 {
                     "node_id": node_id,
                     "message_id": adapter_message_id if identity_stable else None,
-                    "text": raw_text if isinstance(raw_text, str) else "",
+                    "text": text_value,
                     "speaker": speaker,
                     "metadata_verified": metadata_verified,
                     "identity_stable": identity_stable,
                     "complete": complete,
                     "completion_state": completion_state,
                     "state": "ready" if complete else "streaming",
-                    "truncated": bool(row.get("truncated")),
+                    "truncated": truncated,
                     "relay_echo": relay_echo,
                 }
             )
@@ -486,10 +563,13 @@ class ScopedTabTransport:
     def _scan_candidates(
         self, binding: TabBinding, after: int, text_hash: str
     ) -> tuple[list[int], bool, str]:
-        """Post-cursor candidates; complete=False on ANY page failure.
+        """Post-cursor candidates; complete=False on ANY incompleteness.
 
-        An incomplete scan never confirms: stop/identity/failure takes
-        precedence over candidate evidence collected so far.
+        An incomplete scan never confirms: page failure, a truncated
+        candidate row, or exhausting the page cap without reaching
+        the end of newly-arrived rows all take precedence over
+        candidate evidence collected so far (later pages could hold
+        ambiguous duplicates the scan never saw).
         """
         found: list[int] = []
         cursor = after
@@ -498,6 +578,11 @@ class ScopedTabTransport:
             if not outcome.ok:
                 return found, False, outcome.reason
             for row in outcome.messages:
+                # Truncated rows are never confirmation evidence: their
+                # visible text is a prefix/clipped shape, and a hash
+                # match against clipped text proves nothing.
+                if row["truncated"]:
+                    continue
                 # Own-side messages only: our relayed sends and messages
                 # the owner typed by hand in the tab.
                 if (row["relay_echo"] or row["speaker"] in ("owner", "user")) and (
@@ -507,7 +592,9 @@ class ScopedTabTransport:
             if not outcome.messages or outcome.next_cursor == cursor:
                 return found, True, "ok"
             cursor = outcome.next_cursor
-        return found, True, "ok"
+        # Page cap exhausted with more rows possibly beyond: the scan
+        # is INCOMPLETE, never complete.
+        return found, False, "scan_incomplete"
 
     def _evaluate_readback(
         self, binding: TabBinding, attempt_id: str, confirm_reason: str = "readback_found"
@@ -570,29 +657,30 @@ class ScopedTabTransport:
         portion_consent: bool = False,
         single_draft_capacity_chars: int | None = None,
         continuation_verified: bool = False,
-        require_verified_continuation: bool = False,
+        require_verified_continuation: bool = True,
     ) -> SendOutcome:
         """One logical message: prefer ONE exact-verified draft/send.
 
         Strategy, in order (long messages are NEVER truncated):
 
-        1. **Single draft (preferred).** When the caller supplies
-           pilot-measured ``single_draft_capacity_chars`` evidence
-           (the real composer accepted one exact draft of at least
-           that size in the supervised draft drill) and it covers the
-           whole text, the full text is assembled into ONE draft and
-           submitted with ONE click — no portions, no continuation
-           semantics assumed, no ``portion_consent`` needed.
-        2. **Portions (fallback).** Otherwise the text is split at
-           PORTION_CHARS only with explicit ``portion_consent``.
-           In pilot/real mode the caller must also set
-           ``require_verified_continuation=True`` and may pass
-           ``continuation_verified=True`` ONLY after observing that
-           the receiving AI waits for later portions; without that
-           evidence the send refuses ``continuation_unverified``.
-           The defaults preserve the fixture/O-coordinator behavior
-           (``portion_consent`` alone) so the shared protocol and
-           O's ``OwnerScopedRelay`` are unchanged.
+        1. **Single draft (preferred).** Pilot-measured
+           ``single_draft_capacity_chars`` evidence — passed here or
+           registered per-binding via
+           ``register_long_message_evidence`` (the O-coordinator seam:
+           O never passes kwargs, so pilot setup registers evidence
+           and this transport consults it) — covering the whole text
+           assembles ONE exact draft submitted with ONE click. No
+           portions, no continuation assumption, no consent needed.
+           A single draft whose UTF-16 length exceeds the adapter
+           readback cap refuses BEFORE dispatch
+           (``readback_cap_exceeded``): it could never confirm.
+        2. **Portions (fail-closed fallback).** Otherwise the text is
+           split at PORTION_CHARS only with explicit
+           ``portion_consent`` AND verified continuation evidence
+           (`continuation_verified` kwarg or registered evidence).
+           ``require_verified_continuation`` defaults True — the
+           production path fails closed; pass False ONLY in fixtures
+           that intentionally model an already-verified receiver.
 
         Whole message and every portion are preflighted and the
         logical batch is reserved before the first dispatch. Any
@@ -614,6 +702,17 @@ class ScopedTabTransport:
         bad_text = validate_text(text)
         if bad_text is not None:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
+        # Stored pilot evidence (registered per binding) fills in when
+        # the caller — e.g. O's coordinator — passes no kwargs.
+        stored = self._stored_long_evidence(self._load(), binding)
+        if capacity is None and type(stored.get("single_draft_capacity_chars")) is int:
+            capacity = stored["single_draft_capacity_chars"]
+        if stored.get("continuation_verified") is True:
+            continuation_verified = True
+        if capacity is not None and utf16_units(text) > READBACK_MAX_UTF16_UNITS:
+            return SendOutcome(
+                SendState.REFUSED, "readback_cap_exceeded", attempt_id, parts_total=1
+            )
         single_draft = capacity is not None and len(text) <= capacity
         if single_draft:
             portions = [text]

@@ -130,3 +130,70 @@ extension, stop the native host/session.
 Touched paths are all Z-owned: `browser/elaria-arena-link/**`,
 `src/assistant/browser_link/**`, `tests/test_z_browser_survey.py`,
 this report. No O/K/H/E-owned files, no installs, no live sends.
+
+## 6. Addendum — review round (PR #230 comment 7924022285)
+
+Manager's independent fake-only review (480 passed combined) found
+four defects; all fixed here. This section supersedes §§1–3 where
+they differ.
+
+1. **Survey content-freedom hardened (allowlist, both layers).**
+   The adapter no longer exports button text verbatim (length +
+   fingerprint only — a button can carry a private conversation
+   title), exports attribute values verbatim only from a strict
+   structural enum allowlist (`true/false/assistant/owner/user/ai/
+   human`), collapses non-allowlisted path segments to
+   `<segment>`, and reports only the query-parameter *count*.
+   `scrub_survey_report` is now a strict schema REBUILD: unknown
+   keys dropped at every level, hostile/unhashable/mistyped fields
+   neutralised, verbatim strings only as allowlisted vocabulary.
+   Hostile canaries (button title, slug-shaped attribute, private
+   path segment, query names, nested malformed extras) are tested
+   at the JS source (worker+popup payload+audit storage), and in
+   Python scrub/assess/compare output — none survive.
+2. **PilotEvidence fails closed on type.** All ten flags must be
+   literal bools (string `"false"` raises `TypeError` at
+   construction). `authorize_long_send` now authorizes ONLY at
+   `pilot_complete_for_single_draft` — never at the supervised-send
+   phase or earlier.
+3. **O interface coordinated exactly.** `require_verified_continuation`
+   now defaults **True**: consent alone never multi-sends. Because
+   O's `OwnerScopedRelay` passes only `portion_consent`, pilot
+   setup registers measured evidence per destination binding via
+   the new `register_long_message_evidence(binding, *,
+   single_draft_capacity_chars=…, continuation_verified=…)`
+   (fingerprint-bound to the immutable binding incl. expiry;
+   re-validated on registration; dies with binding/stop). Proven
+   with the actual coordinator over the shipped transport: no
+   evidence → O pauses, zero sends; evidence on the source binding
+   → still zero sends; destination capacity registered → ONE
+   click, one exact message; destination continuation registered →
+   ordered portions, exact join. **Known intended break:**
+   on current main, O's
+   `test_combined_z_transport_preserves_long_unicode_with_owner_continuation`
+   (consent-only portions) now fails closed — O-side adaptation is
+   one registration call in its `z_world` harness after relay
+   start (or passing evidence kwargs in a future O revision).
+   Everything else in the O suites passes unchanged.
+4. **Readback >cap and scan honesty.** Adapter readback no longer
+   slices at 20,000 UTF-16 units: full exact text to a
+   1,000,000-unit cap, `truncated` beyond it (plus `textLength`).
+   `MAX_MESSAGE_CHARS` aligned to 200,000 code points; transport
+   marks over-cap rows truncated itself. `_scan_candidates` skips
+   truncated rows (never confirmation evidence) and returns
+   incomplete on 20-page cap exhaustion (later duplicates cannot
+   be ruled out). Sends whose worst-case UTF-16 length exceeds the
+   readback cap refuse BEFORE dispatch (`readback_cap_exceeded`;
+   unreachable at current caps — defense if they move). An attempt
+   that already clicked still lands UNCERTAIN with no retry: a
+   20,001-char single draft with capacity 30,000 now CONFIRMS
+   through the real worker/adapter bridge (Phase E2E-F) that
+   previously timed out, and an 11,000-rocket (22,000-unit) draft
+   reads back exact/untruncated in the Node harness.
+
+Verification (this round): Node harness 26/26; Python via the
+local shim (no pytest in sandbox): survey 32 passed, link 32
+(incl. bridge E2E Phases A–F), transport-mirror 69/1skip,
+O coordinator 48, O orchestrator 33/1 — the single failure is the
+intended-break O test in item 3 (expected `processed`, now paused
+fail-closed with zero sends). Real pytest re-run still requested.

@@ -837,6 +837,51 @@ async function runScenarios() {
     assert(page.textarea.value === "  \n draft with leading space", "probe touched the draft");
   });
 
+  await check("survey hostile canaries never cross (button title, slug attr, path, query)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.sendButton.innerText = "PRIVATE CONVERSATION TITLE";
+    page.seedMessage({ messageId: "c1", speaker: "private-conversation-title", text: "body text" });
+    page.sandbox.location.search = "?privatequery=secret&x=1";
+    let res = await w.runtimeMessage({ type: "survey" });
+    assert(res.ok === true, JSON.stringify(res));
+    let blob = JSON.stringify(res.result.survey);
+    assert(!blob.includes("PRIVATE CONVERSATION TITLE"), "button label leaked: " + blob);
+    assert(!blob.includes("private-conversation-title"), "slug attr value leaked: " + blob);
+    assert(!blob.includes("privatequery"), "query name leaked: " + blob);
+    assert(!blob.includes("body text"), "message text leaked: " + blob);
+    assert(res.result.survey.href.searchParamCount === 2, blob);
+    const btn = res.result.survey.sendButtons.find((b) => b.textLength === 26);
+    assert(btn && /^[0-9a-f]{8}$/.test(btn.textFingerprint), "button must be length+fingerprint only: " + blob);
+    assert(!("textVerbatim" in res.result.survey.sendButtons[0]), "textVerbatim must not exist");
+    // Worker audit storage is metadata-only too.
+    assert(!JSON.stringify(w.env.storageBacking).includes("PRIVATE CONVERSATION"), "audit/storage leaked canary");
+    // Private path segments collapse; only allowlisted route words survive.
+    page.navigate("/PRIVATETITLESEGMENT/chat/fake-conv-1");
+    res = await w.runtimeMessage({ type: "survey" });
+    blob = JSON.stringify(res.result.survey);
+    assert(!blob.includes("PRIVATETITLESEGMENT"), "path segment leaked: " + blob);
+    assert(res.result.survey.href.pathTemplate === "/<segment>/chat/<conversationKey>", res.result.survey.href.pathTemplate);
+  });
+
+  await check("long astral draft reads back full and untruncated (UTF-16 units)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const text = "🚀".repeat(11000); // 22000 UTF-16 units > old 20000 cap
+    const s = await w.hostRequest({ id: 41, op: "send", bindingId, text, attemptId: "long-astral" });
+    assert(s.ok === true && s.result.clicked === true, JSON.stringify(s));
+    assert(page.clicks === 1);
+    const read = await w.hostRequest({ id: 42, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(read.ok === true, JSON.stringify(read));
+    const row = read.result.find((r) => r.role === "own");
+    assert(row, "own row missing: " + JSON.stringify(read.result.map((r) => r.role)));
+    assert(row.text.length === 22000, "readback truncated at " + row.text.length + " units");
+    assert(row.truncated === false, "full readback must not be marked truncated");
+    assert(row.text === text, "readback text must be exact");
+  });
+
   for (const line of results) console.log(line);
   console.log(failures === 0 ? "ALL PASS" : failures + " FAILURE(S)");
   process.exit(failures === 0 ? 0 : 1);

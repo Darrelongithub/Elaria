@@ -464,7 +464,15 @@ def test_long_portions_consent_and_whitespace_exact(world):
     assert refused.state is SendState.REFUSED
     assert refused.reason == "portion_consent_required"
     text = "a" * 2000 + " " * 2000 + "b"
-    out = transport.send(binding, text, attempt_id="w1", portion_consent=True)
+    # Portions also need verified continuation evidence (fail-closed
+    # default); consent alone no longer dispatches multi-message sends.
+    blocked = transport.send(binding, text, attempt_id="w1", portion_consent=True)
+    assert blocked.state is SendState.REFUSED
+    assert blocked.reason == "continuation_unverified"
+    assert page.click_count == 0
+    out = transport.send(
+        binding, text, attempt_id="w1", portion_consent=True, continuation_verified=True
+    )
     assert out.state is SendState.CONFIRMED
     assert out.parts_total == 3
     own = [m["text"] for m in page.messages if m["speaker"] == "owner"]
@@ -476,7 +484,7 @@ def test_logical_batch_reuse_rejected(world):
     binding = designate(transport)
     msg = "a" * 2001
     assert transport.send(
-        binding, msg, attempt_id="batch", portion_consent=True
+        binding, msg, attempt_id="batch", portion_consent=True, continuation_verified=True
     ).state is SendState.CONFIRMED
     clicks = page.click_count
     again = transport.send(binding, "hi", attempt_id="batch")
@@ -1299,6 +1307,43 @@ def test_bridge_end_to_end_real_chain(tmp_path):
         assert after_c.state is SendState.STOPPED, after_c
         snap = rig.control({"cmd": "snapshot"})
         assert snap["clicks"]["101"] == 3, snap
+
+        # Phase E2E-F: >20000-unit verified single draft over the REAL
+        # worker+adapter chain. The adapter must return full exact
+        # readback (no 20000-unit slice), so one click CONFIRMS with
+        # parts_total==1 — never UNCERTAIN/readback_timeout, never
+        # multi-send.
+        attempt5 = transport2.designate(
+            "s5",
+            101,
+            expected_origin=ARENA,
+            expected_conversation_key="fake-conv-1",
+            ttl_seconds=3600,
+        )
+        assert attempt5.ok, attempt5
+        binding5 = attempt5.binding
+        long_text = "L" * 20001 + "🚀" * 10
+        outcome_f = transport2.send(
+            binding5,
+            long_text,
+            attempt_id="e2e-long-1",
+            deadline_seconds=20.0,
+            single_draft_capacity_chars=30000,
+        )
+        assert outcome_f.state is SendState.CONFIRMED, outcome_f
+        assert outcome_f.parts_total == 1 and outcome_f.parts_confirmed == 1
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 4, snap  # exactly one more click
+        read_f = transport2.read(binding5, after_node_id=0)
+        assert read_f.ok
+        own_rows = [
+            m for m in read_f.messages
+            if m["text"].startswith("LLLL") and m["relay_echo"] is True
+        ]
+        assert own_rows and own_rows[0]["text"] == long_text, (
+            "exact full readback required"
+        )
+        assert own_rows[0]["truncated"] is False
         channel2.close()
     finally:
         rig.close()

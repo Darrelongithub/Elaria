@@ -32,7 +32,20 @@ from typing import Protocol
 PORTION_CHARS = 2000  # one composed draft/message portion
 MAX_TOTAL_CHARS = 200_000  # explicit resource bound per logical message
 MAX_READ_BATCH = 50
-MAX_MESSAGE_CHARS = 20_000
+# Read rows longer than this (code points) are marked truncated and can
+# never confirm a send. Aligned with MAX_TOTAL_CHARS so a verified
+# single draft of ANY sendable size remains confirmable; the adapter
+# separately hard-caps readback *text* at READBACK_MAX_UTF16_UNITS
+# UTF-16 code units (JS string length), beyond which rows are
+# truncated evidence. A send whose worst-case UTF-16 length exceeds
+# the readback cap refuses BEFORE dispatch (see transport.send).
+MAX_MESSAGE_CHARS = 200_000
+READBACK_MAX_UTF16_UNITS = 1_000_000
+
+
+def utf16_units(text: str) -> int:
+    """Length in UTF-16 code units (JS `.length`), for readback caps."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
 MAX_TTL_SECONDS = 8 * 3600
 MAX_DEADLINE_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
