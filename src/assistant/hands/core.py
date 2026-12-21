@@ -852,15 +852,18 @@ class OwnerScopedRelay:
                 or row.get("speaker") not in {"assistant", "owner", "user"}
                 or row.get("metadata_verified") is not True
                 or row.get("identity_stable") is not True
+                or type(row.get("completion_state")) is not str
+                or row.get("completion_state") not in {"complete", "streaming", "unknown"}
                 or type(row.get("complete")) is not bool
+                or row.get("complete") != (row.get("completion_state") == "complete")
                 or type(row.get("state")) is not str
-                or row.get("state") not in {"ready", "streaming"}
+                or row.get("state") not in {"ready", "streaming", "unknown"}
                 or type(row.get("truncated")) is not bool
                 or type(row.get("relay_echo")) is not bool):
             return False
         if row["truncated"] or len(row["text"]) > self.policy.max_message_chars:
             return False
-        return allow_incomplete or (row["complete"] and row["state"] == "ready")
+        return allow_incomplete or row["completion_state"] == "complete"
 
     def _transport_state_ready(self) -> bool:
         try:
@@ -936,7 +939,10 @@ class OwnerScopedRelay:
                     if row["node_id"] <= cursor:
                         self.stop("nonmonotonic_message_id")
                         return RelayTick("paused", processed, "nonmonotonic_message_id")
-                    if not row["complete"] or row["state"] == "streaming":
+                    if row["completion_state"] == "unknown":
+                        self.stop("unknown_completion_state")
+                        return RelayTick("paused", processed, "unknown_completion_state")
+                    if row["completion_state"] == "streaming":
                         # Keep cursor before this row so the next read can observe
                         # its completed version; never dispatch partial content.
                         self.cursors[source_index] = cursor

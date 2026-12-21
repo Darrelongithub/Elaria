@@ -93,13 +93,15 @@ class FakeScopedTransport:
                identity_stable=True, state=None):
         self.sequence += 1
         speaker = "owner" if role == "own" else role
+        completion_state = "complete" if complete else "streaming"
         row = {"node_id": self.sequence, "message_id": f"msg-{self.sequence}",
                "speaker": speaker, "text": text, "complete": complete,
+               "completion_state": completion_state,
                "state": state if state is not None else ("ready" if complete else "streaming"),
                "truncated": truncated, "relay_echo": relay_echo,
                "metadata_verified": metadata_verified, "identity_stable": identity_stable}
         if self.omit_contract_fields:
-            for key in ("complete", "metadata_verified", "identity_stable", "relay_echo", "state"):
+            for key in ("complete", "completion_state", "metadata_verified", "identity_stable", "relay_echo", "state"):
                 row.pop(key, None)
         self.pages[tab_id]["messages"].append(row)
         return row
@@ -261,6 +263,7 @@ def test_streaming_content_waits_then_routes_only_complete_final():
     assert not transport.sent_portions
     row["text"] = "complete final text"
     row["complete"] = True
+    row["completion_state"] = "complete"
     row["state"] = "ready"
     assert app.poll_once().status == "processed"
     assert transport.sent_portions[0][3] == "complete final text"
@@ -482,10 +485,10 @@ def test_combined_z_transport_routes_multi_turn_and_own_echo_once():
 
 def test_combined_z_transport_waits_for_stream_completion():
     _, _, page_a, page_b, _, app = z_world()
-    page_a.seed("assistant", "partial token stream", complete=False)
+    page_a.seed("assistant", "partial token stream", complete_state="streaming")
     assert app.poll_once().status == "waiting"
     assert page_b.click_count == 0
-    page_a.messages[-1]["complete"] = True
+    page_a.messages[-1]["complete_state"] = "complete"
     assert app.poll_once().status == "processed"
     assert page_b.click_count == 1
 
@@ -497,7 +500,7 @@ def test_combined_z_transport_unknown_or_changing_message_identity_fails_closed(
     assert page_b.click_count == 0
 
     _, _, page_a, page_b, _, app = z_world()
-    page_a.seed("assistant", "unknown completion", complete=None)
+    page_a.seed("assistant", "unknown completion", complete_state="unknown")
     assert app.poll_once().status == "paused"
     assert page_b.click_count == 0
 

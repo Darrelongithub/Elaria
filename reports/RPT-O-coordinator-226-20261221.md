@@ -44,18 +44,20 @@ Exact Unicode and line breaks are preserved by the test fake.
 
 ## Z protocol coordination / handoff
 
-The combined review identified Z's actual row schema:
-`node_id`, `message_id`, `speaker`, `metadata_verified`, `identity_stable`,
-`complete`, `relay_echo`, `state`, and `truncated`. O now consumes these exact
-names (not the earlier `role`/`role_verified` proposal). Missing or unknown
-metadata pauses; incomplete/streaming rows wait without advancing the source
-cursor. The O tests exercise actual Z `ScopedTabTransport` with Z fake pages
-when that module is available, and keep the O-local protocol fake for isolated
-runs. Cross-lane run used exact unmerged Z PR #228 head `bb68be8` in a temporary
-source overlay (`ELARIA_Z_LINK_SOURCE`); combined
-`tests/test_o_orchestrator.py` passed 34/34. The committed test uses the normal
-package path once Z is merged and skips only combined tests while that Z-owned
-package is absent. No Z-owned files are copied or modified.
+The canonical public row schema requested by review is `node_id`,
+stable `message_id`, `speaker`, `metadata_verified`, `identity_stable`,
+`completion_state` (`complete`/`streaming`/`unknown`), consistent boolean
+`complete`, `state`, `truncated`, and `relay_echo`. O now strictly validates
+this schema; unknown completion/identity pauses and streaming waits without
+advancing the source cursor. The current Z PR head has not yet normalized to
+this schema (it still exposes `role`/`role_verified`), so combined integration
+against that head fails closed rather than using a test-only adapter. The O
+tests exercise actual Z `ScopedTabTransport` and Z fake pages when that module
+is available, and use `FakePage.seed(..., complete_state=...)` from the current
+Z fixture API. At current heads O `c5ec6c9` + Z
+`5598591cb5afa20f1321431b64a03f263e2c9396`, the combined run fails six
+canonical-schema cases because Z has not exposed `speaker`/`metadata_verified`.
+The mismatch is recorded on PR #228. No Z-owned files are copied or modified.
 
 Owner-directed decisions are intentionally constrained: immutable
 `RelayPolicy` rules are bound to one designated source conversation and select
@@ -67,19 +69,20 @@ the owner's session setup. There is no semantic/LLM judgment, arbitrary destinat
 external action, or spending path. If `require_semantic_judgment=True`, session
 start explicitly refuses with an unavailable-component error before designating
 tabs; the coordinator never pretends exact-match rules are semantic judgment.
+These exact-match rules are not the owner's free-form judgment instructions.
+Safe implementation still requires a separately reviewed judgment component;
+a bounded, typed owner instruction format and authenticated owner-only setup;
+explicitly scoped allowed actions/destinations/limits; untrusted peer-text
+separation; fail-closed behavior for ambiguity or unavailable judgment; and
+adversarial tests proving instructions cannot expand permissions or bypass Stop.
+None of those judgment capabilities is currently implemented.
 
 ## Validation and limits
 
-`tests/test_o_orchestrator.py` covers a faithful O-local protocol fake and, when
-the Z package is available, the actual Z `ScopedTabTransport` + Z fake pages.
-Combined tests against PR #228 head `bb68be8` passed **34/34** via the temporary
-source overlay. The complete O coordinator/orchestration/hands target run
-passed **318**. Z's own transport suite passed **69**, with one honest no-Chrome
-pilot skip; the PR #228 browser-link suite passed **14**. Ownership lint and the
-trusted O guard passed; guard self-test passed **11**. These tests cover
-multi-turn routing, owner relay/hold/stop rules, source identity/role/completion,
-streaming, exact Unicode/newline fidelity, caps, stop/state/expiry,
-bad/truncated data, uncertain/partial sends, restart and content-free records.
+`tests/test_o_orchestrator.py` covers a faithful O-local protocol fake and
+calls the actual Z transport with its current fake fixture API. O-only
+coordinator/orchestration/hands targets passed **318** after the canonical
+schema change. Against exact current PR heads O `c5ec6c98446aa651022b6d2e4ba192163dfe39be` + Z `5598591cb5afa20f1321431b64a03f263e2c9396`, the combined run is **6 failed, 312 passed**: six combined transport cases fail closed on Z's noncanonical `role`/`role_verified` rows. Z standalone transport tests passed **69** with one no-Chrome skip; the current Z browser-link suite at `5598591` passed **32**. Ownership lint/guard passed, guard self-test **11**. After Z normalizes and publishes its canonical schema, rerun the exact combined suite; there is not yet a green final cross-lane run.
 The no-Chrome laptop pilot was not run. No claim of real Arena behavior, owner
 seat authentication, semantic model judgment, real send/readback, or
 simultaneous owner laptop use follows from these tests.

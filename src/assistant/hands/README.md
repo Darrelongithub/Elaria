@@ -116,12 +116,13 @@ integration, or external action path.
 `OwnerScopedRelay` and `ScopedRelayTransport` live in the O-owned `core.py`.
 Inject a transport; explicitly arm with literal `owner_armed=True`; designate
 exactly two distinct tab/conversation targets; the session baselines existing
-history and only processes messages arriving after start. Each read row follows
-Z's schema: stable integer `node_id`, stable string `message_id`, `speaker`
-(`assistant`, `owner`, or `user`), `metadata_verified`, `identity_stable`,
-boolean `complete`, `state` (`ready`/`streaming`), `truncated`, and `relay_echo`.
-Missing or malformed fields fail closed. Explicit incomplete/streaming rows
-hold their cursor for a later complete read; unknown state/identity pauses.
+history and only processes messages arriving after start. Each read row follows the canonical public schema: stable integer `node_id`,
+stable string `message_id`, `speaker` (`assistant`, `owner`, or `user`),
+`metadata_verified`, `identity_stable`, `completion_state` (`complete`,
+`streaming`, or `unknown`), a consistent boolean `complete`, `state`,
+`truncated`, and `relay_echo`. Missing or malformed fields fail closed.
+Explicit streaming rows hold their cursor for a later complete read; unknown
+completion/identity pauses.
 Own messages/echoes advance as data and cannot trigger a loop. Transport status,
 binding count and identities are checked before each poll and send; receipt
 attempt ID and complete batch confirmation are required. Restart with recovered
