@@ -570,22 +570,31 @@ from typing import Protocol
 
 
 class ScopedRelayTransport(Protocol):
-    """Shared coordinator/transport evidence interface.
+    """Shared coordinator/transport long-message evidence interface.
 
-    Beyond the methods below, a transport may advertise two evidence
-    attributes the coordinator checks before any send:
+    Evidence is PER DESTINATION BINDING — never global, never borrowed
+    from the opposite conversation:
 
-    - ``single_draft_max_chars`` (int): largest logical message the
-      transport can compose and send as ONE verified draft. Absent means
-      the shared default of 2000 (one Z portion); an invalid value means
-      no single-draft send is trusted at all.
-    - ``continuation_verified`` (literal ``True`` only): the transport's
-      verified evidence that multi-portion sends follow an explicit
-      receiver continuation protocol on the real target. Absent/False
-      (the shipped Z transport today) means over-capacity messages are
-      refused rather than portioned. Setting this flag is a transport-side
-      evidence claim a future reviewed pilot must earn; the coordinator
-      only honors the claim, it cannot mint it.
+    - Registration: ``register_long_message_evidence(binding, *,
+      single_draft_capacity_chars=None, continuation_verified=False)``
+      records pilot-measured evidence for exactly one immutable binding
+      (the shipped Z transport implements this; fingerprint-bound, dies
+      with binding expiry/session stop). The coordinator never registers
+      evidence itself and never passes evidence kwargs to ``send``.
+    - Query: ``long_message_evidence(binding) -> dict | None`` returns
+      the validated evidence for that binding (``binding_id``,
+      ``session_id``, ``tab_id``, ``conversation_key``,
+      ``single_draft_capacity_chars``, ``continuation_verified``,
+      ``expires_at``). When a transport exposes it, the coordinator
+      queries the DESTINATION binding, validates identity/expiry/stop,
+      and decides one-draft vs verified-continuation from that evidence.
+    - Enforcement: ``send`` itself consults the same registered
+      evidence and refuses portions without verified continuation.
+      Transports without a query method (the shipped Z transport today)
+      are decided by this enforcement plus strict receipt checks
+      (confirmed, complete parts, single-draft ``parts_total == 1``
+      where one draft was promised); transports with neither registration
+      nor query are treated as evidence-free (over-capacity pauses).
     """
     def designate(self, session_id: str, tab_id: int, *, expected_origin: str,
                   expected_conversation_key: str, ttl_seconds: float): ...
@@ -1229,19 +1238,69 @@ class OwnerScopedRelay:
                   for row in status.get("bindings", ()) if isinstance(row, dict)}
         return actual == expected
 
-    def _single_draft_capacity(self) -> int:
-        """Verified one-draft capacity evidence from the transport.
+    # Shared long-message evidence interface (see ScopedRelayTransport):
+    # per-destination-binding query when available, transport enforcement
+    # otherwise. Global evidence attributes are never trusted.
+    _PORTION_CHARS = 2000
 
-        Absent attribute = shared default 2000 chars (one Z portion).
-        A present-but-invalid value trusts no single-draft send (0).
+    def _long_evidence_decision(self, destination_index: int, text_len: int):
+        """Decide the send strategy for one destination binding.
+
+        Returns ``(portion_consent, detail)``: ``detail`` is None when a
+        send may proceed (``portion_consent`` True only for verified
+        multi-portion sends), else the pause detail and nothing is sent.
+        Query-path decisions use validated evidence bound to the exact
+        destination binding; enforcement-path transports decide inside
+        ``send`` from their registered evidence and the coordinator
+        verifies the receipt instead.
         """
-        capacity = getattr(self.transport, "single_draft_max_chars", 2000)
-        if type(capacity) is not int or not 1 <= capacity <= 200_000:
-            return 0
-        return capacity
-
-    def _continuation_verified(self) -> bool:
-        return getattr(self.transport, "continuation_verified", False) is True
+        binding = self.bindings[destination_index]
+        query = getattr(self.transport, "long_message_evidence", None)
+        if callable(query):
+            try:
+                evidence = query(binding)
+            except Exception:
+                evidence = "invalid"
+            if evidence is not None and type(evidence) is not dict:
+                return None, "long_evidence_unverified"
+            capacity = None
+            continuation = False
+            if evidence is not None:
+                now = self.clock()
+                if (evidence.get("binding_id") != getattr(binding, "binding_id", None)
+                        or evidence.get("session_id") != self.session_id
+                        or evidence.get("tab_id") != binding.tab_id
+                        or evidence.get("conversation_key") != binding.conversation_key
+                        or type(evidence.get("expires_at")) not in (int, float)
+                        or not math.isfinite(evidence.get("expires_at", 0))
+                        or evidence.get("expires_at", 0) <= now
+                        or evidence.get("expires_at", 0) != binding.expires_at):
+                    return None, "long_evidence_unverified"
+                capacity = evidence.get("single_draft_capacity_chars")
+                if capacity is not None and (
+                        type(capacity) is not int or not 1 <= capacity <= 200_000):
+                    return None, "long_evidence_unverified"
+                if type(evidence.get("continuation_verified")) is not bool:
+                    return None, "long_evidence_unverified"
+                continuation = evidence["continuation_verified"]
+            effective = capacity if capacity is not None else self._PORTION_CHARS
+            if text_len <= effective:
+                return False, None
+            if not self.policy.allow_continuations:
+                return None, "continuation_protocol_missing"
+            if continuation:
+                return True, None
+            return None, "continuation_unverified"
+        if text_len <= self._PORTION_CHARS:
+            return False, None
+        if not self.policy.allow_continuations:
+            return None, "continuation_protocol_missing"
+        if callable(getattr(self.transport, "register_long_message_evidence", None)):
+            # Enforcement path: the transport consults its per-binding
+            # registry inside send() and refuses unverified portions
+            # pre-dispatch; the receipt checks below verify the outcome.
+            return True, None
+        return None, "continuation_unverified"
 
     def _exact_owner_action(self, source_index: int, text: str) -> str | None:
         """Exact owner rules only; input text is compared as opaque bytes."""
@@ -1437,22 +1496,17 @@ class OwnerScopedRelay:
                     if len(relay.text) > self.policy.max_message_chars:
                         self.stop("message_cap")
                         return RelayTick("paused", processed, "message_cap")
-                    # Prefer ONE verified draft. Over-capacity text is
-                    # never truncated; multi-portion sends additionally
-                    # require owner continuation consent AND the
-                    # transport's verified-continuation evidence flag.
-                    capacity = self._single_draft_capacity()
-                    if capacity == 0:
-                        self.stop("single_draft_capacity_unverified")
-                        return RelayTick("paused", processed, "single_draft_capacity_unverified")
-                    multi_portion = len(relay.text) > capacity
-                    if multi_portion and not self.policy.allow_continuations:
-                        self.stop("continuation_protocol_missing")
-                        return RelayTick("paused", processed, "continuation_protocol_missing")
-                    if multi_portion and not self._continuation_verified():
-                        self.stop("continuation_unverified")
-                        return RelayTick("paused", processed, "continuation_unverified")
+                    # Prefer ONE verified draft, decided from validated
+                    # per-destination-binding long-message evidence (or
+                    # the transport's own enforcement of that registry).
+                    # Over-capacity text is never truncated; portions
+                    # require owner consent + verified continuation.
                     destination_index = 1 - source_index
+                    multi_portion, evidence_detail = self._long_evidence_decision(
+                        destination_index, len(relay.text))
+                    if evidence_detail is not None:
+                        self.stop(evidence_detail)
+                        return RelayTick("paused", processed, evidence_detail)
                     attempt_id = relay.proposal_id
                     if not self._transport_state_ready():
                         self.stop("transport_changed_before_send")
@@ -1477,6 +1531,12 @@ class OwnerScopedRelay:
                         self.stop("send_receipt_identity_mismatch")
                         return RelayTick("paused", processed, "send_receipt_identity_mismatch")
                     if state != "confirmed":
+                        if getattr(outcome, "reason", None) == "continuation_unverified":
+                            # Transport refused pre-dispatch: no verified
+                            # continuation evidence for this binding.
+                            self.core.fail_claim(relay)
+                            self.stop("continuation_unverified")
+                            return RelayTick("paused", processed, "continuation_unverified")
                         if state == "uncertain":
                             self.core.send_result(relay, confirmed=False, now=now)
                         else:

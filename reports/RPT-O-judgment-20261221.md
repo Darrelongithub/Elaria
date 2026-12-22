@@ -188,3 +188,52 @@ target set → **410 passed**; Z suites (read-only) → **101 passed,
 (verified identical set on the base versions). No real browser, owner
 authentication, or unattended enablement is claimed; fail-closed
 behavior on error/expiry/stop is unchanged and covered above.
+
+## Review round 2 — per-binding long-message evidence (Z `aa169b6`)
+
+The combined review at O `32a6740` + Z `aa169b6` showed the round-1
+global-attribute evidence was incompatible with Z's final interface:
+evidence is registered **per destination binding** via
+`register_long_message_evidence()` and enforced inside `send()`. Fixed
+on the O side (no test-only boolean anywhere; Z files unmodified):
+
+- Shared interface now documented on `ScopedRelayTransport`:
+  register (pilot setup, fingerprint-bound per binding) → coordinator
+  query/validate → transport enforcement. The coordinator queries
+  `long_message_evidence(binding)` for the exact destination binding
+  when the transport exposes it, validating binding identity, session,
+  tab, conversation, expiry (== binding expiry, > now), capacity type/
+  bounds, and literal-bool continuation. The shipped Z transport
+  (`aa169b6`) has registration+enforcement but no query getter, so for
+  it the coordinator passes no evidence kwargs, lets `send()` enforce
+  the destination registry, and verifies the receipt (confirmed,
+  complete parts; `parts_total == 1` for promised single drafts;
+  `continuation_unverified` refusals pause with zero clicks).
+  Transports with neither registration nor query refuse over-capacity
+  pre-send. Evidence on the source/opposite binding authorizes nothing.
+- The O-local fake transport now mirrors the same register/query/
+  enforce contract per binding (including refusal reasons), replacing
+  the previous global-boolean test hack.
+- Coverage: capacity one-click exact, verified ordered portions with
+  exact long-Unicode reassembly, wrong-binding blocked, stale/tampered
+  evidence refused, malformed capacity refused, no-evidence refused —
+  over both the fake and the actual Z `ScopedTabTransport`.
+
+Exact-SHA combined validation (O worktree overlaid with Z `aa169b6`
+`browser_link` + Z survey/link/transport tests, in a scratch tree):
+**547 passed, 1 skipped** (Chrome-presence), including Z's
+`test_o_relay_long_message_gates_and_exact_reassembly`,
+`test_o_relay_registered_capacity_one_click_and_default_blocked`, and
+O's combined long-Unicode/capacity/wrong-binding tests — all green by
+name. Final SHAs: O `core.py`
+`30259b333e92d7069c8560cb94fa4b26194316063859cf8366d8544dc51d07e3`;
+Z `transport.py`
+`2bf558770d47ce7ffe4808d635c669f6080a8fee89d613d50408a78d713f8890`;
+Z `contract.py`
+`aa243b99276b3419e7c6f56c34742215e6237db651e27d1b837ecc9ae8c03a97`.
+In-tree (older merged Z) the three registration-dependent combined
+tests skip honestly; everything else passes. Remaining handoff: Z
+exposing a public `long_message_evidence(binding)` getter would let
+the coordinator query-first against the real transport too (currently
+enforcement+receipt). No semantic engine/authenticated setup or real
+browser is implemented; limitation retained, PR stays open.

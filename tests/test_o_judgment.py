@@ -537,15 +537,67 @@ def test_over_capacity_refused_without_verified_continuation_evidence():
     assert not transport.sent_portions and len(transport.attempts) == 0
 
 
-def test_invalid_single_draft_capacity_refuses_sends():
+def test_malformed_long_evidence_refuses_long_sends():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], single_draft_capacity_chars=8000)
+    assert reg["ok"] is True
+    transport.long_evidence[app.bindings[1].binding_id][
+        "single_draft_capacity_chars"] = "8000"
+    transport.append(11, role="assistant", text="Build " + "x" * 5000)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "long_evidence_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
+def test_long_evidence_wrong_binding_and_stale_are_refused():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    # Evidence on the SOURCE binding never authorizes the destination.
+    reg = transport.register_long_message_evidence(
+        app.bindings[0], single_draft_capacity_chars=8000,
+        continuation_verified=True)
+    assert reg["ok"] is True
+    transport.append(11, role="assistant", text="Build " + "x" * 5000)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+    # Stale/tampered destination evidence (expiry fingerprint mismatch).
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], single_draft_capacity_chars=8000)
+    assert reg["ok"] is True
+    transport.long_evidence[app.bindings[1].binding_id]["expires_at"] -= 1
+    transport.append(11, role="assistant", text="Build " + "x" * 5000)
+    tick = app.poll_once()
+    # Tampered expiry fingerprint: the query yields no valid evidence.
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
+def test_registered_destination_capacity_sends_one_draft_exactly():
     judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
     _, transport, app, _ = world(engine=judge)
-    transport.single_draft_max_chars = "2000"
-    transport.append(11, role="assistant", text="Build passed")
-    tick = app.poll_once()
-    assert (tick.status, tick.detail) == (
-        "paused", "single_draft_capacity_unverified")
-    assert not transport.sent_portions
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], single_draft_capacity_chars=8000)
+    assert reg["ok"] is True
+    text = "Build " + "x" * 5000
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    assert [item[3] for item in transport.sent_portions] == [text]
+    assert transport.sent_portions[0][2] == 1
 
 
 def test_single_draft_evidence_mismatch_holds():

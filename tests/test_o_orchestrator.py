@@ -74,6 +74,7 @@ class FakeScopedTransport:
         self.bindings = {}
         self.stopped = {}
         self.attempts = {}
+        self.long_evidence = {}
         self.sent_portions = []
         self.fail_send = None
         self.fail_read = False
@@ -137,6 +138,36 @@ class FakeScopedTransport:
                 and self.clock() < binding.expires_at
                 and self.pages[binding.tab_id]["page"] == binding.page_instance_id)
 
+    def register_long_message_evidence(self, binding, *,
+                                       single_draft_capacity_chars=None,
+                                       continuation_verified=False):
+        """Mirror Z aa169b6: evidence bound to ONE exact binding."""
+        if single_draft_capacity_chars is not None and (
+                type(single_draft_capacity_chars) is not int
+                or not 1 <= single_draft_capacity_chars <= 200_000):
+            raise ValueError("single_draft_capacity_chars outside allowed range")
+        if type(continuation_verified) is not bool:
+            raise TypeError("continuation_verified must be a literal bool")
+        if not self._binding_ok(binding):
+            self.stopped.setdefault(binding.session_id, "binding_invalid")
+            return {"ok": False, "reason": "binding_invalid"}
+        self.long_evidence[binding.binding_id] = {
+            "binding_id": binding.binding_id,
+            "session_id": binding.session_id,
+            "tab_id": binding.tab_id,
+            "conversation_key": binding.conversation_key,
+            "single_draft_capacity_chars": single_draft_capacity_chars,
+            "continuation_verified": continuation_verified,
+            "expires_at": binding.expires_at,
+        }
+        return {"ok": True, "reason": "ok"}
+
+    def long_message_evidence(self, binding):
+        entry = self.long_evidence.get(getattr(binding, "binding_id", None))
+        if entry is None or entry["expires_at"] != binding.expires_at:
+            return None
+        return dict(entry)
+
     def read(self, binding, after_node_id=0):
         if self.fail_read or not self._binding_ok(binding):
             return ReadOutcome(False, (), after_node_id, "stale_or_unavailable")
@@ -152,9 +183,17 @@ class FakeScopedTransport:
             return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
         if not isinstance(text, str) or not text or len(text) > 200_000:
             return SendOutcome(SendState.REFUSED, "invalid_text", attempt_id)
-        chunks = tuple(text[i:i + 2000] for i in range(0, len(text), 2000))
+        evidence = self.long_message_evidence(binding)
+        capacity = evidence["single_draft_capacity_chars"] if evidence else None
+        if capacity is not None and len(text) <= capacity:
+            chunks = (text,)
+        else:
+            chunks = tuple(text[i:i + 2000] for i in range(0, len(text), 2000))
         if len(chunks) > 1 and not portion_consent:
             return SendOutcome(SendState.REFUSED, "portion_consent_required", attempt_id,
+                               len(chunks), 0)
+        if len(chunks) > 1 and not (evidence and evidence["continuation_verified"] is True):
+            return SendOutcome(SendState.REFUSED, "continuation_unverified", attempt_id,
                                len(chunks), 0)
         self.attempts[attempt_id] = {"text": text, "state": "dispatched"}
         confirmed = 0
@@ -323,7 +362,9 @@ def test_owner_authorized_continuation_protocol_preserves_long_message_exactly()
                          continuation_protocol_id="receiver-waits-for-ordered-parts-v1",
                          default_action="relay")
     _, transport, app = setup(policy=policy)
-    transport.continuation_verified = True  # fixture evidence flag (see coordinator contract)
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], continuation_verified=True)
+    assert reg["ok"] is True
     text = ("Māua 🚀\n" * 900) + "終わり"
     transport.append(11, role="assistant", text=text)
     assert app.poll_once().status == "processed"
@@ -338,7 +379,9 @@ def test_long_send_uncertain_part_stops_without_retry_or_next_part():
                          allow_continuations=True, continuation_protocol_id="receiver-v1",
                          default_action="relay")
     _, transport, app = setup(policy=policy)
-    transport.continuation_verified = True  # fixture evidence flag (see coordinator contract)
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], continuation_verified=True)
+    assert reg["ok"] is True
     transport.fail_send = 2
     text = "x" * 5000
     transport.append(11, role="assistant", text=text)
@@ -540,15 +583,20 @@ def test_combined_z_transport_wrong_conversation_stop_expiry_and_uncertain():
     assert transport.status("o-z-combined")["state"] == "STOPPED"
 
 
+def _z_long_policy():
+    return RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
+                       default_action="relay", allow_continuations=True,
+                       continuation_protocol_id="receiver-ordered-parts-v1")
+
+
 def test_combined_z_transport_refuses_long_message_without_verified_continuation():
-    # Shipped Z transport exposes no continuation_verified evidence, so
-    # over-capacity text refuses (never truncated, never portioned) even
-    # with owner continuation consent + protocol id.
-    policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
-                         default_action="relay", allow_continuations=True,
-                         continuation_protocol_id="receiver-ordered-parts-v1")
-    _, _, page_a, page_b, transport, app = z_world(policy)
-    assert getattr(transport, "continuation_verified", False) is not True
+    # No evidence registered for the destination binding: over-capacity
+    # text refuses (never truncated, never portioned) even with owner
+    # continuation consent + protocol id. Works both where the shipped
+    # transport enforces its registry (Z >= aa169b6) and where it has no
+    # evidence interface at all (coordinator refuses pre-send).
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    assert not callable(getattr(transport, "long_message_evidence", None))
     text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
     page_a.seed("assistant", text)
     tick = app.poll_once()
@@ -557,11 +605,12 @@ def test_combined_z_transport_refuses_long_message_without_verified_continuation
 
 
 def test_combined_z_transport_preserves_long_unicode_with_owner_continuation():
-    policy = RelayPolicy(ttl_seconds=600, max_message_chars=10_000,
-                         default_action="relay", allow_continuations=True,
-                         continuation_protocol_id="receiver-ordered-parts-v1")
-    _, _, page_a, page_b, transport, app = z_world(policy)
-    transport.continuation_verified = True  # evidence flag under test; Z pilot must earn it
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    register = getattr(transport, "register_long_message_evidence", None)
+    if not callable(register):
+        pytest.skip("Z per-binding long-evidence registration not in this tree")
+    reg = register(app.bindings[1], continuation_verified=True)
+    assert reg["ok"] is True
     text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
     page_a.seed("assistant", text)
     assert app.poll_once().status == "processed"
@@ -569,6 +618,34 @@ def test_combined_z_transport_preserves_long_unicode_with_owner_continuation():
     assert len(chunks) > 1
     assert "".join(chunks) == text
     assert page_b.click_count == len(chunks)
+
+
+def test_combined_z_transport_registered_capacity_one_click():
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    register = getattr(transport, "register_long_message_evidence", None)
+    if not callable(register):
+        pytest.skip("Z per-binding long-evidence registration not in this tree")
+    reg = register(app.bindings[1], single_draft_capacity_chars=8000)
+    assert reg["ok"] is True
+    text = "capacity-" * 450
+    page_a.seed("assistant", text)
+    assert app.poll_once().status == "processed"
+    assert page_b.click_count == 1
+    assert [m["text"] for m in page_b.messages if m["speaker"] == "owner"] == [text]
+
+
+def test_combined_z_transport_evidence_on_wrong_binding_blocked():
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    register = getattr(transport, "register_long_message_evidence", None)
+    if not callable(register):
+        pytest.skip("Z per-binding long-evidence registration not in this tree")
+    reg = register(app.bindings[0], single_draft_capacity_chars=8000,
+                   continuation_verified=True)
+    assert reg["ok"] is True
+    page_a.seed("assistant", "wrong-binding-" * 400)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert page_b.click_count == 0
 
 
 def test_combined_z_transport_executes_owner_relay_hold_and_stop_rules():

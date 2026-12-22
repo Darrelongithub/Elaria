@@ -138,14 +138,19 @@ source conversation. A SHA-256 digest narrows a rule to an exact message body.
 Digest-free `hold`/`stop` rules apply conversation-wide; digest-free `relay` is
 ignored to prevent broad forwarding. The message body is opaque data and cannot
 alter policy or destination. Default action is `hold`; owner must explicitly opt
-into relay. Sends prefer ONE verified draft within the transport's
-advertised `single_draft_max_chars` capacity (shared default 2,000). Longer
-content is never truncated and stops by default; separate portions require
-all of: explicit `allow_continuations=True`, a nonempty receiver-protocol
-ID, and the transport's `continuation_verified is True` evidence flag —
-the shipped Z transport sets no such flag today, so over-capacity messages
-refuse (`continuation_unverified`) until a reviewed pilot earns it. Every
-ordered portion must then be confirmed.
+into relay. Sends prefer ONE verified draft within the DESTINATION
+binding's registered single-draft capacity (shared default 2,000 chars).
+Long-message evidence is per-binding, never global: pilot setup registers
+it via `register_long_message_evidence(binding, ...)` (Z `aa169b6`), the
+coordinator queries/validates it for the exact destination binding when
+the transport exposes `long_message_evidence(binding)` and otherwise lets
+the transport enforce its own registry inside `send()`, verifying the
+receipt either way. Longer content is never truncated and stops by
+default; separate portions require all of: explicit
+`allow_continuations=True`, a nonempty receiver-protocol ID, and verified
+continuation evidence bound to that destination binding — evidence on the
+source/opposite binding authorizes nothing. Every ordered portion must
+then be confirmed.
 
 The O tests now exercise the actual Z `ScopedTabTransport`/fake-page seam when
 `assistant.browser_link` is available, plus the O-local protocol fake. The
@@ -223,12 +228,17 @@ never message or instruction text.
 **Z coordination:** no Z wire change is needed. Judgment sits above the
 transport: it consumes only the canonical validated rows Z already emits,
 and `send` is called with the original text and the other designated
-binding after a relay decision. Long-message evidence is the shared
-interface in `ScopedRelayTransport`'s docstring (`single_draft_max_chars`,
-`continuation_verified`, one-draft `parts_total==1` receipt evidence);
-the shipped Z transport advertises neither extra flag, so it is used
-single-draft-only. Optional future Z surfacing (extension popup) should
-carry only the same content-free status fields above.
+binding after a relay decision. Long-message evidence follows the shared
+interface in `ScopedRelayTransport`'s docstring: per-binding registration
+(Z `register_long_message_evidence`, fingerprint-bound, dies with
+expiry/stop), coordinator query+validation when the transport exposes
+`long_message_evidence(binding)`, transport enforcement inside `send()`,
+and one-draft `parts_total==1` receipt evidence. The shipped Z transport
+(Z `aa169b6`) registers and enforces but exposes no query getter yet, so
+the coordinator decides via enforcement + receipt for it, and queries
+first for transports that expose the getter. Optional future Z surfacing
+(extension popup) should carry only the same content-free status fields
+above.
 
 **Limitations:** the engine is synchronous trusted code — there is no safe
 preemption, only a post-return clock-delta timeout; an injected engine
