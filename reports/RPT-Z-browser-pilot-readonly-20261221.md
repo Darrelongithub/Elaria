@@ -402,3 +402,131 @@ deriving expected_parts from the literal shared `portion_plan`
 import instead of ceil): combined capacity + orchestrator 52/52.
 Real pytest re-run at exact SHAs requested. No merge, no live
 sends, no real Arena/Chrome/account contact.
+
+## 11. Addendum — Browser MCP integration behind the transport seam
+
+Direction (owner, superseding two-tab/per-message constraints for
+this surface): Elaria may access all existing tabs, open new tabs,
+the owner may designate a working window, and the owner explicitly
+arms/stops the session. The existing custom extension/native-host
+link remains the fallback; nothing here weakens its gates or the
+pinned `portion_plan` semantics (§10, Z `52e945c` unchanged).
+
+Candidate pinned for source inspection only: `browsermcp/mcp` at
+`5ea4d2234abb824346f465eed713277f75ed6e2a` (`@browsermcp/mcp`
+2.5.0, extension-core 2.0.0; Node >=24, pnpm 12.9.1; runtime deps
+`@modelcontextprotocol/sdk ^1.32.1`, `commander`, `playwright-core
+1.65.0`, `ws`, `zod`). No package was installed, built, or run in
+this sandbox; no real extension, Chrome, Arena, or account was
+contacted. There was no pre-existing Elaria MCP client, so a
+minimal one was added.
+
+What was built (Z-owned, additive):
+
+- `contract.py`: `TabInfo` / `BrowserInfo` (stable
+  profile/window/tab identity fields with explicit uncertainty:
+  `window_id=None`, `window_known=False`, `url_truncated` at the
+  engine's 120-char cap) and the optional `TabManagingHost`
+  protocol (`list_tabs`, `list_browsers`, `open_tab`,
+  `select_tab`, `designate_window`).
+- `mcp_client.py`: minimal synchronous MCP stdio client
+  (newline-delimited JSON-RPC, `initialize` with client name
+  `elaria` — which pins the daemon-side session/tab group —,
+  `tools/list`, `tools/call` for the single `browser` tool).
+- `browser_mcp_host.py`: `BrowserMcpHost` implementing
+  `BrowserHost` + `TabManagingHost` over a fakeable tool client.
+  Reads are exact: per-row code-point slices (B64 transport)
+  with per-slice revalidation of total code points, UTF-16
+  units, UTF-8 bytes, and an FNV-1a-over-UTF-16 digest, so
+  equal-length mutation mid-read fails closed as a truncated
+  (scan-tainting) row; output-cap markers and unparseable
+  slices likewise. Sends stage into a verified-empty composer
+  (synchronous non-empty guard never overwrites an owner
+  draft), verify the staged text SHA-256 in-page immediately
+  before one click, and map every proven pre-click failure to
+  `PreDispatchRefused` (certain not-sent) and every click-stage
+  failure to `AckLost` (uncertain, never auto-retried) —
+  mirroring the existing transport's outcome mapping.
+  A local stop-session latch (populated via
+  `register_binding`) gates probe/read/compose; generated JS
+  contains no timers or scheduled page work (submit is the
+  tool's own click command only). Arena selectors mirror the
+  extension `content_adapter.js` CONFIG and remain UNVERIFIED
+  placeholders.
+- `transport.py`: tab-management passthroughs
+  (`list_tabs`, `list_browsers`, `open_tab`, `select_tab`,
+  `designate_window`, `designated_window`) failing closed with
+  `tab_management_unavailable` on hosts without the capability
+  (the extension fallback). No change to
+  designate/read/send semantics for either host.
+
+Identity limits found in the candidate (encoded, fail-closed):
+public tabIds are daemon-lifetime remapped ids (stable only
+while the daemon runs); the tool's `tab list` output carries no
+window identity, so owner window designation cannot be enforced
+against a tab whose window is unknown —
+`window_identity_unavailable` (the parser captures a window id
+if a future tool surface prints one). URLs in `tab list` are
+truncated at 120 chars (`url_truncated`); exact URLs are read
+after select/open. New tabs open only for http(s) URLs.
+
+Browser MCP security assessment (source inspection, pinned
+commit): the extension requests `<all_urls>` plus `debugger`,
+`scripting`, `storage`, `tabs`, `tabGroups`, `webNavigation`,
+`alarms`; a fixed manifest key gives every build (including any
+Web Store build) the same extension ID — equivalence between a
+store build and this reviewed source is UNVERIFIED and must not
+be claimed. The daemon binds `127.0.0.1` (ports 9010–9012) with
+an ECDSA P-256 identity and a six-digit pairing code gating
+extension↔daemon; however daemon↔client websocket access is
+token-only via `~/.browsermcp/daemon.json` (mode `0600`): any
+local process able to read that file can drive the browser,
+and the daemon can ask a connected client to read local files
+for `upload`. That broad local-process access is the principal
+residual risk and needs an owner/manager decision before any
+install on the owner's laptop. Daemon log is a 1MB rotating
+file. The extension also removes other extensions' frames
+(including closed shadow roots) when debugger attachment is
+refused — password-manager frames (and any security UI living
+in an extension frame) can be deleted from pages; assess
+impact before use. The single `browser` tool executes a
+multiline command DSL including arbitrary in-page JS `eval` on
+claimed tabs; the Elaria adapter restricts itself to its own
+marker jobs, but the daemon capability is broader. Already-
+injected page code can outlive a call and a Stop (manager
+demo); the adapter mitigates by generating no asynchronous
+page work and gating every step, but third-party page scripts
+remain outside Elaria's control.
+
+Regression coverage (`tests/test_z_browser_mcp.py`, 18 tests,
+fake MCP server + synthetic pages): MCP handshake/tool-error/
+EOF/timeout; tab/browser listing parsing incl. URL truncation
+and marks; open-tab http(s)-only + exact URL; probe exposes
+composer emptiness only, never draft content; exact astral
+sliced reads with metadata; mid-read mutation and output-cap
+markers fail closed truncated; window designation fail-closed
+on unknown identity; stop latch and extension-pause mapping;
+generated JS schedules no page work; transport round-trip over
+two tabs (designate/read/send); owner draft never overwritten;
+wrong conversation and stale page-instance refused pre-click;
+Stop before and during dispatch → zero clicks; ack-lost
+delivered reconciles confirmed with one click, ack-lost
+undelivered → UNCERTAIN with exactly one click and no retry;
+reviewer 2000-char case portions [1000,1000] with verified
+continuation and refuses pre-click without it; new-tab flow;
+legacy-host capability gate fails closed; compose pre-click
+failures are `PreDispatchRefused`, click-stage ambiguity is
+`AckLost`.
+
+Verification (local shim runner, fakes only; real pytest
+re-run at exact SHAs requested): standalone Z suites 180
+passed / 0 failed / 1 skipped (162 prior + 18 new). Combined
+isolated tree (O `49415fc` archive + this Z overlay):
+O coordinator/orchestrator/judgment/injection/typing + Z
+combined-capacity/survey/link/transport/mcp = 375 passed /
+0 failed / 1 skipped; Node fake-page harness ALL PASS (26
+checks). Still UNVERIFIED: real Browser MCP extension/daemon
+behavior, Web Store/source equivalence, real Arena selectors,
+completion/composer/continuation semantics, reconnect behavior
+through this host, and window-identity derivation. No install
+on the owner's laptop, no live sends, no merge.

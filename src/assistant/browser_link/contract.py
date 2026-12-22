@@ -393,3 +393,69 @@ class BrowserHost(Protocol):
 
     def stop_session(self, session_id: str) -> None:
         ...
+
+
+@dataclass(frozen=True)
+class TabInfo:
+    """One browser tab reported by a tab-managing host.
+
+    Identity uncertainty is explicit, never guessed: ``url`` may be
+    truncated by the reporting tool surface (``url_truncated``), and
+    ``window_id`` is ``None`` with ``window_known=False`` when the
+    surface does not expose which window a tab is in (Browser MCP's
+    ``tab list`` currently does not print it). ``tab_id`` is the
+    host's id (for Browser MCP, the daemon's public tab id).
+    """
+
+    tab_id: int
+    url: str | None
+    url_truncated: bool
+    title: str | None
+    window_id: int | None
+    window_known: bool
+    browser_label: str | None
+    active: bool
+    selected: bool
+    yours: bool
+
+
+@dataclass(frozen=True)
+class BrowserInfo:
+    """One connected browser profile ("browser" in Browser MCP terms)."""
+
+    browser_id: str
+    label: str | None
+    connected: bool
+    pairing_pending: bool
+    paused: bool
+    tab_count: int | None
+    is_target: bool
+
+
+class TabManagingHost(Protocol):
+    """Optional host capability: tab/window management (Browser MCP).
+
+    The extension fallback host does not implement this; transport
+    passthroughs fail closed with ``tab_management_unavailable`` on
+    hosts without it, so the legacy path is preserved unchanged.
+    Window designation is owner-armed session state: when a window
+    is designated, probe/read/compose for tabs in other windows (or
+    whose window cannot be established) refuse fail-closed.
+    """
+
+    def list_tabs(self) -> list[TabInfo]:
+        ...
+
+    def list_browsers(self) -> list[BrowserInfo]:
+        ...
+
+    def open_tab(
+        self, url: str | None = None, *, browser: str | None = None
+    ) -> TabInfo:
+        ...
+
+    def select_tab(self, tab_id: int) -> None:
+        ...
+
+    def designate_window(self, window_id: int | None) -> None:
+        ...

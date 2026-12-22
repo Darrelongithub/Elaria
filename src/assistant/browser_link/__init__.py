@@ -8,10 +8,12 @@ the owner-supervised laptop pilot. See reports/RPT-Z-browser-link-
 20261221.md (read-only survey + pilot gates).
 """
 
+from .browser_mcp_host import BrowserMcpHost
 from .contract import (
     AckLost,
     BindOutcome,
     BrowserHost,
+    BrowserInfo,
     DictStorage,
     HostError,
     PreDispatchRefused,
@@ -19,10 +21,12 @@ from .contract import (
     SendOutcome,
     SendState,
     TabBinding,
+    TabInfo,
     portion_plan,
     portion_size,
     split_portions,
 )
+from .mcp_client import McpClient, McpToolError, McpTransportError
 from .pilot import PilotEvidence, authorize_long_send, next_authorized_step
 from .survey import (
     SurveyError,
@@ -37,8 +41,13 @@ __all__ = [
     "AckLost",
     "BindOutcome",
     "BrowserHost",
+    "BrowserInfo",
+    "BrowserMcpHost",
     "DictStorage",
     "HostError",
+    "McpClient",
+    "McpToolError",
+    "McpTransportError",
     "PilotEvidence",
     "PreDispatchRefused",
     "ReadOutcome",
@@ -47,6 +56,7 @@ __all__ = [
     "SendState",
     "SurveyError",
     "TabBinding",
+    "TabInfo",
     "assess_survey_report",
     "authorize_long_send",
     "compare_survey_reports",

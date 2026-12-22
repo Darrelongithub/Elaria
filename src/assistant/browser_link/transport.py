@@ -380,6 +380,40 @@ class ScopedTabTransport:
             "session_id": batch["session_id"],
         }
 
+    # -- tab management passthroughs (Browser MCP hosts) ----------------------
+    #
+    # Additive capability surface (see TabManagingHost): multiple
+    # existing tabs, opening new tabs, owner-designated working
+    # window. Hosts without the capability (the extension fallback)
+    # fail closed with tab_management_unavailable; nothing here
+    # changes designate/read/send semantics for either host.
+
+    def _tab_capability(self, name: str):
+        fn = getattr(self._host, name, None)
+        if not callable(fn):
+            raise HostError("tab_management_unavailable")
+        return fn
+
+    def list_tabs(self):
+        return self._tab_capability("list_tabs")()
+
+    def list_browsers(self):
+        return self._tab_capability("list_browsers")()
+
+    def open_tab(self, url: str | None = None, *, browser: str | None = None):
+        return self._tab_capability("open_tab")(url, browser=browser)
+
+    def select_tab(self, tab_id: int) -> None:
+        self._tab_capability("select_tab")(tab_id)
+
+    def designate_window(self, window_id: int | None) -> None:
+        self._tab_capability("designate_window")(window_id)
+
+    @property
+    def designated_window(self) -> int | None:
+        value = getattr(self._host, "designated_window", None)
+        return value if type(value) is int else None
+
     # -- stop latch ---------------------------------------------------------------
 
     def stop(self, session_id: str, reason: str = "owner_stop") -> None:
