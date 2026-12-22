@@ -359,3 +359,75 @@ Z `contract.py`
 `b9fdc5973deb430ccbed0a3a76931b018afdc54ddd6048317cf2fdd2cb78c897`
 (Z files unmodified). No merge, no live sends; semantic engine/
 authenticated setup and real Arena remain missing.
+
+## Round 7 — generalized multi-conversation explicit routes
+
+Owner direction: no two-tab limit, any accessible/designated browser
+window, new tabs on demand, automatic relay after owner arming (no
+per-message approval), laptop stays usable (no keyboard/mouse/focus
+assumption), positive completion evidence before forwarding, exact
+long-content preservation (one draft preferred; portions only under
+owner-consented verified continuation), fail-closed stop on ambiguity.
+
+O changes (coordinator only; no Z-owned files touched, no hands/UInput
+gates weakened, custom transport remains fallback):
+- `SessionRules` now binds 2-16 tabs with explicit owner routes
+  `(source_tab, destination_tab)`, at most one outgoing route per
+  source; empty routes preserve the legacy two-tab mutual route, and
+  >2 conversations without explicit routes refuse to arm. Route-less
+  designated sources are observed for loop/duplicate bookkeeping but
+  never relayed.
+- `OwnerScopedRelay.start(..., routes=(("conv-a","conv-b"), ...))`
+  validates routes against designated targets; `add_target` adds an
+  owner-explicit participant mid-session (designates, baselines
+  history without replay, rebuilds rules, revalidates); `remove_target`
+  disengages explicitly only with transport release support;
+  `discover_tabs` enumerates content-free descriptors when the
+  transport supports it and never designates.
+- Durable identity: immutable binding (`binding_id` +
+  `page_instance_id`) is the identity; tab_id is a lookup hint.
+  `_transport_state_ready` revalidates every dispatch against stored
+  bindings (present binding_id/page_instance_id/origin/window_id/
+  profile_id status fields must match exactly); optional designated
+  `window_id`/`profile_id` targets require exact binding confirmation
+  (fail closed when the transport cannot confirm). Tab closure or
+  navigation surfaces as mismatch -> pause, never silent re-binding.
+- Streaming/completion: a streaming route holds its cursor and waits
+  on transport completion evidence without blocking independent
+  routes in the same tick; timeouts remain failure bounds only.
+- Judgment interface coordinated for C: shape unchanged;
+  `other_conversation_key` now denotes the route's designated
+  destination for that source; the engine still cannot choose
+  destinations, alter text, or extend authority. Per-destination
+  long-message evidence, portion plan (`portion_plan` pinned), claims,
+  Stop, uncertain-send no-retry, and restart reconciliation are
+  preserved per route.
+
+Tests (`tests/test_o_multiroute.py`, 27 cases): 3-conversation cycle,
+concurrent routes in one tick, route-less source, route validation,
+accessible-but-undesignated tab + discovery + owner add (history
+baselined, no replay), route_from addition, destination navigation,
+tab closure, window-designated target refusal, streaming isolation,
+stop race halting later routes, uncertain send + restart refusal,
+loop cap across routes, duplicate suppression, owner-draft
+preservation, remove_target, long Unicode reassembly with
+per-destination evidence, wrong-destination evidence borrowing,
+judgment destination follows route — plus actual-Z combined cases
+(3-conversation cycle, mid-session add over real transport,
+navigation/uncertain fail-closed).
+
+Exact-SHA combined validation (O worktree overlaid with Z `52e945c`,
+incl. `test_z_o_coordinator_capacity.py`): **625 passed, 1 skipped**
+(Chrome-presence), zero failures across O + hands + Z suites under
+real pytest. In-tree O suites: 173 passed / 9 skipped (Z-dependent
+cases skip honestly without the overlay). Final SHAs: O `core.py`
+`ba0c73d96549f96c51f9da5ff5163a57c8734f9e46a34f69952e703b9851567a`;
+Z `transport.py`
+`66d40deb54a0443ea1b1448225cb38e0e60b63bc0dd312f7fd9e41278e681f12`;
+Z `contract.py`
+`b9fdc5973deb430ccbed0a3a76931b018afdc54ddd6048317cf2fdd2cb78c897`
+(Z files unmodified). Coordination requests posted to Z (status-row
+durable ids, window/profile surfacing, discovery/release capabilities,
+owner-draft preservation in send) — all optional-when-present on the O
+side, no Z change required for current combined behavior. No merge,
+no live sends, no real browser control activated.

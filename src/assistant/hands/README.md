@@ -249,6 +249,28 @@ sends never depend on long-evidence shape. Optional future Z surfacing
 (extension popup) should carry only the same content-free status fields
 above.
 
+**Multi-conversation routes (generalized):** a session may designate
+2-16 conversations with explicit owner routes
+`(source_conversation_key, destination_conversation_key)` (at most one
+outgoing route per source; empty routes keep the legacy two-tab mutual
+route, and >2 conversations without explicit routes refuse to arm).
+Accessible tabs are never automatic participants: discovery
+(`discover_tabs`, content-free) never designates, and a tab joins only
+through the owner-explicit `add_target(target, route_to=..., route_from=...)`,
+which baselines its history without replay; `remove_target` disengages
+explicitly when the transport supports binding release. Durable
+identity is the immutable binding (`binding_id` + `page_instance_id`),
+never the tab number alone: status rows are revalidated before every
+dispatch (present binding/page/origin/window/profile fields must match
+the stored binding), optional owner-designated `window_id`/`profile_id`
+targets require exact binding confirmation, and tab closure/navigation
+fails closed. Completion evidence comes from transport row state (a
+streaming route waits without blocking independent routes; timeouts
+remain failure bounds only, never proof of completion). The judgment
+interface is unchanged in shape: `other_conversation_key` is the
+route's designated destination for that source, and the engine still
+cannot choose destinations or alter text.
+
 **Limitations:** the engine is synchronous trusted code — there is no safe
 preemption, only a post-return clock-delta timeout; an injected engine
 must not retain/log message text beyond its decision (not enforceable

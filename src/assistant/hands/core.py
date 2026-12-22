@@ -259,20 +259,45 @@ class SessionRules:
     expires_at: float = 0.0
     max_cost: int = 0
     allow_external_actions: bool = False
+    # Explicit owner routes: (source, destination) TabIdentity pairs, at
+    # most one outgoing route per source tab. Empty means the legacy
+    # two-tab mutual route (valid only when exactly two tabs are bound);
+    # with more tabs an explicit route per relaying source is required.
+    # Tabs without an outgoing route are destinations/observers only —
+    # their messages are never relayed anywhere by default.
+    routes: tuple[tuple[TabIdentity, TabIdentity], ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.session_id, str) or not self.session_id or type(self.tabs) is not tuple or len(self.tabs) != 2:
-            raise ValueError("a session must explicitly bind exactly two tabs")
+        if not isinstance(self.session_id, str) or not self.session_id or type(self.tabs) is not tuple or not 2 <= len(self.tabs) <= 16:
+            raise ValueError("a session must explicitly bind between two and sixteen tabs")
         if any(type(value) is not int for value in (self.max_messages, self.max_per_minute)):
             raise ValueError("limits must be integer values, not booleans or coerced numbers")
         if not (1 <= self.max_messages <= 10_000 and 1 <= self.max_per_minute <= 1_000):
             raise ValueError("session limits outside fixture bounds")
-        if any(not isinstance(tab, TabIdentity) for tab in self.tabs) or len(set(self.tabs)) != 2:
+        if any(not isinstance(tab, TabIdentity) for tab in self.tabs) or len(set(self.tabs)) != len(self.tabs):
             raise ValueError("invalid tab identities or duplicate tab identity")
+        if type(self.routes) is not tuple or any(
+                type(route) is not tuple or len(route) != 2
+                or any(type(tab) is not TabIdentity for tab in route)
+                or route[0] == route[1]
+                or route[0] not in self.tabs or route[1] not in self.tabs
+                for route in self.routes):
+            raise ValueError("routes must pair distinct bound tabs")
+        if len({route[0] for route in self.routes}) != len(self.routes):
+            raise ValueError("at most one outgoing route per source tab")
         if type(self.max_cost) is not int or self.max_cost != 0 or type(self.allow_external_actions) is not bool or self.allow_external_actions:
             raise ValueError("fixture relay cannot authorize cost or external actions")
         if type(self.expires_at) not in (int, float) or not math.isfinite(self.expires_at) or self.expires_at <= 0:
             raise ValueError("expiry must be a finite positive timestamp")
+
+    def route_for(self, tab: TabIdentity) -> TabIdentity | None:
+        """Explicit owner route destination for a source tab, or None."""
+        for source, destination in self.routes:
+            if source == tab:
+                return destination
+        if not self.routes and len(self.tabs) == 2:
+            return next(other for other in self.tabs if other != tab)
+        return None
 
 
 @dataclass(frozen=True)
@@ -450,7 +475,14 @@ class Coordinator:
                 return self._pause(PauseReason.LOOP_LIMIT)
         else:
             self._last_source, self._turns = observation.tab, 1
-        destination = next(tab for tab in self.rules.tabs if tab != observation.tab)
+        destination = self.rules.route_for(observation.tab)
+        if destination is None:
+            if self.rules.routes:
+                # Designated participant without an outgoing owner route:
+                # observed for loop/duplicate bookkeeping, never relayed.
+                self._record("no-route")
+                return Outcome("ignored")
+            return self._pause(PauseReason.DESTINATION)
         proposal_id = secrets.token_hex(16)
         relay = Relay(observation.tab, destination, observation.text, proposal_id, observation.message_id)
         self.proposals[proposal_id] = relay
@@ -474,8 +506,8 @@ class Coordinator:
             return False
         if relay.source == relay.destination or relay.proposal_id in self.sent or relay.proposal_id in self.uncertain:
             return False
-        expected = next(tab for tab in self.rules.tabs if tab != relay.source)
-        if relay.destination != expected:
+        expected = self.rules.route_for(relay.source)
+        if expected is None or relay.destination != expected:
             return False
         self.sent.add(relay.proposal_id)  # burn before the adapter is called
         self.claimed[relay.proposal_id] = relay
@@ -598,6 +630,27 @@ class ScopedRelayTransport(Protocol):
       coordinator derives its expected receipt count from that same
       function where importable, else the exactly-equivalent
       fixed-size count, and requires an exact match.
+    Multi-conversation operation (generalized coordinator): a session
+    may designate 2..16 conversations with explicit owner routes
+    (source -> destination conversation keys, at most one outgoing
+    route per source). ``designate`` is per-tab and may be called again
+    mid-session only through the coordinator's owner-explicit
+    ``add_target``. Optional transport capabilities, used only when
+    callable and never assumed: ``list_tabs(session_id)`` /
+    ``discover_tabs(session_id)`` for content-free tab enumeration
+    (discovery never designates), and ``release_binding(binding)`` /
+    ``close_tab(binding)`` for owner-explicit participant removal.
+    Durable identity is the immutable binding (binding_id plus
+    page_instance_id); tab_id is only a lookup hint. Status ``bindings``
+    rows should carry binding_id/page_instance_id (and origin and
+    window_id/profile_id when the transport knows them) so the
+    coordinator can revalidate the intended destination before every
+    dispatch — rows missing those fields are accepted only in the
+    legacy shape, and any present-but-mismatched field fails closed.
+    Window/profile-designated targets require the binding to confirm
+    window_id/profile_id exactly at designation. Tab closure or
+    navigation surfaces as a status/binding mismatch and pauses the
+    session; it is never silently re-bound by tab number.
     - Enforcement: ``send`` itself consults the same registered
       evidence and refuses portions without verified continuation.
       Transports without a query method (the shipped Z transport today)
@@ -619,9 +672,21 @@ class ScopedRelayTransport(Protocol):
 
 @dataclass(frozen=True)
 class ConversationTarget:
+    """One owner-designated conversation. ``window_id``/``profile_id``
+    are optional designated-window/profile identities: when the owner
+    specifies them the transport binding must confirm them exactly
+    (a transport that cannot surface them fails closed at designation);
+    tab_id alone is never treated as durable identity."""
     tab_id: int
     origin: str
     conversation_key: str
+    window_id: str | None = None
+    profile_id: str | None = None
+
+    def __post_init__(self):
+        for value, name in ((self.window_id, "window_id"), (self.profile_id, "profile_id")):
+            if value is not None and (type(value) is not str or not value or len(value) > 256):
+                raise ValueError(f"target {name} must be a bounded nonempty string when given")
 
 
 @dataclass(frozen=True)
@@ -1007,10 +1072,38 @@ class OwnerScopedRelay:
     transport_mode = "injected-protocol-fixture"
 
     def __init__(self, transport: ScopedRelayTransport, session_id: str,
-                 bindings: tuple, policy: RelayPolicy, clock):
+                 bindings: tuple, policy: RelayPolicy, clock, routes=None):
+        # routes: optional mapping/sequence of (source_index,
+        # destination_index) explicit owner routes. Default preserves the
+        # legacy two-tab mutual route; with >2 bindings routes are
+        # required (no implicit mesh, no route-free relaying source).
+        if type(bindings) is not tuple or not 2 <= len(bindings) <= 16:
+            raise ValueError("between two and sixteen scoped bindings are required")
+        if (len({b.binding_id for b in bindings}) != len(bindings)
+                or len({b.tab_id for b in bindings}) != len(bindings)
+                or len({b.conversation_key for b in bindings}) != len(bindings)):
+            raise ValueError("bindings must have distinct durable identities")
+        if routes is None:
+            if len(bindings) != 2:
+                raise ValueError("explicit routes are required for more than two conversations")
+            routes = ((0, 1), (1, 0))
+        route_map: dict[int, int] = {}
+        for pair in routes:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("route must be a (source, destination) index pair")
+            source_index, destination_index = pair
+            if (type(source_index) is not int or type(destination_index) is not int
+                    or not 0 <= source_index < len(bindings)
+                    or not 0 <= destination_index < len(bindings)
+                    or source_index == destination_index or source_index in route_map):
+                raise ValueError("invalid or duplicate-source route")
+            route_map[source_index] = destination_index
+        if not route_map:
+            raise ValueError("at least one explicit route is required")
         self.transport = transport
         self.session_id = session_id
         self.bindings = bindings
+        self.routes = route_map
         self.policy = policy
         self.clock = clock
         self.judgment_engine_available = policy.judgment_engine is not None
@@ -1032,17 +1125,26 @@ class OwnerScopedRelay:
         self.started_at = clock()
         self.expires_at = min(b.expires_at for b in bindings)
         tabs = tuple(TabIdentity(str(b.tab_id), b.binding_id) for b in bindings)
+        tab_routes = tuple((tabs[src], tabs[dst]) for src, dst in sorted(route_map.items()))
         rules = SessionRules(session_id, tabs, policy.max_messages,
-                             policy.max_per_minute, self.expires_at)
+                             policy.max_per_minute, self.expires_at, routes=tab_routes)
         self.core = Coordinator.start(rules, owner_armed=True, now=self.started_at)
-        self.cursors = [0, 0]
+        self.cursors = [0] * len(bindings)
         self.active = True
         self.status_reason = "armed"
 
     @classmethod
     def start(cls, transport: ScopedRelayTransport, session_id: str,
-              targets: tuple[ConversationTarget, ConversationTarget],
-              policy: RelayPolicy, *, owner_armed: bool, clock=time.time) -> "OwnerScopedRelay":
+              targets: tuple[ConversationTarget, ...],
+              policy: RelayPolicy, *, owner_armed: bool, clock=time.time,
+              routes: tuple[tuple[str, str], ...] = ()) -> "OwnerScopedRelay":
+        # routes: explicit owner routes as (source_conversation_key,
+        # destination_conversation_key) pairs, at most one outgoing
+        # route per source. Empty preserves the legacy two-tab mutual
+        # route; with >2 targets explicit routes are REQUIRED — every
+        # accessible/designated tab is never an automatic participant.
+        # Routing can only be set here (owner setup) or via add_target;
+        # page content can never create routes.
         if owner_armed is not True:
             raise PermissionError("explicit fixture arming requires literal True")
         if (type(session_id) is not str or not session_id or len(session_id) > 128
@@ -1076,17 +1178,20 @@ class OwnerScopedRelay:
             raise PermissionError("cannot establish initial session state") from exc
         if not isinstance(initial_status, dict) or initial_status.get("state") != "UNBOUND":
             raise PermissionError("session is not unbound; explicit fresh-session setup is required")
-        if type(targets) is not tuple or len(targets) != 2:
-            raise ValueError("exactly two explicitly designated conversation targets are required")
-        if targets[0].tab_id == targets[1].tab_id or targets[0].conversation_key == targets[1].conversation_key:
-            raise ValueError("two distinct tabs and conversations are required")
+        if type(targets) is not tuple or any(type(t) is not ConversationTarget for t in targets) \
+                or not 2 <= len(targets) <= 16:
+            raise ValueError("between two and sixteen explicitly designated conversation targets are required")
+        if (len({t.tab_id for t in targets}) != len(targets)
+                or len({t.conversation_key for t in targets}) != len(targets)):
+            raise ValueError("distinct tabs and conversations are required")
+        route_pairs = cls._validate_route_keys(routes, targets)
         if any(rule.source_conversation_key not in {t.conversation_key for t in targets}
                for rule in policy.owner_rules):
-            raise ValueError("owner rule references a conversation outside the designated pair")
+            raise ValueError("owner rule references a conversation outside the designated targets")
         if policy.owner_instructions is not None and any(
                 clause.source_conversation_key not in {t.conversation_key for t in targets}
                 for clause in policy.owner_instructions.clauses):
-            raise ValueError("instruction clause references a conversation outside the designated pair")
+            raise ValueError("instruction clause references a conversation outside the designated targets")
         now = clock()
         if type(now) not in (int, float) or not math.isfinite(now):
             raise ValueError("invalid session clock")
@@ -1110,6 +1215,10 @@ class OwnerScopedRelay:
                     or binding.session_id != session_id or binding.tab_id != target.tab_id
                     or binding.origin != target.origin
                     or binding.conversation_key != target.conversation_key
+                    or (target.window_id is not None
+                        and getattr(binding, "window_id", None) != target.window_id)
+                    or (target.profile_id is not None
+                        and getattr(binding, "profile_id", None) != target.profile_id)
                     or not isinstance(binding.binding_id, str) or not binding.binding_id
                     or type(binding.expires_at) not in (int, float)
                     or not math.isfinite(binding.expires_at) or binding.expires_at <= now
@@ -1117,52 +1226,47 @@ class OwnerScopedRelay:
                 transport.stop(session_id, "binding_invalid")
                 raise PermissionError("transport did not confirm exact scoped binding")
             bindings.append(binding)
-        if bindings[0].binding_id == bindings[1].binding_id:
+        if len({b.binding_id for b in bindings}) != len(bindings):
             transport.stop(session_id, "binding_collision")
             raise PermissionError("transport returned duplicate binding identities")
         try:
-            relay = cls(transport, session_id, tuple(bindings), policy, clock)
+            relay = cls(transport, session_id, tuple(bindings), policy, clock,
+                        routes=route_pairs)
         except Exception as exc:
             transport.stop(session_id, "session_initialization_failed")
             raise PermissionError("cannot safely initialize session") from exc
         if not relay._transport_state_ready():
             relay.stop("transport_not_armed")
-            raise PermissionError("transport status does not confirm both immutable bindings")
+            raise PermissionError("transport status does not confirm all immutable bindings")
         # Baseline existing conversation history. Never replay old messages.
         for index, binding in enumerate(relay.bindings):
-            cursor = 0
-            for _ in range(policy.max_read_pages):
-                try:
-                    page = transport.read(binding, after_node_id=cursor)
-                except Exception as exc:
-                    relay.stop("bootstrap_read_outcome_unknown")
-                    raise PermissionError("cannot establish baseline read state") from exc
-                if getattr(page, "ok", False) is not True:
-                    relay.stop("bootstrap_read_failed")
-                    raise PermissionError("cannot establish a complete read baseline")
-                messages = getattr(page, "messages", None)
-                next_cursor = getattr(page, "next_cursor", None)
-                if not isinstance(messages, tuple) or type(next_cursor) is not int or next_cursor < cursor:
-                    relay.stop("bootstrap_schema_invalid")
-                    raise PermissionError("invalid transport read contract")
-                prior_id = cursor
-                for row in messages:
-                    if (not relay._valid_row(row, allow_incomplete=False)
-                            or row["node_id"] <= prior_id):
-                        relay.stop("bootstrap_metadata_unverified")
-                        raise PermissionError("read adapter lacks verified complete message metadata")
-                    prior_id = row["node_id"]
-                if messages and next_cursor != prior_id:
-                    relay.stop("bootstrap_cursor_invalid")
-                    raise PermissionError("read cursor does not match last stable message ID")
-                cursor = next_cursor
-                if not messages:
-                    break
-            else:
-                relay.stop("bootstrap_page_cap")
-                raise PermissionError("history baseline exceeded bounded pagination")
-            relay.cursors[index] = cursor
+            relay.cursors[index] = relay._baseline(binding)
         return relay
+
+    @staticmethod
+    def _validate_route_keys(routes, targets) -> tuple[tuple[int, int], ...]:
+        """Validate explicit owner routes given as conversation-key pairs
+        against the designated targets; return index pairs."""
+        if type(routes) is not tuple:
+            raise ValueError("routes must be a tuple of conversation-key pairs")
+        keys = [t.conversation_key for t in targets]
+        if not routes:
+            if len(targets) == 2:
+                return ((0, 1), (1, 0))
+            raise ValueError("explicit routes are required for more than two conversations")
+        seen_sources: set[str] = set()
+        pairs = []
+        for pair in routes:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("route must be a (source, destination) conversation-key pair")
+            source_key, destination_key = pair
+            if (type(source_key) is not str or type(destination_key) is not str
+                    or source_key not in keys or destination_key not in keys
+                    or source_key == destination_key or source_key in seen_sources):
+                raise ValueError("route references undesignated/self/duplicate-source conversations")
+            seen_sources.add(source_key)
+            pairs.append((keys.index(source_key), keys.index(destination_key)))
+        return tuple(pairs)
 
     def stop(self, reason: str = "owner_stop") -> None:
         if self.active:
@@ -1207,7 +1311,197 @@ class OwnerScopedRelay:
                                      if self.policy.owner_instructions else None),
             "owner_instructions_sha256": (self.policy.owner_instructions.digest
                                           if self.policy.owner_instructions else None),
+            "binding_count": len(self.bindings),
+            "route_count": len(self.routes),
         }
+
+    def _baseline(self, binding) -> int:
+        """Page one binding's existing history to its stable cursor.
+
+        Never replays old messages. Any failure stops the whole session
+        (fail closed) and raises PermissionError.
+        """
+        cursor = 0
+        for _ in range(self.policy.max_read_pages):
+            try:
+                page = self.transport.read(binding, after_node_id=cursor)
+            except Exception as exc:
+                self.stop("bootstrap_read_outcome_unknown")
+                raise PermissionError("cannot establish baseline read state") from exc
+            if getattr(page, "ok", False) is not True:
+                self.stop("bootstrap_read_failed")
+                raise PermissionError("cannot establish a complete read baseline")
+            messages = getattr(page, "messages", None)
+            next_cursor = getattr(page, "next_cursor", None)
+            if not isinstance(messages, tuple) or type(next_cursor) is not int or next_cursor < cursor:
+                self.stop("bootstrap_schema_invalid")
+                raise PermissionError("invalid transport read contract")
+            prior_id = cursor
+            for row in messages:
+                if (not self._valid_row(row, allow_incomplete=False)
+                        or row["node_id"] <= prior_id):
+                    self.stop("bootstrap_metadata_unverified")
+                    raise PermissionError("read adapter lacks verified complete message metadata")
+                prior_id = row["node_id"]
+            if messages and next_cursor != prior_id:
+                self.stop("bootstrap_cursor_invalid")
+                raise PermissionError("read cursor does not match last stable message ID")
+            cursor = next_cursor
+            if not messages:
+                break
+        else:
+            self.stop("bootstrap_page_cap")
+            raise PermissionError("history baseline exceeded bounded pagination")
+        return cursor
+
+    def _rebuild_rules(self) -> None:
+        """Re-derive core SessionRules from current bindings/routes."""
+        self.expires_at = min(b.expires_at for b in self.bindings)
+        tabs = tuple(TabIdentity(str(b.tab_id), b.binding_id) for b in self.bindings)
+        tab_routes = tuple((tabs[src], tabs[dst])
+                             for src, dst in sorted(self.routes.items()))
+        self.core.rules = SessionRules(
+            self.session_id, tabs, self.policy.max_messages,
+            self.policy.max_per_minute, self.expires_at, routes=tab_routes)
+
+    def discover_tabs(self) -> list[dict]:
+        """Content-free enumeration of accessible tabs, if the transport
+        supports discovery. Discovery NEVER designates: a discovered
+        tab becomes a participant only via an explicit owner
+        ``add_target`` call. Raises PermissionError when unsupported."""
+        fn = getattr(self.transport, "list_tabs", None) or getattr(self.transport, "discover_tabs", None)
+        if not callable(fn):
+            raise PermissionError("transport tab discovery is unavailable")
+        try:
+            raw = fn(self.session_id)
+        except Exception as exc:
+            raise PermissionError("transport tab discovery failed") from exc
+        if type(raw) not in (list, tuple):
+            raise PermissionError("transport tab discovery malformed")
+        found = []
+        for entry in raw:
+            def field(name, _entry=entry):
+                return _entry.get(name) if isinstance(_entry, dict) else getattr(_entry, name, None)
+            tab_id = field("tab_id")
+            if type(tab_id) is not int or tab_id < 0:
+                raise PermissionError("transport tab discovery malformed")
+            found.append({"tab_id": tab_id,
+                          "origin": field("origin") if type(field("origin")) is str else None,
+                          "conversation_key": field("conversation_key")
+                          if type(field("conversation_key")) is str else None})
+        return found
+
+    def add_target(self, target: ConversationTarget, *, route_to: str | None = None,
+                   route_from: str | None = None) -> int:
+        """Owner-explicitly add one conversation participant mid-session.
+
+        ``route_to`` names an existing destination conversation for the
+        NEW tab's outgoing route; ``route_from`` names an existing
+        source conversation that will newly route TO the new tab (its
+        source must not already have a route). At least one is required.
+        The new tab's history is baselined (never replayed); every
+        failure stops the session fail-closed. Returns the new index.
+        """
+        if not self.active:
+            raise PermissionError("session is not active")
+        if type(target) is not ConversationTarget:
+            raise ValueError("target must be a ConversationTarget")
+        if (type(target.tab_id) is not int or target.tab_id < 0
+                or type(target.origin) is not str or not target.origin
+                or type(target.conversation_key) is not str or not target.conversation_key):
+            raise ValueError("target identity must be explicit and well-formed")
+        if route_to is None and route_from is None:
+            raise ValueError("an added tab needs an explicit route (route_to and/or route_from)")
+        keys = [b.conversation_key for b in self.bindings]
+        if target.tab_id in {b.tab_id for b in self.bindings} \
+                or target.conversation_key in keys:
+            raise ValueError("tab or conversation already designated")
+        if len(self.bindings) >= 16:
+            raise ValueError("participant limit reached")
+        new_index = len(self.bindings)
+        new_routes = dict(self.routes)
+        if route_to is not None:
+            if route_to not in keys:
+                raise ValueError("route_to references an undesignated conversation")
+            new_routes[new_index] = keys.index(route_to)
+        if route_from is not None:
+            if route_from not in keys:
+                raise ValueError("route_from references an undesignated conversation")
+            source_index = keys.index(route_from)
+            if source_index in new_routes:
+                raise ValueError("route source already has an outgoing route")
+            new_routes[source_index] = new_index
+        now = self.clock()
+        if type(now) not in (int, float) or not math.isfinite(now):
+            self.stop("invalid_clock")
+            raise PermissionError("invalid session clock")
+        try:
+            outcome = self.transport.designate(
+                self.session_id, target.tab_id, expected_origin=target.origin,
+                expected_conversation_key=target.conversation_key,
+                ttl_seconds=self.policy.ttl_seconds)
+        except Exception as exc:
+            self.stop("add_designation_outcome_unknown")
+            raise PermissionError("transport designation outcome is unknown") from exc
+        binding = getattr(outcome, "binding", None)
+        if (getattr(outcome, "ok", False) is not True or binding is None
+                or binding.session_id != self.session_id or binding.tab_id != target.tab_id
+                or binding.origin != target.origin
+                or binding.conversation_key != target.conversation_key
+                or (target.window_id is not None
+                    and getattr(binding, "window_id", None) != target.window_id)
+                or (target.profile_id is not None
+                    and getattr(binding, "profile_id", None) != target.profile_id)
+                or not isinstance(binding.binding_id, str) or not binding.binding_id
+                or binding.binding_id in {b.binding_id for b in self.bindings}
+                or type(binding.expires_at) not in (int, float)
+                or not math.isfinite(binding.expires_at) or binding.expires_at <= now
+                or binding.expires_at > now + self.policy.ttl_seconds + 1):
+            self.stop("add_binding_invalid")
+            raise PermissionError("transport did not confirm exact scoped binding")
+        cursor = self._baseline(binding)
+        self.bindings = self.bindings + (binding,)
+        self.cursors.append(cursor)
+        self.routes = new_routes
+        self._rebuild_rules()
+        if not self._transport_state_ready():
+            self.stop("transport_not_armed")
+            raise PermissionError("transport status does not confirm all immutable bindings")
+        return new_index
+
+    def remove_target(self, conversation_key: str, *, reason: str = "owner_removed") -> None:
+        """Owner-explicitly disengage one participant.
+
+        Requires transport release support (``release_binding`` or
+        ``close_tab`` callable taking the binding); without it this
+        refuses and leaves the session untouched — stop the session
+        instead. Routes touching the removed tab are dropped; sources
+        that routed to it become route-less (observed, never relayed).
+        """
+        keys = [b.conversation_key for b in self.bindings]
+        if type(conversation_key) is not str or conversation_key not in keys:
+            raise ValueError("conversation is not a designated participant")
+        if len(self.bindings) <= 2:
+            raise ValueError("cannot remove below two participants; stop the session instead")
+        index = keys.index(conversation_key)
+        release = getattr(self.transport, "release_binding", None) \
+            or getattr(self.transport, "close_tab", None)
+        if not callable(release):
+            raise PermissionError("transport binding release is unavailable; stop the session instead")
+        try:
+            release(self.bindings[index])
+        except Exception as exc:
+            self.stop("release_outcome_unknown")
+            raise PermissionError("transport release outcome is unknown") from exc
+        self.bindings = tuple(b for i, b in enumerate(self.bindings) if i != index)
+        self.cursors.pop(index)
+        remap = {old: new for new, old in enumerate(i for i in range(len(keys)) if i != index)}
+        self.routes = {remap[src]: remap[dst] for src, dst in self.routes.items()
+                       if src in remap and dst in remap}
+        self._rebuild_rules()
+        if not self._transport_state_ready():
+            self.stop("transport_not_armed")
+            raise PermissionError("transport status does not confirm remaining bindings")
 
     def _valid_row(self, row, *, allow_incomplete: bool) -> bool:
         if not isinstance(row, dict):
@@ -1241,12 +1535,36 @@ class OwnerScopedRelay:
         if (not isinstance(status, dict) or status.get("session_id") != self.session_id
                 or status.get("state") != "ARMED"):
             return False
-        if status.get("binding_count") != 2:
+        if status.get("binding_count") != len(self.bindings):
             return False
+        rows = [row for row in status.get("bindings", ()) if isinstance(row, dict)]
         expected = {(b.tab_id, b.conversation_key) for b in self.bindings}
-        actual = {(row.get("tab_id"), row.get("conversation_key"))
-                  for row in status.get("bindings", ()) if isinstance(row, dict)}
-        return actual == expected
+        actual = {(row.get("tab_id"), row.get("conversation_key")) for row in rows}
+        if actual != expected or len(rows) != len(self.bindings):
+            return False
+        # Durable-identity revalidation: tab_id alone is not identity.
+        # When the transport surfaces binding_id / page_instance_id /
+        # origin / window_id / profile_id in status rows, each must
+        # match the trusted stored binding exactly (tab closed,
+        # navigated, or re-designated under a new binding = mismatch).
+        by_tab = {}
+        for row in rows:
+            if row.get("tab_id") in by_tab:
+                return False
+            by_tab[row.get("tab_id")] = row
+        for binding in self.bindings:
+            row = by_tab.get(binding.tab_id)
+            if row is None:
+                return False
+            for key, expected_value in (
+                    ("binding_id", binding.binding_id),
+                    ("page_instance_id", getattr(binding, "page_instance_id", None)),
+                    ("origin", binding.origin),
+                    ("window_id", getattr(binding, "window_id", None)),
+                    ("profile_id", getattr(binding, "profile_id", None))):
+                if expected_value is not None and key in row and row[key] != expected_value:
+                    return False
+        return True
 
     # Shared long-message evidence interface (see ScopedRelayTransport):
     # per-destination-binding query when available, transport enforcement
@@ -1419,7 +1737,7 @@ class OwnerScopedRelay:
             context = JudgmentContext(
                 session_id=self.session_id,
                 source_conversation_key=self.bindings[source_index].conversation_key,
-                other_conversation_key=self.bindings[1 - source_index].conversation_key,
+                other_conversation_key=self.bindings[self.routes[source_index]].conversation_key,
                 message_id=relay.source_message_id,
                 text_sha256=hashlib.sha256(relay.text.encode("utf-8")).hexdigest(),
                 text=relay.text,
@@ -1488,7 +1806,12 @@ class OwnerScopedRelay:
             self.stop("transport_not_armed")
             return RelayTick("paused", detail="transport_not_armed")
         processed = 0
+        any_waiting = False
         for source_index, binding in enumerate(self.bindings):
+            waiting = False
+            if not self.active:
+                # Stop raced another route's dispatch in this same tick.
+                return RelayTick("stopped", processed, self.status_reason)
             cursor = self.cursors[source_index]
             for _ in range(self.policy.max_read_pages):
                 try:
@@ -1525,10 +1848,15 @@ class OwnerScopedRelay:
                         self.stop("unknown_completion_state")
                         return RelayTick("paused", processed, "unknown_completion_state")
                     if row["completion_state"] == "streaming":
-                        # Keep cursor before this row so the next read can observe
-                        # its completed version; never dispatch partial content.
+                        # Keep cursor before this row so the next read can
+                        # observe its completed version; never dispatch
+                        # partial content. Completion evidence comes from
+                        # the transport row itself (no fixed delay); other
+                        # independent routes still process this tick.
                         self.cursors[source_index] = cursor
-                        return RelayTick("waiting", processed, "source_streaming")
+                        waiting = True
+                        any_waiting = True
+                        break
                     observation_now = self.clock()
                     if (type(observation_now) not in (int, float) or not math.isfinite(observation_now)
                             or observation_now < self.core.last_clock):
@@ -1566,7 +1894,10 @@ class OwnerScopedRelay:
                     # the transport's own enforcement of that registry).
                     # Over-capacity text is never truncated; portions
                     # require owner consent + verified continuation.
-                    destination_index = 1 - source_index
+                    destination_index = self.routes.get(source_index)
+                    if destination_index is None:
+                        self.stop("route_missing")
+                        return RelayTick("paused", processed, "route_missing")
                     multi_portion, evidence_detail, effective_capacity, evidence_queried = self._long_evidence_decision(
                         destination_index, len(relay.text))
                     if evidence_detail is not None:
@@ -1640,9 +1971,13 @@ class OwnerScopedRelay:
                     if receipt.status != "sent":
                         self.stop("confirmation_rejected")
                         return RelayTick("paused", processed, "confirmation_rejected")
+                if waiting:
+                    break
                 # A short page may still be followed by more rows; request next page
                 # until empty, but all cursors advance only over validated rows.
             else:
                 self.stop("read_page_cap")
                 return RelayTick("paused", processed, "read_page_cap")
+        if any_waiting and not processed:
+            return RelayTick("waiting", processed, "source_streaming")
         return RelayTick("processed" if processed else "idle", processed)

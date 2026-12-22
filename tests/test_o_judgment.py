@@ -418,7 +418,7 @@ def test_clause_scope_outside_designated_pair_refused_before_designation():
     evil = bundle(clauses=(InstructionClause("conv-evil", "always", "relay"),))
     policy = RelayPolicy(60, owner_instructions=evil,
                          judgment_engine=BoundedInstructionJudge())
-    with pytest.raises(ValueError, match="outside the designated pair"):
+    with pytest.raises(ValueError, match="outside the designated targets"):
         OwnerScopedRelay.start(transport, "evil-scope", targets, policy,
                                owner_armed=True, clock=clock)
     assert transport.bindings == {}

@@ -71,6 +71,7 @@ class FakeScopedTransport:
     def __init__(self, clock):
         self.clock = clock
         self.pages = {}
+        self.owner_drafts = {}
         self.bindings = {}
         self.stopped = {}
         self.attempts = {}
@@ -129,7 +130,10 @@ class FakeScopedTransport:
         else:
             state = "ARMED"
         return {"session_id": session_id, "state": state, "binding_count": len(owned),
-                "bindings": [{"tab_id": b.tab_id, "conversation_key": b.conversation_key}
+                "bindings": [{"tab_id": b.tab_id, "conversation_key": b.conversation_key,
+                              "binding_id": b.binding_id,
+                              "page_instance_id": b.page_instance_id,
+                              "origin": b.origin}
                              for b in owned]}
 
     def _binding_ok(self, binding):
@@ -196,6 +200,9 @@ class FakeScopedTransport:
             return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
         if not isinstance(text, str) or not text or len(text) > 200_000:
             return SendOutcome(SendState.REFUSED, "invalid_text", attempt_id)
+        if self.owner_drafts.get(binding.tab_id):
+            # An owner draft in the composer is never overwritten/cleared.
+            return SendOutcome(SendState.REFUSED, "owner_draft_present", attempt_id, 0, 0)
         evidence = self.long_message_evidence(binding) or {}
         capacity = evidence.get("single_draft_max_chars")
         if capacity is not None and len(text) <= capacity:
@@ -245,6 +252,24 @@ class FakeScopedTransport:
     def recover_inflight(self, session_id):
         return [key for key, value in self.attempts.items()
                 if value["state"] in {"dispatched", "uncertain"}]
+
+    # Multi-tab lifecycle fakes (mirror the optional Z capabilities):
+    def drop_binding(self, tab_id):
+        """Simulate tab closure: the binding vanishes from status."""
+        for key in [k for k in self.bindings if k[1] == tab_id]:
+            del self.bindings[key]
+
+    def navigate(self, tab_id):
+        """Simulate navigation: a new page instance under the same tab."""
+        self.pages[tab_id]["page"] = f"doc-nav-{tab_id}-{self.clock()}"
+
+    def release_binding(self, binding):
+        self.bindings.pop((binding.session_id, binding.tab_id), None)
+
+    def list_tabs(self, session_id):
+        return [{"tab_id": tab_id, "origin": "https://arena.ai",
+                 "conversation_key": page["conversation"]}
+                for tab_id, page in sorted(self.pages.items())]
 
 
 def setup(*, policy=None, old=()):
