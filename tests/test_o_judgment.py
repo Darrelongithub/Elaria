@@ -546,8 +546,47 @@ def test_malformed_long_evidence_refuses_long_sends():
     reg = transport.register_long_message_evidence(
         app.bindings[1], single_draft_capacity_chars=8000)
     assert reg["ok"] is True
-    transport.long_evidence[app.bindings[1].binding_id][
-        "single_draft_capacity_chars"] = "8000"
+    # Hostile/malformed query output: capacity smuggled as a string.
+    transport.long_message_evidence = lambda binding: {
+        "binding_id": binding.binding_id,
+        "single_draft_max_chars": "8000",
+        "continuation_verified": True,
+        "expires_at": binding.expires_at,
+        "session_stopped": False,
+    }
+    transport.append(11, role="assistant", text="Build " + "x" * 5000)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "long_evidence_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
+def test_short_relay_unaffected_by_evidence_query_shape():
+    # Ordinary short replies must never pause on long-evidence problems.
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(engine=judge)
+
+    def malformed_query(binding):
+        return {"unexpected": "shape"}
+
+    transport.long_message_evidence = malformed_query
+    transport.append(11, role="assistant", text="Build passed")
+    assert app.poll_once().status == "processed"
+    assert [item[3] for item in transport.sent_portions] == ["Build passed"]
+
+
+def test_stopped_evidence_refuses_long_send():
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    transport.long_message_evidence = lambda binding: {
+        "binding_id": binding.binding_id,
+        "single_draft_max_chars": 8000,
+        "continuation_verified": True,
+        "expires_at": binding.expires_at,
+        "session_stopped": True,
+    }
     transport.append(11, role="assistant", text="Build " + "x" * 5000)
     tick = app.poll_once()
     assert (tick.status, tick.detail) == ("paused", "long_evidence_unverified")

@@ -237,3 +237,40 @@ exposing a public `long_message_evidence(binding)` getter would let
 the coordinator query-first against the real transport too (currently
 enforcement+receipt). No semantic engine/authenticated setup or real
 browser is implemented; limitation retained, PR stays open.
+
+## Review round 3 — joint getter shape against Z `e6d35b7`
+
+Z's final transport now exposes `long_message_evidence(binding)`
+returning `{binding_id, single_draft_max_chars, continuation_verified,
+expires_at, session_stopped}` (fail-closed defaults when absent/stale/
+stopped). O's round-2 validation required superset fields and rejected
+every call, pausing even short relays. Fixed jointly on the O side:
+
+- Validation now matches the joint shape and checks identity against
+  O's trusted stored binding: `binding_id` and `expires_at` must match
+  the exact destination binding O obtained from `designate()`, expiry
+  must be in the future, `session_stopped` must be a literal `False`,
+  capacity (`single_draft_max_chars`, with the legacy alias accepted
+  only when consistent) must be `None` or a bounded int, and
+  `continuation_verified` a literal bool. Optional
+  session/tab/conversation fields are validated when present.
+- Short single-portion sends (≤2000 chars) never consult long evidence,
+  so evidence-shape problems cannot pause ordinary relays
+  (`test_short_relay_unaffected_by_evidence_query_shape`).
+- Stopped-evidence and malformed-evidence long sends refuse pre-send
+  with zero attempts; wrong-binding/stale cases from round 2 retained.
+- The obsolete "getter does not exist" assertion in the combined
+  refusal test was removed (manager's remaining failure in their
+  diagnostic). The coordinator reads no global transport attributes;
+  Z's global override isolation remains Z-side on #230.
+
+Exact-SHA combined validation (O worktree overlaid with Z `e6d35b7`):
+**557 passed, 1 skipped** (Chrome-presence), zero failures across
+O + hands + Z link/transport/survey suites. Final SHAs: O `core.py`
+`1f179c82ca935814e6c2d93b5400c5522b4ed836430f42a0bff03c4461935927`;
+Z `transport.py`
+`08f3da3ae1d80a511f71fc43070e433d9717c6966928150452c8997660810d85`;
+Z `contract.py`
+`be8287ec3b1e7f70d6e0817c8b1e5a1d65b435d516a5a75c9dea49ddc9771819`
+(Z files unmodified). Semantic engine/authenticated owner setup and
+real Arena remain missing; limitation retained, PR stays open.

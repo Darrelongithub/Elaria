@@ -233,10 +233,12 @@ interface in `ScopedRelayTransport`'s docstring: per-binding registration
 (Z `register_long_message_evidence`, fingerprint-bound, dies with
 expiry/stop), coordinator query+validation when the transport exposes
 `long_message_evidence(binding)`, transport enforcement inside `send()`,
-and one-draft `parts_total==1` receipt evidence. The shipped Z transport
-(Z `aa169b6`) registers and enforces but exposes no query getter yet, so
-the coordinator decides via enforcement + receipt for it, and queries
-first for transports that expose the getter. Optional future Z surfacing
+and one-draft `parts_total==1` receipt evidence. Z (`e6d35b7`) now
+exposes the query getter (`binding_id`, `single_draft_max_chars`,
+`continuation_verified`, `expires_at`, `session_stopped`); the
+coordinator validates it against its trusted stored binding and queries
+first, with transport enforcement as the backstop. Short single-portion
+sends never depend on long-evidence shape. Optional future Z surfacing
 (extension popup) should carry only the same content-free status fields
 above.
 

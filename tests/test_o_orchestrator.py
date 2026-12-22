@@ -163,10 +163,23 @@ class FakeScopedTransport:
         return {"ok": True, "reason": "ok"}
 
     def long_message_evidence(self, binding):
+        # Joint Z (aa169b6+) getter shape; fail-closed defaults when the
+        # entry is absent, fingerprint/expired, or the session stopped.
+        stopped = binding.session_id in self.stopped
         entry = self.long_evidence.get(getattr(binding, "binding_id", None))
-        if entry is None or entry["expires_at"] != binding.expires_at:
-            return None
-        return dict(entry)
+        if (entry is None or stopped or entry["expires_at"] != binding.expires_at
+                or self.clock() >= entry["expires_at"]):
+            entry = None
+        capacity = entry["single_draft_capacity_chars"] if entry else None
+        return {
+            "binding_id": binding.binding_id,
+            "single_draft_max_chars": capacity if (
+                type(capacity) is int and 1 <= capacity <= 200_000) else None,
+            "continuation_verified": bool(
+                entry is not None and entry["continuation_verified"] is True),
+            "expires_at": binding.expires_at,
+            "session_stopped": stopped,
+        }
 
     def read(self, binding, after_node_id=0):
         if self.fail_read or not self._binding_ok(binding):
@@ -183,8 +196,8 @@ class FakeScopedTransport:
             return SendOutcome(SendState.REFUSED, "duplicate_attempt", attempt_id)
         if not isinstance(text, str) or not text or len(text) > 200_000:
             return SendOutcome(SendState.REFUSED, "invalid_text", attempt_id)
-        evidence = self.long_message_evidence(binding)
-        capacity = evidence["single_draft_capacity_chars"] if evidence else None
+        evidence = self.long_message_evidence(binding) or {}
+        capacity = evidence.get("single_draft_max_chars")
         if capacity is not None and len(text) <= capacity:
             chunks = (text,)
         else:
@@ -192,7 +205,7 @@ class FakeScopedTransport:
         if len(chunks) > 1 and not portion_consent:
             return SendOutcome(SendState.REFUSED, "portion_consent_required", attempt_id,
                                len(chunks), 0)
-        if len(chunks) > 1 and not (evidence and evidence["continuation_verified"] is True):
+        if len(chunks) > 1 and evidence.get("continuation_verified") is not True:
             return SendOutcome(SendState.REFUSED, "continuation_unverified", attempt_id,
                                len(chunks), 0)
         self.attempts[attempt_id] = {"text": text, "state": "dispatched"}
@@ -596,7 +609,6 @@ def test_combined_z_transport_refuses_long_message_without_verified_continuation
     # transport enforces its registry (Z >= aa169b6) and where it has no
     # evidence interface at all (coordinator refuses pre-send).
     _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
-    assert not callable(getattr(transport, "long_message_evidence", None))
     text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
     page_a.seed("assistant", text)
     tick = app.poll_once()

@@ -581,13 +581,16 @@ class ScopedRelayTransport(Protocol):
       (the shipped Z transport implements this; fingerprint-bound, dies
       with binding expiry/session stop). The coordinator never registers
       evidence itself and never passes evidence kwargs to ``send``.
-    - Query: ``long_message_evidence(binding) -> dict | None`` returns
-      the validated evidence for that binding (``binding_id``,
-      ``session_id``, ``tab_id``, ``conversation_key``,
-      ``single_draft_capacity_chars``, ``continuation_verified``,
-      ``expires_at``). When a transport exposes it, the coordinator
-      queries the DESTINATION binding, validates identity/expiry/stop,
-      and decides one-draft vs verified-continuation from that evidence.
+    - Query: ``long_message_evidence(binding) -> dict`` returns the
+      validated evidence for that binding in the joint Z shape
+      (``binding_id``, ``single_draft_max_chars``,
+      ``continuation_verified``, ``expires_at``, ``session_stopped``;
+      fail-closed defaults when absent/stale/stopped). The coordinator
+      validates it against its trusted stored binding (binding_id and
+      expiry must match exactly; optional session/tab/conversation
+      fields must match when present) and decides one-draft vs
+      verified-continuation from that same evidence. Global transport
+      attributes/overrides are never read as evidence.
     - Enforcement: ``send`` itself consults the same registered
       evidence and refuses portions without verified continuation.
       Transports without a query method (the shipped Z transport today)
@@ -1255,6 +1258,10 @@ class OwnerScopedRelay:
         verifies the receipt instead.
         """
         binding = self.bindings[destination_index]
+        if text_len <= self._PORTION_CHARS:
+            # One portion needs no long-message evidence; never let an
+            # evidence-shape problem block ordinary short relays.
+            return False, None
         query = getattr(self.transport, "long_message_evidence", None)
         if callable(query):
             try:
@@ -1266,23 +1273,42 @@ class OwnerScopedRelay:
             capacity = None
             continuation = False
             if evidence is not None:
+                # Joint Z shape (aa169b6+): binding_id,
+                # single_draft_max_chars, continuation_verified,
+                # expires_at, session_stopped. Validate identity
+                # against O's trusted stored binding (the exact object
+                # designate() returned); optional identity fields are
+                # validated when present, never required beyond binding_id.
                 now = self.clock()
+                expires_at = evidence.get("expires_at")
                 if (evidence.get("binding_id") != getattr(binding, "binding_id", None)
-                        or evidence.get("session_id") != self.session_id
-                        or evidence.get("tab_id") != binding.tab_id
-                        or evidence.get("conversation_key") != binding.conversation_key
-                        or type(evidence.get("expires_at")) not in (int, float)
-                        or not math.isfinite(evidence.get("expires_at", 0))
-                        or evidence.get("expires_at", 0) <= now
-                        or evidence.get("expires_at", 0) != binding.expires_at):
+                        or type(expires_at) not in (int, float)
+                        or not math.isfinite(expires_at)
+                        or expires_at <= now
+                        or expires_at != binding.expires_at):
                     return None, "long_evidence_unverified"
-                capacity = evidence.get("single_draft_capacity_chars")
+                for key, expected in (("session_id", self.session_id),
+                                      ("tab_id", binding.tab_id),
+                                      ("conversation_key", binding.conversation_key)):
+                    if key in evidence and evidence[key] != expected:
+                        return None, "long_evidence_unverified"
+                stopped = evidence.get("session_stopped", False)
+                if type(stopped) is not bool or stopped:
+                    return None, "long_evidence_unverified"
+                if "single_draft_max_chars" in evidence and "single_draft_capacity_chars" in evidence:
+                    if evidence["single_draft_max_chars"] != evidence["single_draft_capacity_chars"]:
+                        return None, "long_evidence_unverified"
+                    capacity = evidence["single_draft_max_chars"]
+                elif "single_draft_max_chars" in evidence:
+                    capacity = evidence["single_draft_max_chars"]
+                else:
+                    capacity = evidence.get("single_draft_capacity_chars")
                 if capacity is not None and (
                         type(capacity) is not int or not 1 <= capacity <= 200_000):
                     return None, "long_evidence_unverified"
-                if type(evidence.get("continuation_verified")) is not bool:
+                continuation = evidence.get("continuation_verified", False)
+                if type(continuation) is not bool:
                     return None, "long_evidence_unverified"
-                continuation = evidence["continuation_verified"]
             effective = capacity if capacity is not None else self._PORTION_CHARS
             if text_len <= effective:
                 return False, None
