@@ -1249,19 +1249,21 @@ class OwnerScopedRelay:
     def _long_evidence_decision(self, destination_index: int, text_len: int):
         """Decide the send strategy for one destination binding.
 
-        Returns ``(portion_consent, detail)``: ``detail`` is None when a
-        send may proceed (``portion_consent`` True only for verified
-        multi-portion sends), else the pause detail and nothing is sent.
-        Query-path decisions use validated evidence bound to the exact
-        destination binding; enforcement-path transports decide inside
-        ``send`` from their registered evidence and the coordinator
-        verifies the receipt instead.
+        Returns ``(portion_consent, detail, effective_capacity, queried)``:
+        ``detail`` is None when a send may proceed (``portion_consent``
+        True only for verified multi-portion sends), else the pause
+        detail and nothing is sent. A KNOWN destination capacity is
+        enforced at every size — including below 2000 chars: text over
+        the verified capacity goes to ordered portions (each no larger
+        than ``min(2000, capacity)``, enforced by the transport and
+        receipt-checked here) only with owner consent and verified
+        continuation, never truncated. With no contrary evidence the
+        effective capacity is the shared 2000-char portion size, so
+        ordinary short relays are unaffected. Enforcement-path
+        transports (register but no query) decide inside ``send`` from
+        their registry and the coordinator verifies the receipt.
         """
         binding = self.bindings[destination_index]
-        if text_len <= self._PORTION_CHARS:
-            # One portion needs no long-message evidence; never let an
-            # evidence-shape problem block ordinary short relays.
-            return False, None
         query = getattr(self.transport, "long_message_evidence", None)
         if callable(query):
             try:
@@ -1269,16 +1271,20 @@ class OwnerScopedRelay:
             except Exception:
                 evidence = "invalid"
             if evidence is not None and type(evidence) is not dict:
-                return None, "long_evidence_unverified"
+                return None, "long_evidence_unverified", self._PORTION_CHARS, True
             capacity = None
             continuation = False
-            if evidence is not None:
-                # Joint Z shape (aa169b6+): binding_id,
-                # single_draft_max_chars, continuation_verified,
-                # expires_at, session_stopped. Validate identity
-                # against O's trusted stored binding (the exact object
-                # designate() returned); optional identity fields are
-                # validated when present, never required beyond binding_id.
+            # Only evidence-bearing dicts get full validation; an absent
+            # or shape-less result means no contrary evidence (short
+            # relays flow, long sends still need verified continuation).
+            bearing = evidence is not None and any(
+                key in evidence for key in (
+                    "single_draft_max_chars", "single_draft_capacity_chars",
+                    "continuation_verified", "session_stopped"))
+            if bearing:
+                # Joint Z shape: identity from the trusted stored binding
+                # (binding_id + expires_at exact), capacity under either
+                # coordinated key name, literal-bool flags only.
                 now = self.clock()
                 expires_at = evidence.get("expires_at")
                 if (evidence.get("binding_id") != getattr(binding, "binding_id", None)
@@ -1286,18 +1292,18 @@ class OwnerScopedRelay:
                         or not math.isfinite(expires_at)
                         or expires_at <= now
                         or expires_at != binding.expires_at):
-                    return None, "long_evidence_unverified"
+                    return None, "long_evidence_unverified", self._PORTION_CHARS, True
                 for key, expected in (("session_id", self.session_id),
                                       ("tab_id", binding.tab_id),
                                       ("conversation_key", binding.conversation_key)):
                     if key in evidence and evidence[key] != expected:
-                        return None, "long_evidence_unverified"
+                        return None, "long_evidence_unverified", self._PORTION_CHARS, True
                 stopped = evidence.get("session_stopped", False)
                 if type(stopped) is not bool or stopped:
-                    return None, "long_evidence_unverified"
+                    return None, "long_evidence_unverified", self._PORTION_CHARS, True
                 if "single_draft_max_chars" in evidence and "single_draft_capacity_chars" in evidence:
                     if evidence["single_draft_max_chars"] != evidence["single_draft_capacity_chars"]:
-                        return None, "long_evidence_unverified"
+                        return None, "long_evidence_unverified", self._PORTION_CHARS, True
                     capacity = evidence["single_draft_max_chars"]
                 elif "single_draft_max_chars" in evidence:
                     capacity = evidence["single_draft_max_chars"]
@@ -1305,28 +1311,28 @@ class OwnerScopedRelay:
                     capacity = evidence.get("single_draft_capacity_chars")
                 if capacity is not None and (
                         type(capacity) is not int or not 1 <= capacity <= 200_000):
-                    return None, "long_evidence_unverified"
+                    return None, "long_evidence_unverified", self._PORTION_CHARS, True
                 continuation = evidence.get("continuation_verified", False)
                 if type(continuation) is not bool:
-                    return None, "long_evidence_unverified"
+                    return None, "long_evidence_unverified", self._PORTION_CHARS, True
             effective = capacity if capacity is not None else self._PORTION_CHARS
             if text_len <= effective:
-                return False, None
+                return False, None, effective, True
             if not self.policy.allow_continuations:
-                return None, "continuation_protocol_missing"
+                return None, "continuation_protocol_missing", effective, True
             if continuation:
-                return True, None
-            return None, "continuation_unverified"
+                return True, None, effective, True
+            return None, "continuation_unverified", effective, True
         if text_len <= self._PORTION_CHARS:
-            return False, None
+            return False, None, self._PORTION_CHARS, False
         if not self.policy.allow_continuations:
-            return None, "continuation_protocol_missing"
+            return None, "continuation_protocol_missing", self._PORTION_CHARS, False
         if callable(getattr(self.transport, "register_long_message_evidence", None)):
             # Enforcement path: the transport consults its per-binding
             # registry inside send() and refuses unverified portions
             # pre-dispatch; the receipt checks below verify the outcome.
-            return True, None
-        return None, "continuation_unverified"
+            return True, None, self._PORTION_CHARS, False
+        return None, "continuation_unverified", self._PORTION_CHARS, False
 
     def _exact_owner_action(self, source_index: int, text: str) -> str | None:
         """Exact owner rules only; input text is compared as opaque bytes."""
@@ -1528,7 +1534,7 @@ class OwnerScopedRelay:
                     # Over-capacity text is never truncated; portions
                     # require owner consent + verified continuation.
                     destination_index = 1 - source_index
-                    multi_portion, evidence_detail = self._long_evidence_decision(
+                    multi_portion, evidence_detail, effective_capacity, evidence_queried = self._long_evidence_decision(
                         destination_index, len(relay.text))
                     if evidence_detail is not None:
                         self.stop(evidence_detail)
@@ -1583,6 +1589,15 @@ class OwnerScopedRelay:
                         self.core.fail_claim(relay)
                         self.stop("single_draft_evidence_invalid")
                         return RelayTick("paused", processed, "single_draft_evidence_invalid")
+                    portion_cap = min(self._PORTION_CHARS, effective_capacity)
+                    expected_parts = -(-len(relay.text) // portion_cap)
+                    if multi_portion and total != expected_parts and not (
+                            total == 1 and not evidence_queried):
+                        # Portion evidence mismatch: pieces were not split
+                        # at the verified per-send limit.
+                        self.core.fail_claim(relay)
+                        self.stop("portion_evidence_invalid")
+                        return RelayTick("paused", processed, "portion_evidence_invalid")
                     confirmed_at = self.clock()
                     if (type(confirmed_at) not in (int, float) or not math.isfinite(confirmed_at)
                             or confirmed_at >= self.expires_at or not self._transport_state_ready()):

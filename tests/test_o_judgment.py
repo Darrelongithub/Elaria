@@ -665,6 +665,90 @@ def test_oversized_source_message_id_holds_instead_of_crashing_poll():
     assert judge.contexts == [] and not transport.sent_portions
 
 
+def _cap_world(*, capacity=1000, continuation=False, dest=1):
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    if capacity is not None or continuation:
+        reg = transport.register_long_message_evidence(
+            app.bindings[dest], single_draft_capacity_chars=capacity,
+            continuation_verified=continuation)
+        assert reg["ok"] is True
+    return transport, app
+
+
+@pytest.mark.parametrize("length,continuation,expected", [
+    (1000, False, "processed"),       # exactly at verified capacity: one draft
+    (1001, False, "paused"),          # over capacity, no verified continuation
+    (1500, False, "paused"),          # manager repro: must not dispatch over cap
+    (1500, True, "processed"),        # verified continuation: ordered portions
+    (2000, True, "processed"),
+    (2001, True, "processed"),
+])
+def test_known_small_capacity_boundaries(length, continuation, expected):
+    transport, app = _cap_world(capacity=1000, continuation=continuation)
+    text = "x" * length
+    transport.append(11, role="assistant", text=text)
+    tick = app.poll_once()
+    assert tick.status == expected
+    if expected == "paused":
+        assert tick.detail == "continuation_unverified"
+        assert not transport.sent_portions and len(transport.attempts) == 0
+    else:
+        chunks = [item[3] for item in transport.sent_portions]
+        assert "".join(chunks) == text
+        assert all(len(chunk) <= 1000 for chunk in chunks)
+        if length <= 1000:
+            assert len(chunks) == 1
+
+
+def test_small_capacity_unicode_portions_exact():
+    transport, app = _cap_world(capacity=1000, continuation=True)
+    text = "\U0001F680" * 600 + "x" * 900  # 1500 code points, astral-safe slices
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    chunks = [item[3] for item in transport.sent_portions]
+    assert [len(chunk) for chunk in chunks] == [1000, 500]
+    assert "".join(chunks) == text
+
+
+def test_capacity_is_per_destination_not_global():
+    transport, app = _cap_world(capacity=1000, continuation=False, dest=1)
+    # A -> B over B's known 1000 capacity without continuation: refused.
+    transport.append(11, role="assistant", text="x" * 1500)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+    # Fresh session: B -> A. A's binding has no registered capacity, so
+    # the shared 2000 default applies and 1500 is one draft to A only.
+    transport, app = _cap_world(capacity=None, continuation=False)
+    transport.append(22, role="assistant", text="y" * 1500)
+    assert app.poll_once().status == "processed"
+    assert [item[3] for item in transport.sent_portions] == ["y" * 1500]
+    assert transport.pages[11]["messages"][-1]["text"] == "y" * 1500
+
+
+def test_stop_blocks_before_any_over_capacity_click():
+    transport, app = _cap_world(capacity=1000, continuation=True)
+    transport.append(11, role="assistant", text="x" * 1500)
+    app.stop("owner_stop")
+    assert app.poll_once().status == "stopped"
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
+def test_uncertain_portion_never_retries_over_small_capacity():
+    transport, app = _cap_world(capacity=1000, continuation=True)
+    transport.fail_send = 2
+    transport.append(11, role="assistant", text="x" * 1500)
+    assert app.poll_once().status == "paused"
+    assert len(transport.attempts) == 1
+    assert app.poll_once().status == "stopped"
+    assert len(transport.attempts) == 1
+
+
 def test_z_transport_judgment_integration():
     policy = RelayPolicy(ttl_seconds=600, default_action="hold",
                          owner_instructions=bundle(BUILD_CLAUSES[:1]),

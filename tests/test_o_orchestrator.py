@@ -201,7 +201,9 @@ class FakeScopedTransport:
         if capacity is not None and len(text) <= capacity:
             chunks = (text,)
         else:
-            chunks = tuple(text[i:i + 2000] for i in range(0, len(text), 2000))
+            # Known capacity below 2000 bounds every portion too.
+            cap = min(2000, capacity) if capacity is not None else 2000
+            chunks = tuple(text[i:i + cap] for i in range(0, len(text), cap))
         if len(chunks) > 1 and not portion_consent:
             return SendOutcome(SendState.REFUSED, "portion_consent_required", attempt_id,
                                len(chunks), 0)
@@ -658,6 +660,78 @@ def test_combined_z_transport_evidence_on_wrong_binding_blocked():
     tick = app.poll_once()
     assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
     assert page_b.click_count == 0
+
+
+def _z_register(transport, binding, **kw):
+    register = getattr(transport, "register_long_message_evidence", None)
+    if not callable(register):
+        pytest.skip("Z per-binding long-evidence registration not in this tree")
+    reg = register(binding, **kw)
+    assert reg["ok"] is True
+    return reg
+
+
+def test_combined_z_transport_small_capacity_boundaries():
+    # Known destination capacity 1000 enforced below the 2000 portion size.
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000)
+    page_a.seed("assistant", "x" * 1000)
+    assert app.poll_once().status == "processed"
+    assert page_b.click_count == 1
+    assert [m["text"] for m in page_b.messages if m["speaker"] == "owner"] == ["x" * 1000]
+
+    for length in (1001, 1500):
+        _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+        _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000)
+        page_a.seed("assistant", "x" * length)
+        tick = app.poll_once()
+        assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+        assert page_b.click_count == 0
+
+
+def test_combined_z_transport_small_capacity_verified_portions_unicode():
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    text = "\U0001F680" * 600 + "雪" * 900  # 1500 code points
+    page_a.seed("assistant", text)
+    assert app.poll_once().status == "processed"
+    chunks = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
+    assert [len(chunk) for chunk in chunks] == [1000, 500]
+    assert "".join(chunks) == text
+    assert page_b.click_count == 2
+
+
+def test_combined_z_transport_small_capacity_wrong_binding_blocked():
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[0], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    # Over the shared 2000 default: destination (bindings[1]) has no
+    # evidence, and the SOURCE binding's evidence authorizes nothing.
+    page_a.seed("assistant", "x" * 2500)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert page_b.click_count == 0
+
+
+def test_combined_z_transport_small_capacity_stop_and_uncertain():
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    app.stop("owner_stop")
+    page_a.seed("assistant", "x" * 1500)
+    assert app.poll_once().status == "stopped"
+    assert page_b.click_count == 0
+
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    page_b.drop_send = True
+    page_a.seed("assistant", "x" * 1500)
+    assert app.poll_once().status == "paused"
+    assert page_b.click_count == 1
+    assert app.poll_once().status == "stopped"
+    assert page_b.click_count == 1
 
 
 def test_combined_z_transport_executes_owner_relay_hold_and_stop_rules():

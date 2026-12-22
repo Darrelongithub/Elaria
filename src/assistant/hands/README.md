@@ -228,7 +228,12 @@ never message or instruction text.
 **Z coordination:** no Z wire change is needed. Judgment sits above the
 transport: it consumes only the canonical validated rows Z already emits,
 and `send` is called with the original text and the other designated
-binding after a relay decision. Long-message evidence follows the shared
+binding after a relay decision. A known destination capacity is enforced
+at every size — including below 2,000 chars: whole text over the verified
+capacity goes only to ordered portions no larger than
+`min(2000, capacity)` with owner consent + verified continuation, or
+refuses pre-send; receipts must prove the exact expected part count.
+Long-message evidence follows the shared
 interface in `ScopedRelayTransport`'s docstring: per-binding registration
 (Z `register_long_message_evidence`, fingerprint-bound, dies with
 expiry/stop), coordinator query+validation when the transport exposes

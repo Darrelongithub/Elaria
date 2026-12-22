@@ -274,3 +274,26 @@ Z `contract.py`
 `be8287ec3b1e7f70d6e0817c8b1e5a1d65b435d516a5a75c9dea49ddc9771819`
 (Z files unmodified). Semantic engine/authenticated owner setup and
 real Arena remain missing; limitation retained, PR stays open.
+
+## Review round 4 — verified capacity enforced below 2000 (joint O/Z)
+
+Manager repro at O `1ba8885` + Z `bb94f9b`: destination registered with
+`single_draft_capacity_chars=1000`, a 1500-char reply relayed in one
+1500-char click. O fix (this round): `_long_evidence_decision` consults
+destination evidence at every size. A known capacity — even below 2000 —
+is the effective limit: text within it is one draft; text over it requires
+owner continuation consent + verified continuation for that destination
+and is sent as ordered portions no larger than
+`min(2000, capacity)` (transport-enforced, receipt-verified against the
+exact expected part count `ceil(len / min(2000, capacity))`, with no
+single-draft exception on the query path). No contrary evidence preserves
+the shared 2000 default, so ordinary short relays are unaffected. Never
+truncated; no-evidence/no-continuation over-capacity refuses pre-send
+with zero attempts.
+
+Coverage: boundary matrix 1000/1001/1500/2000/2001 at capacity 1000,
+astral-Unicode exact reassembly at portion sizes [1000, 500], per-
+destination isolation (both directions), wrong-binding, Stop before any
+click, and uncertain-portion no-retry — on the O fake and over the actual
+Z `ScopedTabTransport`. The Z-side split-at-capacity enforcement lives on
+#230; combined results at the exact final SHAs are posted on PR #229.
