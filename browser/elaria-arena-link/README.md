@@ -179,7 +179,14 @@ alone never authorizes portions. A known capacity is enforced
 before EVERY dispatch, even below 2000 chars (e.g. a 1500-char
 text to a capacity-1000 binding refuses pre-click, or portions at
 ≤1000 chars with consent + verified continuation) — never
-truncated, never dispatched over the measured limit.
+truncated, never dispatched over the measured limit. Portions
+follow ONE deterministic plan, `portion_plan(text, capacity)` in
+`contract.py`: fixed-size ordered pieces at
+`min(capacity, 2000)` (or 2000 when capacity is unknown), count
+exactly `ceil(len/size)`; dispatch sends exactly that plan and
+reports `parts_total == len(plan)`, the same count the
+coordinator derives from the same function — frequent-newline
+texts can no longer desync plan and receipt.
 
 Scan honesty: a post-send readback scan is tainted
 (incomplete ⇒ UNCERTAIN, never CONFIRMED) by ANY uninspectable

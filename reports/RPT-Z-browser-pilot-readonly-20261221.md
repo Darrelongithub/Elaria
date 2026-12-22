@@ -348,3 +348,57 @@ short-circuit removed): Z combined capacity + O orchestrator 45/45
 ≤1000 chars each through the coordinator decision. Real pytest
 re-run at the exact SHAs requested. No merge, no live sends, no
 real Arena/Chrome/account contact; extension still not activated.
+
+## 10. Addendum — fifth review round: single deterministic portion plan (Z 86219ed + O 85490e8)
+
+Reviewer repro at O `85490e8` + Z `80bf828`: destination capacity
+1000, verified continuation, text `("x"*600+"\n")*3 + "y"*197`
+(2000 chars). Z's newline-preferring split CONFIRMED 3 pieces
+[601,601,798]; O's receipt expected ceil(2000/1000)=2 and paused
+`portion_evidence_invalid` AFTER successful dispatch, stopping
+the session. Fix: one deterministic pre-dispatch plan/receipt
+contract — no per-side splitter divergence.
+
+**Z change (`contract.py` + `transport.py`, Z-owned only):**
+`split_portions` is now fixed-size code-point slices (count ==
+ceil(len/cap) exactly; astral-safe; exact join). New exported
+`portion_plan(text, capacity)` is THE plan: known capacity
+covering the text → `[text]`; else fixed-size pieces at
+`portion_size(capacity) = min(capacity, 2000)` (unknown → 2000);
+invalid capacity raises. `send()` dispatches exactly
+`portion_plan(...)` in all paths (single-fit / known-capacity /
+unknown merged onto the plan; gates unchanged: >1 piece needs
+consent + verified continuation, refused pre-click otherwise) and
+reports `parts_total == len(plan)`. The mirror transport in
+`test_z_browser_transport.py` was aligned to the same fixed-size
+split. O's committed ceil formula at `85490e8` is now provably
+identical to len(plan) (property-tested in-tree over texts ×
+capacities incl. frequent newlines and astral), so no O change is
+required for agreement; O may equivalently call `portion_plan`
+directly (diagnostic below). Per-part proof is not weakened:
+receipts still require attempt identity, complete
+parts_confirmed == parts_total, exact expected count, and any
+uncertain/interrupted send stops without retry — an
+already-dispatched send is never inferred not to have occurred
+(the receipt pause, if it ever fires, is fail-safe, and with the
+shared plan it no longer fires on plan-conformant dispatch).
+
+Regressions: plan identity/count property over 7 texts × 6
+capacities (None/1/7/1000/2000/8000); reviewer exact case direct
+(2×1000 chunks, 2 clicks, exact) and combined through the actual
+coordinator (processed, receipt matches); frequent newlines
+direct + combined; extreme capacities 1 (["a","b"]) and 2000
+(2×2000) direct; capacity-1 reverse direction combined (B→A);
+no-continuation zero-click cases from round 4 unchanged.
+
+Verification at exact heads (O `85490e8` + Z `86219ed`, local
+runner, fakes only): O coordinator+orchestrator + Z combined
+capacity 100 passed (reviewer case strictly processed through the
+actual coordinator); O judgment/injection/typing/mouse/uinput 121
+passed (1 shim-only ordering artifact, passes in isolation); Z
+suites combined 151 passed / 1 skipped; standalone Z 162 passed /
+1 skipped; Node 26/26. Labeled diagnostic (throwaway O copy
+deriving expected_parts from the literal shared `portion_plan`
+import instead of ceil): combined capacity + orchestrator 52/52.
+Real pytest re-run at exact SHAs requested. No merge, no live
+sends, no real Arena/Chrome/account contact.
