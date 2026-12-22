@@ -100,27 +100,20 @@ class FakeAtspi:
         self.desktop = desktop
         self.registered: list[str] = []
         self.initialised = False
+        self.EventListener = NS(new=self._new_listener)
+
+    def _new_listener(self, callback):
+        def register(event_type):
+            self.registered.append(event_type)
+            return True
+
+        return NS(callback=callback, register=register)
 
     def init(self):
         self.initialised = True
 
     def get_desktop(self, index):
         return self.desktop
-
-    def Registry(self):
-        return self
-
-    def register_event(self, listener, event_type):
-        self.registered.append(event_type)
-
-    class EventListener:
-        @staticmethod
-        def new(callback):
-            class _Listener:
-                def handle_event(self, event):
-                    callback(event)
-
-            return _Listener()
 
 
 class FakeLoop:
@@ -193,12 +186,15 @@ def test_watch_subscribes_structural_events_only():
 
 def test_atspi_source_registers_exactly_the_structural_set():
     session, _ = _session()
-    source = obs.AtspiSource(FakeAtspi(desktop=None), session)
+    atspi = FakeAtspi(desktop=None)
+    source = obs.AtspiSource(atspi, session)
     source.start()
-    assert source._registry is not None
-    # One registration per structural event, no text event among them.
-    assert len(source._registry.registered) == len(obs.WATCH_ATSPI_EVENTS)
-    assert set(source._registry.registered) == set(obs.WATCH_ATSPI_EVENTS)
+    assert session.lost is None
+    # One registration per structural event, no text event among them, and
+    # every listener is kept alive.
+    assert len(atspi.registered) == len(obs.WATCH_ATSPI_EVENTS)
+    assert set(atspi.registered) == set(obs.WATCH_ATSPI_EVENTS)
+    assert len(source._subscriptions) == len(obs.WATCH_ATSPI_EVENTS)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +374,7 @@ def test_hypr_socket_events_map_to_window_deltas():
     clock = Clock()
     snapshot = lambda: {"0x1": _window("0x1")}
     session, lines = _session(clock=clock, snapshot=snapshot)
-    session.on_hypr_event("openwindow", "0x1,42,1,eDP-1,Files,Files")
+    session.on_hypr_event("openwindow", "0x1,1,Files,Files")
     session.on_hypr_event("windowtitle", "0x1,Files — Home")
     session.on_hypr_event("closewindow", "0x1")
     session.on_hypr_event("notanevent", "0x1")
@@ -390,13 +386,16 @@ def test_hypr_socket_events_map_to_window_deltas():
 def test_openwindow_without_snapshot_still_emits_identity():
     clock = Clock()
     session, lines = _session(clock=clock)
-    session.on_hypr_event("openwindow", "0x9,77,3,eDP-1,firefox,Firefox")
+    # socket2 payload (Hyprland 0.57): address,workspace,class,title
+    session.on_hypr_event("openwindow", "0x9,3,firefox,Mail, draft, 2")
     delta = _parse(lines)[0]
     assert delta["key"] == "0x9"
-    assert delta["pid"] == 77
     assert delta["app"] == "firefox"
+    assert delta["title"] == "Mail, draft, 2"  # commas stay in the title
     assert delta["workspace"] == 3
-    assert delta["output"] == "eDP-1"
+    # The event carries neither: they must not be filled from other fields.
+    assert delta["pid"] == 0
+    assert delta["output"] == ""
 
 
 # ---------------------------------------------------------------------------

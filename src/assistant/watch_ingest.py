@@ -8,6 +8,8 @@ stored — the tombstone type has no name field at all.
 Rules (design §6 + D1):
 - Role is read before any property. PASSWORD_TEXT short-circuits before
   get_name()/get_description()/get_text()/get_value() are ever called.
+- A role that identifies nothing is treated as a password field.
+- A row the child marked sensitive stays a tombstone.
 - SECRET name hits (any role) become tombstones; the name is dropped.
 - Names capped at 64 chars (tightening the one-shot helper's 256).
 - D1 geometry-only roles (label/static/paragraph/terminal/document) keep
@@ -38,6 +40,9 @@ MAX_NAME_LEN = 64
 # Normalised role names (casefolded, _/- → space, whitespace collapsed).
 _SENSITIVE_ROLES = frozenset({"password text"})
 
+# A role that identifies nothing: the node could be a password field.
+_UNKNOWN_ROLES = frozenset({"", "unknown", "invalid", "extended"})
+
 # D1: these roles are geometry-only — name is never stored.
 _GEOMETRY_ONLY_ROLES = frozenset(
     {"label", "static", "paragraph", "terminal", "document"}
@@ -47,9 +52,16 @@ Rect = tuple[float, float, float, float]
 
 
 def normalize_role(role: object) -> str:
-    """Canonical role key for policy checks."""
-    text = " ".join(str(role or "").casefold().replace("_", " ").replace("-", " ").split())
-    return text
+    """Canonical role key for policy checks; "" when there is no role name.
+
+    Accepts a role name or a binding enum member. ``str()`` of a PyGObject role
+    is its number, so the member's nick or name is used; a bare number is "".
+    """
+    if not isinstance(role, str):
+        role = getattr(role, "value_nick", None) or getattr(role, "name", None)
+    if not isinstance(role, str):
+        return ""
+    return " ".join(role.casefold().replace("_", " ").replace("-", " ").split())
 
 
 def is_sensitive_role(role: object) -> bool:
@@ -57,7 +69,9 @@ def is_sensitive_role(role: object) -> bool:
 
 
 def is_geometry_only_role(role: object) -> bool:
-    return normalize_role(role) in _GEOMETRY_ONLY_ROLES
+    """D1 roles. AT-SPI also has "document web", "document frame" and so on."""
+    key = normalize_role(role)
+    return key in _GEOMETRY_ONLY_ROLES or key.startswith("document ")
 
 
 def is_secret_text(text: object) -> bool:
@@ -160,7 +174,8 @@ def ingest_node(node, window_key: str, parent: int | None = None,
                 coord_type: str = "window") -> Node | Tombstone | None:
     """Ingest one node-like object. Role first; properties only if allowed.
 
-    - PASSWORD_TEXT → Tombstone (role + rect only; get_name never called).
+    - PASSWORD_TEXT or unidentifiable role → Tombstone (role + rect only;
+      get_name never called).
     - SECRET name hit → Tombstone (name dropped after the test).
     - Geometry-only role → Node(name=None).
     - Otherwise → Node(name=capped).
@@ -176,16 +191,18 @@ def ingest_node(node, window_key: str, parent: int | None = None,
         return None
     role = normalize_role(raw_role)
 
-    # 2. Sensitive role short-circuits BEFORE any name/description/text/value.
-    if role in _SENSITIVE_ROLES:
+    # 2. A sensitive or unidentifiable role short-circuits BEFORE any
+    # name/description/text/value.
+    if role in _SENSITIVE_ROLES or role in _UNKNOWN_ROLES:
         rect = _rect_from_node(node, coord_type)
         if rect is None:
             return None
+        role = role or "unknown"
         journal_log.log_event(
             "watch.ingest", level="info", verdict="tombstone",
-            detail=f"window={window_key} role=password text",
+            detail=f"window={window_key} role={role}",
         )
-        return Tombstone(window=window_key, parent=parent, role="password text", rect=rect)
+        return Tombstone(window=window_key, parent=parent, role=role, rect=rect)
 
     # 3. Non-sensitive: name may be read (capped, SECRET-screened).
     get_name = getattr(node, "get_name", None)
@@ -212,7 +229,7 @@ def ingest_node(node, window_key: str, parent: int | None = None,
         return None
 
     # D1: geometry-only text roles never store a name.
-    if role in _GEOMETRY_ONLY_ROLES:
+    if is_geometry_only_role(role):
         return Node(window=window_key, parent=parent, role=role, rect=rect, name=None)
 
     return Node(window=window_key, parent=parent, role=role, rect=rect,
@@ -240,12 +257,13 @@ def ingest_delta(delta: dict, window_key: str, parent: int | None = None) -> Nod
     if rect[2] <= 0 or rect[3] <= 0:  # type: ignore[operator]
         return None
 
-    if role in _SENSITIVE_ROLES:
+    if delta.get("sensitive") or role in _SENSITIVE_ROLES or role in _UNKNOWN_ROLES:
+        role = role or "unknown"
         journal_log.log_event(
             "watch.ingest", level="info", verdict="tombstone",
-            detail=f"window={window_key} role=password text",
+            detail=f"window={window_key} role={role}",
         )
-        return Tombstone(window=window_key, parent=parent, role="password text", rect=rect)  # type: ignore[arg-type]
+        return Tombstone(window=window_key, parent=parent, role=role, rect=rect)  # type: ignore[arg-type]
 
     raw_name = str(delta.get("name", "") or "")
     if is_secret_text(raw_name):
@@ -255,7 +273,7 @@ def ingest_delta(delta: dict, window_key: str, parent: int | None = None) -> Nod
         )
         return Tombstone(window=window_key, parent=parent, role=role, rect=rect)  # type: ignore[arg-type]
 
-    if role in _GEOMETRY_ONLY_ROLES:
+    if is_geometry_only_role(role):
         return Node(window=window_key, parent=parent, role=role, rect=rect, name=None)  # type: ignore[arg-type]
 
     return Node(window=window_key, parent=parent, role=role, rect=rect,
