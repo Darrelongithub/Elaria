@@ -8,6 +8,7 @@ the judge lets through and what it refuses. They cannot show how well a real mod
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 from test_o_orchestrator import Clock, FakeScopedTransport
 
+from assistant import owner_judge as owner_judge_module
 from assistant.hands.core import (
     ConversationTarget,
     InstructionClause,
@@ -28,7 +30,16 @@ from assistant.hands.core import (
     OwnerScopedRelay,
 )
 from assistant.ipc import IpcPrincipal
-from assistant.owner_judge import REASONS, JudgeSettings, OwnerJudge, owner_judgment_policy
+from assistant.owner_judge import (
+    MAX_MESSAGE_PARTS,
+    REASONS,
+    JudgeSettings,
+    OwnerJudge,
+    _head,
+    _split_message,
+    _tail,
+    owner_judgment_policy,
+)
 from assistant.provider_router import (
     MAX_MATERIAL_CHARS,
     AdapterFailure,
@@ -42,6 +53,9 @@ from assistant.safety import set_halt
 from assistant.store import Store
 
 RULES = "Relay progress reports and technical questions. Stop once the shop is finished."
+# A judged message longer than O's 2,000-character single-draft limit is sent in portions, which
+# needs O's own continuation authorization; the judge's part count is independent of it.
+CONTINUATIONS = {"allow_continuations": True, "continuation_protocol_id": "portion-continuation-v1"}
 OWNER = IpcPrincipal(pid=1, uid=os.getuid(), gid=os.getgid())
 ROUTES = (("conv-a", "conv-b"), ("conv-b", "conv-a"))
 ROW = {
@@ -99,10 +113,12 @@ class World:
             "timeout_seconds": 5.0} | settings))
         return self
 
-    def arm(self, *, rules=RULES, clauses=(), principal=OWNER, routes=ROUTES):
+    def arm(self, *, rules=RULES, clauses=(), principal=OWNER, routes=ROUTES,
+            allow_new_routes=False, **limits):
         self.rules = OwnerInstructions("shop", rules, clauses)
         policy = owner_judgment_policy(self.judge, self.rules, principal, routes,
-                                       ttl_seconds=600)
+                                       allow_new_routes=allow_new_routes,
+                                       ttl_seconds=600, **limits)
         self.engine = policy.judgment_engine
         self.clock = Clock()
         self.tabs = FakeScopedTransport(self.clock)
@@ -112,6 +128,14 @@ class World:
             self.tabs, "session-77", (ConversationTarget(11, "https://arena.ai", "conv-a"),
                                       ConversationTarget(22, "https://arena.ai", "conv-b")),
             policy, owner_armed=True, clock=self.clock)
+        return self
+
+    def allow_long_sends(self, capacity=8000):
+        """O's/Z's portion path: each binding is verified to take the whole draft in one go."""
+        for binding in self.relay.bindings:
+            registered = self.tabs.register_long_message_evidence(
+                binding, single_draft_capacity_chars=capacity, continuation_verified=True)
+            assert registered["ok"] is True
         return self
 
     def hear(self, text, tab=11):
@@ -136,8 +160,8 @@ def world(config, tmp_path):
     return World(config, tmp_path)
 
 
-def context(text, rules):
-    return JudgmentContext("s", "conv-a", "conv-b", "m", "0" * 64, text, rules)
+def context(text, rules, source="conv-a", other="conv-b"):
+    return JudgmentContext("s", source, other, "m", "0" * 64, text, rules)
 
 
 def slot(prompt, name):
@@ -369,9 +393,7 @@ def test_the_providers_own_daily_cap_still_applies(world):
     assert world.judge.last_reason == "judge_quota" and len(world.prompts) == 1
 
 
-def test_a_message_that_does_not_fit_is_held_and_never_cut(world, monkeypatch):
-    """Through the real HTTP adapter, with a fake connection, at the exact limit."""
-    bodies = []
+def fake_http(monkeypatch, bodies):
 
     class FakeClient:
         def __init__(self, **kwargs):
@@ -389,16 +411,150 @@ def test_a_message_that_does_not_fit_is_held_and_never_cut(world, monkeypatch):
             return SimpleNamespace(status_code=200, content=b"", headers={}, json=lambda: answer)
 
     monkeypatch.setattr("httpx.Client", FakeClient)
+    return bodies
+
+
+def test_a_message_at_the_single_call_limit_fills_it_exactly(world, monkeypatch):
+    """Through the real HTTP adapter, with a fake connection, at the exact limit."""
+    bodies = fake_http(monkeypatch, [])
     monkeypatch.setenv("ELARIA_GROQ_API_KEY", "fixture-only-not-used")
     world.build(adapters=[HttpMaterialAdapter("groq")]).arm()
     room = world.judge.message_room(world.rules)
+    assert world.judge.decide(context("a" * room, world.rules)).reason_code == "judge_relay"
+    assert len(bodies) == 1 and len(bodies[0]) == MAX_MATERIAL_CHARS
 
-    def judge(text):
-        return world.judge.decide(context(text, world.rules)).reason_code
 
-    assert judge("a\n" * (room // 3) + "b" * (room % 3)) == "judge_relay"
-    assert len(bodies[0]) == MAX_MATERIAL_CHARS
-    assert judge("a" * (room + 1)) == "judge_too_long" and len(bodies) == 1
+def test_a_long_message_is_judged_in_ordered_parts_that_rebuild_it(world, monkeypatch):
+    bodies = fake_http(monkeypatch, [])
+    monkeypatch.setenv("ELARIA_GROQ_API_KEY", "fixture-only-not-used")
+    world.build(adapters=[HttpMaterialAdapter("groq")]).arm(**CONTINUATIONS).allow_long_sends()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    parts = _split_message(text, world.judge.part_room(world.rules))
+    assert len(parts) == 3  # the whole text, not the first 4,000 characters
+
+    assert world.hear(text) == ("processed", "")
+    assert world.sent == [text]
+    assert len(bodies) == len(parts)
+    assert all(0 < len(body) <= MAX_MATERIAL_CHARS for body in bodies)
+    assert [slot(body, "MESSAGE") for body in bodies] == list(parts)
+    assert "".join(slot(body, "MESSAGE") for body in bodies) == text
+
+
+def test_parts_carry_the_neighbouring_text_as_context(world):
+    world.arm(**CONTINUATIONS).allow_long_sends()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    parts = _split_message(text, world.judge.part_room(world.rules))
+    world.hear(text)
+    first, second, last = world.prompts[0], world.prompts[1], world.prompts[-1]
+    assert "this is part 1" in first and "ordered parts" in first
+    assert "PREVIOUS_TAIL: " not in first and slot(first, "NEXT_HEAD") == _head(parts[1])
+    assert slot(second, "PREVIOUS_TAIL") == _tail(parts[0])
+    assert slot(second, "NEXT_HEAD") == _head(parts[2])
+    assert "NEXT_HEAD: " not in last and slot(last, "PREVIOUS_TAIL") == _tail(parts[-2])
+    assert len(_head(parts[1])) < 240  # quoted newlines cost two, so the cut is bounded exactly
+
+
+@pytest.mark.parametrize(("verdict", "outcome", "calls", "reason"), [
+    ("hold", ("paused", "judgment_hold"), 2, "judge_hold"),
+    ("stop", ("stopped", "judgment_stop"), 2, "judge_stop"),
+    ("raise", ("paused", "judgment_hold"), 2, "judge_failed"),
+    ("ambiguous", ("paused", "judgment_ambiguous"), 2, "judge_relay"),
+])
+def test_any_later_part_that_is_not_a_relay_holds_the_whole(world, verdict, outcome, calls,
+                                                            reason):
+    """A relay verdict for part 1 cannot carry the message: every part must relay."""
+    world.arm(**CONTINUATIONS)
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    answer = says("relay")
+    seen = []
+
+    def model(prompt):
+        seen.append(prompt)
+        if "this is part 2" not in prompt:
+            return answer(prompt)
+        if verdict == "raise":
+            raise AdapterFailure("HTTP 500")
+        if verdict == "ambiguous":
+            return json.dumps({"id": re.search(r"for id ([0-9a-f]{16})\.$", prompt).group(1),
+                               "action": "relay", "owner_input_required": False,
+                               "ambiguous": True})
+        return says(verdict)(prompt)
+
+    world.model = model
+    assert world.hear(text) == outcome
+    assert world.sent == [] and len(seen) == calls
+    if verdict != "ambiguous":
+        assert world.judge.last_reason == reason
+
+
+def test_a_secret_in_a_late_part_is_still_found_locally(world):
+    world.arm()
+    text = ("the cart totals are checked.\n" * 200) + "key: sk-proj-9aB3kLmN0pQrStUvWxYz12"
+    assert len(text) > world.judge.message_room(world.rules)
+    world.hear(text)
+    world.assert_held("judge_secret", calls=0)
+
+
+def test_parts_are_paid_for_up_front(world):
+    world.build(max_calls_per_day=2).arm()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    assert len(_split_message(text, world.judge.part_room(world.rules))) == 3
+    world.hear(text)
+    world.assert_held("judge_no_budget", calls=0)
+
+
+def test_a_message_beyond_the_part_ceiling_is_held(world):
+    world.arm()
+    text = "a" * (world.judge.max_judgeable_chars(world.rules) + 1)
+    world.hear(text)
+    world.assert_held("judge_too_long", calls=0)
+    assert world.judge.status(world.rules)["max_parts"] == MAX_MESSAGE_PARTS
+
+
+def test_a_message_that_is_all_quotes_is_held_not_cut(world):
+    """Room is measured in characters; quoting can spread a message past one call."""
+    world.arm(**CONTINUATIONS).allow_long_sends()
+    world.hear('"' * world.judge.message_room(world.rules))
+    world.assert_held("judge_too_long", calls=0)
+
+
+def test_a_long_message_over_its_whole_deadline_holds(world, monkeypatch):
+    class FakeTime:
+        def __init__(self, values):
+            self.values = iter(values)
+
+        def monotonic(self):
+            return next(self.values)
+
+    world.arm(**CONTINUATIONS).allow_long_sends()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    monkeypatch.setattr(owner_judge_module, "time", FakeTime([0.0, 0.0, 100.0]))
+    assert world.hear(text)[0] == "paused"
+    assert world.judge.last_reason == "judge_timeout" and world.sent == []
+    assert len(world.prompts) == 1  # the second part is never started
+
+
+def test_a_split_that_does_not_join_back_is_never_approved(world, monkeypatch):
+    """The invariant that would catch a future splitter bug: no rebuild, no relay."""
+    monkeypatch.setattr(owner_judge_module, "_split_message", lambda text, capacity: (text[:100],))
+    world.arm()
+    world.hear("".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140)))
+    world.assert_held("judge_partial", calls=0)
+    assert "judge_partial" in REASONS and len("judge_partial") <= 16
+
+
+@pytest.mark.parametrize("text", [
+    "a\n" * 2_000, "\"" * 1_500, "tab\there and \\ backslash " * 200,
+    "\u00e9\u00e8\u00ea " * 700, "\U0001f600" * 1_200, "mixed \"quote\" and\nline " * 300,
+])
+def test_the_splitter_is_lossless_and_bounded(world, text):
+    world.arm()
+    capacity = world.judge.part_room(world.rules)
+    parts = _split_message(text, capacity)
+    assert "".join(parts) == text and all(parts)
+    for part in parts:
+        prompt = owner_judge_module._prompt(RULES, part, "0" * 16)
+        assert len(prompt) <= MAX_MATERIAL_CHARS
 
 
 # -- routes: the owner's designated conversations, and nothing else -----------------------
@@ -449,6 +605,155 @@ def test_something_that_is_not_a_judgment_input_is_a_hold_not_a_crash(world):
     for wrong in (None, "text", object(), {}):
         decision = world.engine.decide(wrong)
         assert (decision.action, decision.reason_code) == ("hold", "judge_invalid")
+
+
+def test_the_owner_can_add_a_route_without_per_tab_approval(world):
+    """Armed for new tabs: the owner adds a destination and later messages are judged normally."""
+    world.arm(allow_new_routes=True)
+    new = (("conv-a", "conv-c"), ("conv-c", "conv-a"))
+    assert world.engine.extend_routes(OWNER, new) == new
+    assert world.engine.routes() == ROUTES + new
+    assert world.engine.decide(context("The cart is done.", world.rules,
+                                      "conv-a", "conv-c")).action == "relay"
+    assert len(world.prompts) == 1
+
+
+def test_a_new_route_needs_the_armed_permission_and_the_owner(world):
+    world.arm()
+    with pytest.raises(PermissionError, match="did not authorize"):
+        world.engine.extend_routes(OWNER, (("conv-a", "conv-c"),))
+    world.arm(allow_new_routes=True)
+    for bad in (None, {"uid": os.getuid()}, SimpleNamespace(pid=1, uid=os.getuid(), gid=0),
+                IpcPrincipal(pid=1, uid=os.getuid() + 1, gid=0)):
+        with pytest.raises(PermissionError, match="authenticated local owner"):
+            world.engine.extend_routes(bad, (("conv-a", "conv-c"),))
+    for bad in ((("conv-a", "conv-a"),), (), "conv-a", (("conv-a", "conv-c"),) * 2):
+        with pytest.raises(ValueError):
+            world.engine.extend_routes(OWNER, bad)
+    set_halt(world.runtime)
+    with pytest.raises(PermissionError, match="halted"):
+        world.engine.extend_routes(OWNER, (("conv-a", "conv-c"),))
+
+
+def test_a_session_can_hold_at_most_64_routes(world):
+    world.arm(allow_new_routes=True)
+    world.engine.extend_routes(OWNER, tuple((f"tab-{index}", "conv-b") for index in range(40)))
+    with pytest.raises(ValueError):
+        world.engine.extend_routes(OWNER, tuple((f"x-{index}", "conv-b") for index in range(70)))
+    with pytest.raises(PermissionError, match="at most 64"):
+        world.engine.extend_routes(OWNER, tuple((f"more-{index}", "conv-b") for index in range(30)))
+    assert len(world.engine.routes()) == 2 + 40
+
+
+def test_adding_a_route_twice_adds_nothing(world):
+    world.arm(allow_new_routes=True)
+    route = (("conv-a", "conv-c"),)
+    assert world.engine.extend_routes(OWNER, route) == route
+    assert world.engine.extend_routes(OWNER, route) == ()
+    assert world.engine.routes() == ROUTES + route
+
+
+def test_an_added_route_authorizes_only_that_direction(world):
+    world.arm(allow_new_routes=True)
+    world.engine.extend_routes(OWNER, (("conv-a", "conv-c"),))
+    assert world.engine.decide(context("The cart is done.", world.rules, "conv-c", "conv-a")).action == "hold"
+    assert world.engine.decide(context("The cart is done.", world.rules, "conv-a", "conv-d")).action == "hold"
+    assert world.prompts == []
+
+
+def test_a_route_change_is_logged_without_conversation_text(world, journal_stream):
+    world.arm(allow_new_routes=True)
+    world.engine.extend_routes(OWNER, (("conv-a", "conv-c"),))
+    log = journal_stream.getvalue()
+    assert "owner_judge.routes" in log and "conv-c" not in log and "conv-a" not in log
+
+
+def test_the_coordinator_may_add_a_route_it_authorized_at_arming(world):
+    """O's `_notify_engine_routes` capability: a tab that joined under the owner's arm-time
+    authorization is judged normally, and a refusal from here stops O's session."""
+    world.arm(allow_new_routes=True)
+    assert world.engine.add_route("conv-a", "conv-c") is True
+    assert world.engine.routes() == ROUTES + (("conv-a", "conv-c"),)
+    assert world.engine.decide(context("The cart is done.", world.rules,
+                                      "conv-a", "conv-c")).action == "relay"
+
+
+def test_the_coordinator_cannot_add_a_route_without_armed_authorization(world, journal_stream):
+    """Same shape as O's capability-less engine: the pair simply holds, loudly."""
+    world.arm()
+    assert world.engine.add_route("conv-a", "conv-c") is False
+    assert world.engine.routes() == ROUTES
+    assert "owner_judge.routes" in journal_stream.getvalue()
+    held = world.engine.decide(context("The cart is done.", world.rules, "conv-a", "conv-c"))
+    assert (held.action, held.reason_code) == ("hold", "judge_route")
+
+
+def test_an_added_route_is_validated_capped_and_idempotent(world):
+    world.arm(allow_new_routes=True)
+    assert world.engine.add_route("conv-a", "conv-c") is True
+    assert world.engine.add_route("conv-a", "conv-c") is False  # already designated
+    assert world.engine.routes() == ROUTES + (("conv-a", "conv-c"),)
+    for bad in (("conv-a", "conv-a"), ("", "conv-b"), (1, "conv-b"), ("conv-a", None)):
+        with pytest.raises(ValueError):
+            world.engine.add_route(*bad)
+    world.engine.extend_routes(OWNER, tuple((f"tab-{index}", "conv-b") for index in range(61)))
+    assert len(world.engine.routes()) == 64
+    with pytest.raises(PermissionError, match="at most 64"):
+        world.engine.add_route("conv-b", "tab-new")
+
+
+CYCLE = (("conv-a", "conv-b"), ("conv-b", "conv-c"), ("conv-c", "conv-a"))
+
+
+def multi_route_session(world, *, allow_new_routes):
+    """O's multi-conversation coordinator, when this tree has it, over the real judge."""
+    policy = owner_judgment_policy(
+        world.judge, OwnerInstructions("shop", RULES, ()), OWNER, CYCLE,
+        allow_new_routes=allow_new_routes, ttl_seconds=600, max_messages=50)
+    clock = Clock()
+    tabs = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c"), (44, "conv-d")):
+        tabs.add_page(tab_id, key)
+    targets = tuple(ConversationTarget(tab_id, "https://arena.ai", key)
+                    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")))
+    relay = OwnerScopedRelay.start(tabs, "multi", targets, policy, owner_armed=True,
+                                   clock=clock, routes=CYCLE)
+    return tabs, relay, policy.judgment_engine
+
+
+def delivered(tabs, tab_id):
+    return [row["text"] for row in tabs.pages[tab_id]["messages"] if row["speaker"] == "owner"]
+
+
+def test_a_new_tab_the_owner_authorized_is_judged_without_re_arming(world):
+    """Exact-head integration with O's multi-conversation coordinator (skipped until it lands)."""
+    if "routes" not in inspect.signature(OwnerScopedRelay.start).parameters:
+        pytest.skip("this tree has O's two-tab coordinator only; run the O overlay to exercise it")
+    world.build()
+    tabs, relay, engine = multi_route_session(world, allow_new_routes=True)
+    tabs.append(11, role="assistant", text="From a to b.")
+    assert relay.poll_once().status == "processed" and delivered(tabs, 22) == ["From a to b."]
+
+    assert relay.add_target(ConversationTarget(44, "https://arena.ai", "conv-d"),
+                            route_to="conv-a") == 3
+    assert ("conv-d", "conv-a") in engine.routes()
+    tabs.append(44, role="assistant", text="From the tab opened later.")
+    assert relay.poll_once().status == "processed"
+    assert delivered(tabs, 11) == ["From the tab opened later."]
+    assert len(world.prompts) == 2  # both messages judged; none approved by route alone
+
+
+def test_without_arm_time_authorization_a_new_tab_cannot_be_relayed(world):
+    """The judge declines the route, so O's new participant holds instead of being judged."""
+    if "routes" not in inspect.signature(OwnerScopedRelay.start).parameters:
+        pytest.skip("this tree has O's two-tab coordinator only; run the O overlay to exercise it")
+    world.build()
+    tabs, relay, engine = multi_route_session(world, allow_new_routes=False)
+    relay.add_target(ConversationTarget(44, "https://arena.ai", "conv-d"), route_to="conv-a")
+    assert ("conv-d", "conv-a") not in engine.routes()
+    tabs.append(44, role="assistant", text="From a tab the owner did not authorize here.")
+    assert relay.poll_once().status == "paused"
+    assert delivered(tabs, 11) == [] and world.prompts == []
 
 
 def test_a_clause_for_an_undesignated_conversation_cannot_arm(world):
@@ -556,5 +861,6 @@ def test_status_states_the_choices_and_the_reason(world):
     assert world.judge.status(world.rules) == {
         "provider": "groq", "model": "judge-model", "data_use_policy": "fixture policy",
         "max_message_chars": world.judge.message_room(world.rules), "max_calls_per_day": 50,
-        "calls_today": 0, "timeout_seconds": 5.0, "problem": None,
-        "last_reason": "claims_owner"}
+        "max_judgeable_chars": world.judge.max_judgeable_chars(world.rules),
+        "max_parts": MAX_MESSAGE_PARTS, "calls_today": 0, "timeout_seconds": 5.0,
+        "problem": None, "last_reason": "claims_owner"}
