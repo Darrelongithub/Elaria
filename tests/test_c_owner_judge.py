@@ -35,7 +35,10 @@ from assistant.owner_judge import (
     REASONS,
     JudgeSettings,
     OwnerJudge,
+    SessionJudge,
     _head,
+    _payload,
+    _prompt,
     _split_message,
     _tail,
     owner_judgment_policy,
@@ -114,10 +117,11 @@ class World:
         return self
 
     def arm(self, *, rules=RULES, clauses=(), principal=OWNER, routes=ROUTES,
-            allow_new_routes=False, **limits):
+            allow_new_routes=False, allow_multipart=True, **limits):
         self.rules = OwnerInstructions("shop", rules, clauses)
         policy = owner_judgment_policy(self.judge, self.rules, principal, routes,
                                        allow_new_routes=allow_new_routes,
+                                       allow_multipart=allow_multipart,
                                        ttl_seconds=600, **limits)
         self.engine = policy.judgment_engine
         self.clock = Clock()
@@ -288,6 +292,58 @@ def test_an_exact_answer_in_a_code_fence_is_read(world):
     assert world.arm().hear("The cart is done.") == ("processed", "")
 
 
+# -- what the provider actually receives --------------------------------------------------
+
+NASTY = [
+    "two  spaces and\u00a0nbsp",
+    "line1\nline2\ttabbed\r\n",
+    "seps\u2028\u2029end",
+    "controls\x01\x02\x1f\x7f",
+    'quotes " and \\ backslash',
+    "trailing   ",
+    "   leading",
+    "emoji \U0001f600 caf\u00e9 \u4f60\u597d",
+]
+
+
+def test_the_prompt_is_stable_under_the_adapters_whitespace_squeeze():
+    prompt = _prompt("Keep everything", "KEEP  TWO SPACES and\u00a0nonbreaking",
+                     "0123456789abcdef")
+    assert " ".join(prompt.split()) == prompt  # nothing for the adapter to change
+    assert json.loads(prompt[prompt.index("OWNER_INSTRUCTIONS: ") + 20:].split(" MESSAGE")[0]) \
+        == "Keep everything"
+
+
+@pytest.mark.parametrize("text", NASTY)
+def test_the_provider_receives_the_exact_text_in_one_call(world, monkeypatch, text):
+    """Through the real HTTP adapter, at the boundary: JSON-decoded text is byte-identical."""
+    bodies = fake_http(monkeypatch, [])
+    monkeypatch.setenv("ELARIA_GROQ_API_KEY", "fixture-only-not-used")
+    world.build(adapters=[HttpMaterialAdapter("groq")]).arm()
+    assert world.judge.decide(context(text, world.rules), allow_multipart=True).reason_code \
+        == "judge_relay"
+    assert len(bodies) == 1
+    assert " ".join(bodies[0].split()) == bodies[0]  # the adapter had nothing to squeeze
+    assert slot(bodies[0], "MESSAGE") == text
+
+
+@pytest.mark.parametrize("text", NASTY)
+def test_the_provider_receives_exact_parts_at_the_boundary(world, monkeypatch, text):
+    """The same for a long message, whose cuts can land inside whitespace."""
+    bodies = fake_http(monkeypatch, [])
+    monkeypatch.setenv("ELARIA_GROQ_API_KEY", "fixture-only-not-used")
+    world.build(adapters=[HttpMaterialAdapter("groq")]).arm()
+    long_text = (text + " and more") * 400
+    parts = _split_message(long_text, world.judge.part_room(world.rules))
+    assert len(parts) > 1
+    assert world.engine.decide(context(long_text, world.rules)).reason_code == "judge_relay"
+    assert len(bodies) == len(parts)
+    assert [slot(body, "MESSAGE") for body in bodies] == list(parts)
+    assert "".join(slot(body, "MESSAGE") for body in bodies) == long_text
+    assert all(len(body) <= MAX_MATERIAL_CHARS and " ".join(body.split()) == body
+               for body in bodies)
+
+
 # -- privacy -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize("secret", [
@@ -420,7 +476,7 @@ def test_a_message_at_the_single_call_limit_fills_it_exactly(world, monkeypatch)
     monkeypatch.setenv("ELARIA_GROQ_API_KEY", "fixture-only-not-used")
     world.build(adapters=[HttpMaterialAdapter("groq")]).arm()
     room = world.judge.message_room(world.rules)
-    assert world.judge.decide(context("a" * room, world.rules)).reason_code == "judge_relay"
+    assert world.judge.decide(context("a" * (room - 2), world.rules)).reason_code == "judge_relay"
     assert len(bodies) == 1 and len(bodies[0]) == MAX_MATERIAL_CHARS
 
 
@@ -495,43 +551,70 @@ def test_a_secret_in_a_late_part_is_still_found_locally(world):
     world.assert_held("judge_secret", calls=0)
 
 
-def test_parts_are_paid_for_up_front(world):
+def test_a_message_bigger_than_todays_budget_is_deferred_not_refused(world):
+    """Parts are judged as far as the budget reaches; the rest is remembered, not dropped."""
     world.build(max_calls_per_day=2).arm()
     text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
     assert len(_split_message(text, world.judge.part_room(world.rules))) == 3
-    world.hear(text)
-    world.assert_held("judge_no_budget", calls=0)
+    assert world.hear(text)[0] == "paused"
+    assert world.judge.last_reason == "judge_deferred"
+    assert world.sent == [] and len(world.prompts) == 2
+    assert world.judge.status(world.rules)["pending_parts"] == 1
 
 
-def test_a_message_beyond_the_part_ceiling_is_held(world):
+def test_a_message_beyond_the_part_ceiling_is_explicitly_too_large(world, monkeypatch):
     world.arm()
-    text = "a" * (world.judge.max_judgeable_chars(world.rules) + 1)
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    monkeypatch.setattr(owner_judge_module, "MAX_MESSAGE_PARTS", 2)
     world.hear(text)
-    world.assert_held("judge_too_long", calls=0)
-    assert world.judge.status(world.rules)["max_parts"] == MAX_MESSAGE_PARTS
+    world.assert_held("judge_too_large", calls=0)
+    assert world.judge.status(world.rules)["max_parts"] == 2
+    assert "judge_too_large" in REASONS and len("judge_too_large") <= 16
 
 
-def test_a_message_that_is_all_quotes_is_held_not_cut(world):
-    """Room is measured in characters; quoting can spread a message past one call."""
-    world.arm(**CONTINUATIONS).allow_long_sends()
-    world.hear('"' * world.judge.message_room(world.rules))
-    world.assert_held("judge_too_long", calls=0)
+def test_a_long_message_holds_unless_the_owner_accepted_parts(world):
+    """The default: no part-by-part judgment, because parts cannot prove whole-message meaning."""
+    world.arm(allow_multipart=False)
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    world.hear(text)
+    world.assert_held("judge_multipart", calls=0)
+    assert "judge_multipart" in REASONS and len("judge_multipart") <= 16
 
 
-def test_a_long_message_over_its_whole_deadline_holds(world, monkeypatch):
+def test_a_message_of_quotes_is_measured_by_its_payload(world):
+    """Quotes cost two characters each, so the size test is on the payload, not on `len(text)`."""
+    world.arm()
+    room = world.judge.message_room(world.rules)
+    text = '"' * (room - 1)  # short enough by len() and too long by payload
+    assert len(text) < room < len(_payload(text))
+    assert world.engine.decide(context(text, world.rules)).reason_code == "judge_relay"
+    parts = [slot(prompt, "MESSAGE") for prompt in world.prompts]
+    assert len(parts) > 1 and "".join(parts) == text
+
+
+def test_a_long_message_out_of_time_is_deferred_and_resumes(world, monkeypatch):
     class FakeTime:
-        def __init__(self, values):
-            self.values = iter(values)
+        def __init__(self, values, after):
+            self.values, self.after = list(values), after
 
         def monotonic(self):
-            return next(self.values)
+            return self.values.pop(0) if self.values else self.after
 
-    world.arm(**CONTINUATIONS).allow_long_sends()
+    clock = FakeTime([0.0, 0.0, 0.0, 60.0], 60.0)
+    world.arm()
     text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
-    monkeypatch.setattr(owner_judge_module, "time", FakeTime([0.0, 0.0, 100.0]))
-    assert world.hear(text)[0] == "paused"
-    assert world.judge.last_reason == "judge_timeout" and world.sent == []
-    assert len(world.prompts) == 1  # the second part is never started
+    assert len(_split_message(text, world.judge.part_room(world.rules))) == 3
+    monkeypatch.setattr(owner_judge_module, "time", clock)  # the clock jumps after part 1
+    assert world.engine.decide(context(text, world.rules)).reason_code == "judge_deferred"
+    assert len(world.prompts) == 1 and world.sent == []
+    assert world.judge.status(world.rules)["pending_parts"] == 1
+
+    # The same message presented again continues from part 2 instead of starting over.
+    monkeypatch.setattr(owner_judge_module, "time", FakeTime([], 1.0))  # inside the window
+    assert world.engine.decide(context(text, world.rules)).reason_code == "judge_relay"
+    assert len(world.prompts) == 3
+    assert "this is part 2" in world.prompts[1] and "this is part 3" in world.prompts[2]
+    assert world.judge.status(world.rules)["pending_parts"] == 0
 
 
 def test_a_split_that_does_not_join_back_is_never_approved(world, monkeypatch):
@@ -635,14 +718,31 @@ def test_a_new_route_needs_the_armed_permission_and_the_owner(world):
         world.engine.extend_routes(OWNER, (("conv-a", "conv-c"),))
 
 
-def test_a_session_can_hold_at_most_64_routes(world):
+def test_a_one_argument_engine_is_enough_when_parts_are_not_armed(world):
+    """O's engine contract is `decide(context)`: a session without parts must work with that."""
+    world.arm()
+
+    class Engine:
+        last_reason = ""
+
+        def decide(self, context):
+            return JudgmentDecision("relay", reason_code="engine_relay")
+
+    probe = context("carry on", world.rules)
+    routes = ((probe.source_conversation_key, probe.other_conversation_key),)
+    assert SessionJudge(Engine(), routes).decide(probe).action == "relay"
+    # Accepting parts is the opt-in that needs the keyword: a one-argument engine cannot serve it.
+    with pytest.raises(TypeError):
+        SessionJudge(Engine(), routes, allow_multipart=True).decide(probe)
+
+
+def test_routes_are_not_capped_by_the_judge(world):
+    """How many tabs may join is O's `max_participants`; a C ceiling would refuse an authorized tab."""
     world.arm(allow_new_routes=True)
-    world.engine.extend_routes(OWNER, tuple((f"tab-{index}", "conv-b") for index in range(40)))
-    with pytest.raises(ValueError):
-        world.engine.extend_routes(OWNER, tuple((f"x-{index}", "conv-b") for index in range(70)))
-    with pytest.raises(PermissionError, match="at most 64"):
-        world.engine.extend_routes(OWNER, tuple((f"more-{index}", "conv-b") for index in range(30)))
-    assert len(world.engine.routes()) == 2 + 40
+    added = tuple((f"tab-{index}", "conv-b") for index in range(120))
+    world.engine.extend_routes(OWNER, added)
+    assert world.engine.add_route("conv-b", "tab-119") is True
+    assert len(world.engine.routes()) == 2 + 120 + 1
 
 
 def test_adding_a_route_twice_adds_nothing(world):
@@ -696,10 +796,7 @@ def test_an_added_route_is_validated_capped_and_idempotent(world):
     for bad in (("conv-a", "conv-a"), ("", "conv-b"), (1, "conv-b"), ("conv-a", None)):
         with pytest.raises(ValueError):
             world.engine.add_route(*bad)
-    world.engine.extend_routes(OWNER, tuple((f"tab-{index}", "conv-b") for index in range(61)))
-    assert len(world.engine.routes()) == 64
-    with pytest.raises(PermissionError, match="at most 64"):
-        world.engine.add_route("conv-b", "tab-new")
+    assert world.engine.add_route("conv-b", "tab-new") is True
 
 
 CYCLE = (("conv-a", "conv-b"), ("conv-b", "conv-c"), ("conv-c", "conv-a"))
@@ -862,5 +959,6 @@ def test_status_states_the_choices_and_the_reason(world):
         "provider": "groq", "model": "judge-model", "data_use_policy": "fixture policy",
         "max_message_chars": world.judge.message_room(world.rules), "max_calls_per_day": 50,
         "max_judgeable_chars": world.judge.max_judgeable_chars(world.rules),
-        "max_parts": MAX_MESSAGE_PARTS, "calls_today": 0, "timeout_seconds": 5.0,
+        "max_parts": MAX_MESSAGE_PARTS, "pending_parts": 0, "calls_today": 0,
+        "timeout_seconds": 5.0,
         "problem": None, "last_reason": "claims_owner"}
