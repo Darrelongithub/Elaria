@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 from assistant.browser_link import ScopedTabTransport, SendState
-from assistant.browser_link.contract import AckLost, HostError
+from assistant.browser_link.contract import AckLost, DictStorage, HostError
 from assistant.browser_link.framing import encode_frame, read_frame, write_frame
 from assistant.browser_link.native_host import (
     DaemonChannel,
@@ -464,7 +464,15 @@ def test_long_portions_consent_and_whitespace_exact(world):
     assert refused.state is SendState.REFUSED
     assert refused.reason == "portion_consent_required"
     text = "a" * 2000 + " " * 2000 + "b"
-    out = transport.send(binding, text, attempt_id="w1", portion_consent=True)
+    # Portions also need verified continuation evidence (fail-closed
+    # default); consent alone no longer dispatches multi-message sends.
+    blocked = transport.send(binding, text, attempt_id="w1", portion_consent=True)
+    assert blocked.state is SendState.REFUSED
+    assert blocked.reason == "continuation_unverified"
+    assert page.click_count == 0
+    out = transport.send(
+        binding, text, attempt_id="w1", portion_consent=True, continuation_verified=True
+    )
     assert out.state is SendState.CONFIRMED
     assert out.parts_total == 3
     own = [m["text"] for m in page.messages if m["speaker"] == "owner"]
@@ -476,7 +484,7 @@ def test_logical_batch_reuse_rejected(world):
     binding = designate(transport)
     msg = "a" * 2001
     assert transport.send(
-        binding, msg, attempt_id="batch", portion_consent=True
+        binding, msg, attempt_id="batch", portion_consent=True, continuation_verified=True
     ).state is SendState.CONFIRMED
     clicks = page.click_count
     again = transport.send(binding, "hi", attempt_id="batch")
@@ -1299,6 +1307,43 @@ def test_bridge_end_to_end_real_chain(tmp_path):
         assert after_c.state is SendState.STOPPED, after_c
         snap = rig.control({"cmd": "snapshot"})
         assert snap["clicks"]["101"] == 3, snap
+
+        # Phase E2E-F: >20000-unit verified single draft over the REAL
+        # worker+adapter chain. The adapter must return full exact
+        # readback (no 20000-unit slice), so one click CONFIRMS with
+        # parts_total==1 — never UNCERTAIN/readback_timeout, never
+        # multi-send.
+        attempt5 = transport2.designate(
+            "s5",
+            101,
+            expected_origin=ARENA,
+            expected_conversation_key="fake-conv-1",
+            ttl_seconds=3600,
+        )
+        assert attempt5.ok, attempt5
+        binding5 = attempt5.binding
+        long_text = "L" * 20001 + "🚀" * 10
+        outcome_f = transport2.send(
+            binding5,
+            long_text,
+            attempt_id="e2e-long-1",
+            deadline_seconds=20.0,
+            single_draft_capacity_chars=30000,
+        )
+        assert outcome_f.state is SendState.CONFIRMED, outcome_f
+        assert outcome_f.parts_total == 1 and outcome_f.parts_confirmed == 1
+        snap = rig.control({"cmd": "snapshot"})
+        assert snap["clicks"]["101"] == 4, snap  # exactly one more click
+        read_f = transport2.read(binding5, after_node_id=0)
+        assert read_f.ok
+        own_rows = [
+            m for m in read_f.messages
+            if m["text"].startswith("LLLL") and m["relay_echo"] is True
+        ]
+        assert own_rows and own_rows[0]["text"] == long_text, (
+            "exact full readback required"
+        )
+        assert own_rows[0]["truncated"] is False
         channel2.close()
     finally:
         rig.close()
@@ -1358,3 +1403,127 @@ def test_js_syntax_and_fake_dom_harness():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "ALL PASS" in proc.stdout
+
+
+# ------------------------------------------- stop-latch race regressions (manager round)
+
+
+class _PausingStorage(DictStorage):
+    """Pauses the first armed get('state') until released: simulates
+    a worker held inside `_save` after reading its snapshot."""
+
+    def __init__(self):
+        super().__init__()
+        self.pause_armed = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def get(self, key):
+        value = super().get(key)
+        if self.pause_armed and key == "state":
+            self.pause_armed = False
+            self.entered.set()
+            self.release.wait(10)
+        return value
+
+
+def _race_ledger(attempt_id, state):
+    return {
+        "attempt_id": attempt_id,
+        "session_id": "s1",
+        "binding_id": "bind-1",
+        "text_hash": "0" * 64,
+        "state": state,
+        "reason": "test",
+        "node_id": None,
+        "pre_cursor": 0,
+        "page_instance_id": "page-1",
+        "external_own_at_dispatch": 0,
+        "dispatch_evidence": "dispatching",
+    }
+
+
+def _race_batch(attempt_id, state, parts_confirmed=0):
+    return {
+        "attempt_id": attempt_id,
+        "session_id": "s1",
+        "binding_id": "bind-1",
+        "text_hash": "0" * 64,
+        "state": state,
+        "parts_total": 1,
+        "parts_confirmed": parts_confirmed,
+        "part_attempt_ids": [attempt_id],
+    }
+
+
+def _assert_concurrent_merges(transport):
+    snap_a = transport._load()
+    snap_b = transport._load()
+    snap_a["ledger"]["a1"] = _race_ledger("a1", "dispatched")
+    snap_a["batches"]["b1"] = _race_batch("b1", "active")
+    transport._audit(snap_a, "evt_a", session_id="s1")
+    snap_b["ledger"]["a2"] = _race_ledger("a2", "uncertain")
+    snap_b["batches"]["b2"] = _race_batch("b2", "uncertain")
+    transport._audit(snap_b, "evt_b", session_id="s1")
+    transport._save(snap_b)
+    transport._save(snap_a)  # stale snapshot: must not lose B's rows
+    state = transport._load()
+    assert state["ledger"]["a1"]["state"] == "dispatched"
+    assert state["ledger"]["a2"]["state"] == "uncertain"
+    assert state["batches"]["b1"]["state"] == "active"
+    assert state["batches"]["b2"]["state"] == "uncertain"
+    events = [row["event"] for row in state["audit"]]
+    assert "evt_a" in events and "evt_b" in events
+    # A stale dispatched/active snapshot must not downgrade a
+    # durable uncertain receipt written after it loaded.
+    stale = transport._load()
+    durable = transport._load()
+    durable["ledger"]["a1"] = _race_ledger("a1", "uncertain")
+    durable["ledger"]["a1"]["reason"] = "readback_timeout"
+    durable["batches"]["b1"] = _race_batch("b1", "uncertain")
+    transport._save(durable)
+    stale["ledger"]["a1"] = _race_ledger("a1", "dispatched")
+    stale["batches"]["b1"] = _race_batch("b1", "active")
+    transport._save(stale)
+    state = transport._load()
+    assert state["ledger"]["a1"]["state"] == "uncertain"
+    assert state["ledger"]["a1"]["reason"] == "readback_timeout"
+    assert state["batches"]["b1"]["state"] == "uncertain"
+
+
+def test_fallback_stop_latch_survives_blocked_stale_save():
+    clock = FakeClock()
+    host = FakeHost()
+    host.pages[101] = FakePage()
+    storage = _PausingStorage()
+    transport = ScopedTabTransport(host, clock=clock, storage=storage)
+    designate(transport)
+    assert transport.status("s1")["state"] == "ARMED"
+    stale = transport._load()
+    transport._audit(stale, "worker", session_id="s1")
+    storage.pause_armed = True
+    worker = threading.Thread(
+        target=transport._save, args=(stale,), daemon=True)
+    worker.start()
+    assert storage.entered.wait(5)  # worker held inside _save's read
+    stopper = threading.Thread(target=transport.stop, args=("s1",), daemon=True)
+    stopper.start()
+    time.sleep(0.1)
+    # Local latch is visible immediately, before the durable write:
+    assert transport.status("s1")["state"] == "STOPPED"
+    storage.release.set()
+    worker.join(5)
+    stopper.join(5)
+    assert not worker.is_alive() and not stopper.is_alive()
+    state = transport._load()
+    assert state["stopped"]["s1"] == "owner_stop"
+    assert transport.status("s1")["state"] == "STOPPED"  # never ARMED again
+    events = [row["event"] for row in state["audit"]]
+    assert "worker" in events and "stop" in events
+    assert host.stopped["s1"] == "owner_stop"
+
+
+def test_fallback_concurrent_ledger_batch_merges_preserve_durable():
+    transport = ScopedTabTransport(
+        FakeHost(), clock=FakeClock(), storage=DictStorage())
+    _assert_concurrent_merges(transport)

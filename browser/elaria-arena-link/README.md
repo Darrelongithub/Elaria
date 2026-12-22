@@ -19,11 +19,11 @@ the pilot.
 | File | Role |
 |---|---|
 | `manifest.json` | MV3 manifest. Permissions: `scripting`, `storage`, `nativeMessaging`; host permission `https://arena.ai/*` (UNVERIFIED pattern). No cookies/tabs/debugger permissions, no `<all_urls>`. The adapter is deliberately NOT a manifest content script: it is injected on demand into designated tabs only (no code runs in non-designated tabs). |
-| `content_adapter.js` | Isolated-world adapter. The worker ping-verifies or injects it via `chrome.scripting` files injection before every page interaction. Probe (identity/login/composer/page-streaming, manual-own counter), cursor-bounded read with positive-evidence completion/role/identity reporting, draft-verified single-click send with an in-page stop-generation guard. Sets values via native setter + `input` events; clicks the send button; **never focuses, never synthesizes keys, never uses contenteditable composers**. |
-| `service_worker.js` | Binding registry, synchronous in-memory stop latch + generation counter and monotonic storage latch in `chrome.storage.session`, attempt ledger, metadata-only audit ring; validates every op against the stored binding and current page instance (navigation/replacement → `stale_page`); owns ONE persistent `connectNative` port to the host relay with disconnect/reconnect backoff. The popup never touches the native port. |
-| `popup.html` / `popup.js` | Visible control surface: designate current tab, STOP session, refresh status (runtime messages to the worker only). Shows no message content. |
-| `test/fake_page_harness.js` | Local-only Node harness: real worker and adapter in SEPARATE vm contexts, real files-injection, real native-port listener. 16 scenario checks (`node test/fake_page_harness.js`); bridge mode drives the full chain with the Python native host for the pytest E2E. |
-| `../../src/assistant/browser_link/` | Python coordinator seam: contract/caps, framed transport (daemon side), native-host relay (`com.elaria.arena_link`). |
+| `content_adapter.js` | Isolated-world adapter. The worker ping-verifies or injects it via `chrome.scripting` files injection before every page interaction. Probe (identity/login/composer shape + emptiness/page-streaming, manual-own counter), cursor-bounded read with positive-evidence completion/role/identity reporting, draft-verified single-click send with an in-page stop-generation guard, and the **read-only `survey()`** census (candidate shapes only — no text, no composer value, no raw keys/ids leave the page). Sets values via native setter + `input` events; clicks the send button; **never focuses, never synthesizes keys, never uses contenteditable composers**. |
+| `service_worker.js` | Binding registry, synchronous in-memory stop latch + generation counter and monotonic storage latch in `chrome.storage.session`, attempt ledger, metadata-only audit ring; validates every op against the stored binding and current page instance (navigation/replacement → `stale_page`); owns ONE persistent `connectNative` port to the host relay with disconnect/reconnect backoff. The popup never touches the native port. The popup-only `survey` message runs the read-only census on the active tab; it is deliberately **not** a native-port op, so the daemon can never trigger a survey. |
+| `popup.html` / `popup.js` | Visible control surface: survey this tab (read-only, with JSON download), designate current tab, STOP session, refresh status (runtime messages to the worker only). Shows no message content. |
+| `test/fake_page_harness.js` | Local-only Node harness: real worker and adapter in SEPARATE vm contexts, real files-injection, real native-port listener. 26 scenario checks (`node test/fake_page_harness.js`); bridge mode drives the full chain with the Python native host for the pytest E2E. |
+| `../../src/assistant/browser_link/` | Python coordinator seam: contract/caps, framed transport (daemon side), native-host relay (`com.elaria.arena_link`), offline survey assessment (`survey.py`), pilot phase gates (`pilot.py`). |
 
 ## How a session works
 
@@ -50,10 +50,16 @@ the pilot.
    surface as `False`/`None`, never defaults; unverified rows make the
    coordinator refuse, not guess.
 4. Sends assemble and verify ONE exact draft, then click once.
-   Splitting into portions happens only with explicit portion consent
-   (the coordinator's continuation protocol); the receiving AI is NOT
-   assumed to wait for later portions — that semantics is unverified
-   until the pilot, and any uncertainty stops the batch. A lost ack,
+   Long messages prefer that same single draft whenever pilot-
+   measured capacity evidence covers the whole text
+   (`single_draft_capacity_chars`, passed directly or registered
+   per-binding via `register_long_message_evidence` — the seam O's
+   coordinator uses, since it passes no kwargs); splitting into
+   portions happens only with explicit portion consent AND verified
+   continuation evidence (the default fails closed); the receiving
+   AI is NOT assumed to wait
+   for later portions — that semantics is unverified until the
+   pilot, and any uncertainty stops the batch. Nothing truncates. A lost ack,
    ambiguous readback (owner typed the same text, or multiple
    candidates), identity change, login wall, streaming state, or
    expiry stops the session and the attempt is UNCERTAIN — never
@@ -87,12 +93,120 @@ process is protocol-only; diagnostics go to stderr; no message
 content is logged anywhere (audit rows carry sha256 prefixes,
 lengths, counts, node ids only).
 
+## Read-only survey (pilot step 0 — start here)
+
+Before any designation, send, or selector claim, establish what the
+real site actually presents. In the test profile, open the throwaway
+Arena conversation and click **Survey this tab (read-only)** in the
+popup, then **Download survey JSON**. The survey is owner-clicked on
+the active tab, needs no binding, and cannot be triggered remotely.
+It never clicks, focuses, types, navigates, or writes page content
+(the only DOM mutation is the adapter's own page-instance stamp —
+the same stamp `probe()` already makes). It reports candidate
+*shapes* only: origin, path template (`<conversationKey>` redacted),
+conversation-key sources with lengths/fingerprints, busy/login
+marker counts, message-node attribute shapes (only allowlisted
+structural enum values verbatim — assistant/owner/true/false and
+similar; everything else, including button labels, path segments,
+and query names, is length+fingerprint or collapsed), composer
+candidates (tag/kind, value *length* only), and send-button
+candidates (length+fingerprint, never label text).
+
+Assess it offline (content-free verdict):
+
+```bash
+PYTHONPATH=src python -m assistant.browser_link.survey assess survey.json
+# after visually confirming the survey matches the page:
+PYTHONPATH=src python -m assistant.browser_link.survey assess survey.json \
+  --confirm conversation_identity,messages,composer,send_button,completion
+# after reloading the same conversation:
+PYTHONPATH=src python -m assistant.browser_link.survey compare before.json after-reload.json
+```
+
+The assessor never upgrades a fact past `candidate` on its own —
+only your visual confirmation (`--confirm`) can, and even then the
+send/portion gates stay blocked until the supervised drills below
+pass (`assistant.browser_link.pilot` encodes the gate order).
+Absent/ambiguous evidence stays `missing`/`ambiguous` and the
+existing read path keeps failing closed (`completion_state:
+"unknown"`, `metadata_verified: false`) — by design, until the pilot
+records measured marks into `CONFIG`.
+
+## Long messages: one draft first, portions last resort
+
+The transport prefers assembling the WHOLE logical message into one
+exact-verified draft and submitting once. That path needs
+pilot-measured evidence: after the draft drill (Phase 3 below)
+passes at a given size, register it per binding with
+`ScopedTabTransport.register_long_message_evidence(binding,
+single_draft_capacity_chars=<measured>)` (or pass
+`single_draft_capacity_chars=<measured>` to `send()` directly) —
+if it covers the text, the send is one
+draft/one click with `parts_total == 1` and **no** portion consent
+and **no** assumption that the receiver waits. Nothing is ever
+truncated to the capacity; an over-capacity text refuses rather
+than clips. Readback is exact at any sendable size: the adapter
+returns full text up to a 1,000,000 UTF-16-unit cap (a send whose
+worst-case UTF-16 length exceeds it refuses BEFORE dispatch), and
+truncated rows / incomplete scans (page-cap exhaustion) can never
+confirm. Portions (multiple messages, in order, never merged or
+reordered) remain available only with explicit consent AND
+verified continuation evidence — `require_verified_continuation`
+defaults to True, evidence via kwarg or the per-binding registry —
+set it ONLY after observing the receiving AI actually wait for
+later portions. O's coordinator passes no kwargs, so pilot setup
+registers evidence per destination binding; without it, O's
+long-message relays pause with zero sends.
+
+Evidence contract with O's coordinator (exact, coordinated at O
+`f3eaa8f`): the transport exposes `long_message_evidence(binding)`
+— a read-only per-destination query returning `None` when no live
+registered evidence exists for that binding (absent,
+fingerprint-mismatched, expired, or session-stopped), else a dict
+with exactly `binding_id`, `session_id`, `tab_id`,
+`conversation_key`, `expires_at` (identity from the trusted stored
+binding record), `single_draft_capacity_chars` (int or `None`),
+and `continuation_verified` (literal bool). The coordinator
+validates identity/expiry against the destination binding; absence
+means the conservative 2000-char default with continuation
+unverified. There is no transport-global evidence input: the
+aggregate `single_draft_max_chars` / `continuation_verified`
+properties are read-only diagnostics derived from the live
+registry (no setters; assignment raises), are never trusted by
+the coordinator, and are never consulted by `send()` — so another
+destination's evidence can never mint a send here, and consent
+alone never authorizes portions. A known capacity is enforced
+before EVERY dispatch, even below 2000 chars (e.g. a 1500-char
+text to a capacity-1000 binding refuses pre-click, or portions at
+≤1000 chars with consent + verified continuation) — never
+truncated, never dispatched over the measured limit. Portions
+follow ONE deterministic plan, `portion_plan(text, capacity)` in
+`contract.py`: fixed-size ordered pieces at
+`min(capacity, 2000)` (or 2000 when capacity is unknown), count
+exactly `ceil(len/size)`; dispatch sends exactly that plan and
+reports `parts_total == len(plan)`, the same count the
+coordinator derives from the same function — frequent-newline
+texts can no longer desync plan and receipt.
+
+Scan honesty: a post-send readback scan is tainted
+(incomplete ⇒ UNCERTAIN, never CONFIRMED) by ANY uninspectable
+relevant row — a truncated own-side/unknown-side row, or a
+hash-matching row with unknown speaker, unstable identity
+(e.g. `messageId=None`), unknown/streaming completion, or
+unverified metadata. Only a fully verified own-side row
+(identity-stable, complete, metadata-verified) counts as the
+candidate; a verified assistant row with identical text is the
+only dismissable duplicate. Any uncertainty
+mid-batch (lost ack, ambiguous readback, STOP, navigation) lands
+the attempt UNCERTAIN, stops the session, and is never retried;
+reconciliation is read-only.
+
 ## Local-only verification (no real browser needed)
 
 ```bash
 node --check browser/elaria-arena-link/content_adapter.js
-node browser/elaria-arena-link/test/fake_page_harness.js   # 16 checks, ALL PASS
-PYTHONPATH=src pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py
+node browser/elaria-arena-link/test/fake_page_harness.js   # 26 checks, ALL PASS
+PYTHONPATH=src pytest tests/test_z_browser_link.py tests/test_z_browser_transport.py tests/test_z_browser_survey.py
 ```
 
 These prove the prototype's own logic on fakes. They establish
@@ -100,59 +214,102 @@ These prove the prototype's own logic on fakes. They establish
 
 ## Owner-supervised laptop pilot (DESIGNED — NOT EXECUTED)
 
-Run only on the owner's laptop, hand on keyboard, with a throwaway
-test account/conversation first. Do not run against a daily-driver
-profile or an account you cannot afford to have automated.
+Run only on the owner's laptop, hand on keyboard, test profile and
+throwaway conversation first. Do not run against a daily-driver
+profile or an account you cannot afford to have automated. Phases
+are strictly ordered: do not attempt a later phase until the
+earlier exit criteria are observed (`assistant.browser_link.pilot`
+returns the single authorized next step for a given evidence pack;
+any `session_stopped`/`uncertain_pending` blocks everything until
+you reconcile by reading the page).
 
-1. **Environment.** Fetch this branch; create a fresh Chrome profile
-   dedicated to the pilot. Install the Python seam in a venv.
-   Register the native host `com.elaria.arena_link` pointing at
-   `python -m assistant.browser_link.native_host` (Chrome native-host
-   manifest at the platform location for the *test* profile).
+**Phase 0 — Environment + READ-ONLY survey (no sends, no binding).**
+
+1. Fetch this branch; create a fresh Chrome profile for the pilot.
    Load the extension unpacked (`chrome://extensions` → Developer
-   mode → Load unpacked → this directory).
-2. **Site mapping (read-only first).** Open Arena in the test
-   profile. Record, in `content_adapter.js` `CONFIG` and the manifest
-   host pattern: the real origin/URL shape, conversation-key source,
-   composer element + how React/framework state accepts programmatic
-   values, send-button identity, message node marks (stable id?
-   role?), streaming/running marker, login-wall marker. Replace every
-   `UNVERIFIED` placeholder with the measured value; keep fail-closed
-   behavior for anything unmeasurable.
-3. **Background-tab check.** With a second tab in the foreground,
-   designate the background Arena tab and confirm: probe works on a
-   non-active tab, no focus change occurs, the laptop remains fully
-   usable (type in another window throughout).
-4. **Read check.** Let the test account's AI reply; verify read
-   returns completed messages with `metadata_verified`/
-   `identity_stable` true ONLY when a real speaker marker and a
-   stable DOM id attribute exist (record both, or fix the CONFIG
-   placeholders to the real marks); verify that while the page shows
-   a busy/streaming marker every row reports `complete: false`, and
-   that a node with no completion marker reports
-   `completion_state: "unknown"` with `metadata_verified: false` —
-   absence of evidence must never read as complete. Also establish whether
-   the receiving AI waits for continuation portions; if it does not,
-   multi-portion relay stays disabled.
-5. **Send check (single, supervised).** Send one short test message
-   through the seam; verify exactly one composer fill, one click,
-   readback confirmation, and no draft residue. Verify the
-   owner-draft guard: type (don't send) a draft in the designated
-   tab, trigger a relay send, and confirm refusal with the draft
-   preserved verbatim and the session stopped; clear the draft and
-   confirm no automatic retry occurs. Then test STOP from the popup
-   mid-session and confirm the latch blocks further sends.
-6. **Failure drills.** (a) Restart Chrome mid-session → binding must
-   die as stale, not resurrect. (b) Navigate the designated tab to a
-   different conversation → send must refuse. (c) Let the binding
-   expire → all ops refuse. (d) Kill the native host mid-send →
-   attempt must land UNCERTAIN, session stopped, zero re-clicks.
-7. **Content check.** Grep extension storage, host stderr, and daemon
-   logs: no message bodies anywhere (hashes/lengths/counts only).
+   mode → Load unpacked → this directory). If the real Arena origin
+   differs from the manifest's UNVERIFIED `https://arena.ai/*`
+   host pattern, the survey will fail with `adapter_unavailable` —
+   that is the first measured fact: narrow the host pattern to the
+   real origin only, reload, and retry. Never widen to `<all_urls>`.
+2. Open the throwaway conversation. Click **Survey this tab
+   (read-only)**, then **Download survey JSON**. Visually compare:
+   message count, composer position/kind, send button, busy
+   spinner. Type a draft by hand (do NOT send): survey again —
+   `valueLength` grows, the draft text itself never appears, and
+   your draft is untouched. Clear the draft by hand.
+3. Assess + confirm offline (commands in the survey section above).
+   Reload the same conversation, survey again, and `compare`:
+   same conversation fingerprint, new page-instance stamp,
+   overlapping stable-id fingerprints. Then record the MEASURED
+   values into `content_adapter.js` `CONFIG` + manifest host
+   pattern (real origin/URL shape, conversation-key source,
+   composer + send identity, stable-id/role/completion marks,
+   busy/login markers). Anything unmeasurable stays UNVERIFIED and
+   fails closed. Exit: assessor reports `readonly_mapping: ready`
+   with your confirmations, and compare shows identity stability.
 
-Exit criteria for the pilot: real selectors/identity/completion
-recorded with evidence; background use confirmed without focus or
-keyboard theft; stop/expiry/stale paths observed working. Anything
+**Phase 1 — Background + concurrent-laptop READ-ONLY checks.**
+Register the native host `com.elaria.arena_link` (`python -m
+assistant.browser_link.native_host`) for the test profile only.
+Designate the Arena tab, switch to another tab/window, and keep
+typing there throughout: `probe`/`read` on the background tab must
+work with NO focus change and NO keyboard theft (scripting into a
+background/discarded tab is UNVERIFIED until observed here). While
+the test AI streams a reply, every read row must report
+`complete: false`; a node with no completion marker must report
+`completion_state: "unknown"` + `metadata_verified: false`.
+Also navigate the designated tab to a different conversation:
+reads/sends must refuse (`conversation_mismatch`/`stale_page`).
+Exit: background read proven; concurrent typing unharmed; stale
+paths observed.
+
+**Phase 2 — Draft-preservation drill (supervised, must REFUSE).**
+With Phase 1 green, type (don't send) a draft in the designated
+tab and trigger one relay send through the seam. Required
+outcome: REFUSED `composer_not_empty`, zero clicks, draft preserved
+verbatim, session STOPPED, no retry after you clear the draft
+(re-designation is your decision). Repeat with a whitespace-only
+draft. Exit: both drills observed; content-free refusal verified
+(no draft text in outcome/audit/logs).
+
+**Phase 3 — Single supervised send + draft-capacity drill.**
+Clear the composer by hand, re-designate, and send ONE short
+owner-approved test message: exactly one fill, one click, readback
+exactly once, no residue. Then measure single-draft capacity:
+send owner-approved texts of increasing size (e.g. 2,000 → 20,000
+chars) via `single_draft_capacity_chars=<size>`; the largest size
+that verifies exactly becomes your capacity evidence. If the
+composer is contenteditable, the adapter refuses today — record
+that as a blocker, do not improvise a write path. Exit: send
+confirmed once; capacity number recorded (or portions decision
+deferred to Phase 5).
+
+**Phase 4 — Failure drills.** (a) Popup STOP mid-session → latch
+blocks further sends, status STOPPED. (b) Restart Chrome → binding
+dies stale, never resurrects. (c) Let the binding expire → all ops
+refuse. (d) Kill the native host mid-send → attempt UNCERTAIN,
+session stopped, zero re-clicks; reconcile read-only. Exit: every
+drill observed working.
+
+**Phase 5 — Long-message decision.** Prefer the Phase 3 capacity:
+any text within it goes as ONE draft (`parts_total == 1`). Only if
+the receiver is OBSERVED waiting for continuation portions may
+`continuation_verified=True` be set; otherwise over-capacity texts
+refuse (`continuation_unverified`) — never truncate, never assume.
+Test one over-capacity message in whichever mode you authorize and
+verify exact in-order reassembly. Exit: mode chosen on evidence.
+
+**Phase 6 — Content check.** Grep extension storage, host stderr,
+and daemon logs for a planted unique string sent in Phase 3: it
+must appear nowhere (hashes/lengths/counts only). Rollback at any
+point: popup STOP → disable/remove the extension → stop the native
+host/session.
+
+Exit criteria for the whole pilot: measured selectors/identity/
+completion recorded with evidence; background + concurrent use
+confirmed without focus/keyboard theft; draft guard, STOP,
+navigation, expiry, and uncertain-send paths all observed. Anything
 not observed stays `UNVERIFIED` and fails closed.
 
 ## Not in scope here

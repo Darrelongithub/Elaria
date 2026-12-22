@@ -48,6 +48,9 @@ class FakeEl {
   getAttribute(name) {
     return this.attrs.has(name) ? this.attrs.get(name) : null;
   }
+  getAttributeNames() {
+    return Array.from(this.attrs.keys());
+  }
   setAttribute(name, value) {
     this.attrs.set(name, String(value));
   }
@@ -755,6 +758,128 @@ async function runScenarios() {
     const s = await w.hostRequest({ id: 23, op: "send", bindingId, text: "AUTOMATED RELAY", attemptId: "dr-5" });
     assert(s.ok === true && s.result.clicked === false && s.result.reason === "draft_mismatch", JSON.stringify(s));
     assert(page.clicks === 0, "unverified draft must never be clicked");
+  });
+
+  await check("survey is read-only and content-free (draft preserved, zero clicks)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.seedMessage({ messageId: "m-secret-1", speaker: "assistant", text: "SECRET MESSAGE BODY" });
+    page.seedMessage({ messageId: "m2", speaker: "owner", text: "owner words here" });
+    page.textarea.value = "UNSENT OWNER DRAFT";
+    const res = await w.runtimeMessage({ type: "survey" });
+    assert(res.ok === true, "survey failed: " + JSON.stringify(res));
+    const report = res.result.survey;
+    const blob = JSON.stringify(report);
+    assert(!blob.includes("SECRET MESSAGE"), "message text leaked into survey");
+    assert(!blob.includes("owner words"), "message text leaked into survey");
+    assert(!blob.includes("UNSENT OWNER DRAFT"), "draft content leaked into survey");
+    assert(!blob.includes("m-secret-1"), "raw stable id leaked into survey");
+    assert(!blob.includes("fake-conv-1"), "raw conversation key leaked into survey");
+    assert(page.textarea.value === "UNSENT OWNER DRAFT", "survey modified the draft");
+    assert(page.clicks === 0, "survey clicked something");
+    assert(report.surveyVersion === 1 && report.adapterVersion === "3", JSON.stringify(report));
+    assert(report.messages.nodeCount === 2, "expected 2 message nodes: " + blob);
+    assert(report.composers.length >= 1 && report.composers[0].kind === "textarea", blob);
+    assert(report.composers[0].valueLength === "UNSENT OWNER DRAFT".length, blob);
+    assert(report.sendButtons.length >= 1, blob);
+    assert(report.conversation.primaryKeyPresent === true, blob);
+    assert(/^[0-9a-f]{8}$/.test(report.conversation.primaryKeyFingerprint), blob);
+    assert(report.href.pathTemplate === "/chat/<conversationKey>", report.href.pathTemplate);
+    assert(report.login.passwordInputCount === 0, blob);
+  });
+
+  await check("survey reports busy markers; probe reports composer shape (background-safe)", async () => {
+    const w = makeWorld();
+    const page101 = w.addPage(101);
+    const page102 = w.addPage(102, { pathname: "/chat/fake-conv-2" });
+    page101.seedMessage({ messageId: "b1", speaker: "assistant", text: "busy reply", completeState: "streaming" });
+    page101.setBusy(true);
+    // Owner popup surveys the ACTIVE tab only (102 here)...
+    w.env.activeTabId = 102;
+    const res = await w.runtimeMessage({ type: "survey" });
+    assert(res.ok === true && res.result.survey.href.pathTemplate === "/chat/<conversationKey>", JSON.stringify(res));
+    // ...while the daemon probe path still reaches the BACKGROUND tab
+    // 101 (pilot phase B uses probe/read, never popup survey, remotely).
+    const probe = await w.hostRequest({ id: 31, op: "probe", tabId: 101 });
+    assert(probe.ok === true, JSON.stringify(probe));
+    assert(probe.result.composerKind === "textarea", JSON.stringify(probe.result));
+    assert(probe.result.composerEmpty === true, JSON.stringify(probe.result));
+    assert(probe.result.pageStreaming === true, JSON.stringify(probe.result));
+    assert(probe.result.messageNodeCount === 1, JSON.stringify(probe.result));
+    assert(page101.clicks === 0 && page102.clicks === 0);
+    void page102;
+  });
+
+  await check("navigation is visible in survey identity (new page instance + fingerprint)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const before = (await w.runtimeMessage({ type: "survey" })).result.survey;
+    page.navigate("/chat/other-conv");
+    const after = (await w.runtimeMessage({ type: "survey" })).result.survey;
+    assert(before.pageInstanceId !== after.pageInstanceId, "page instance must change on navigation");
+    assert(
+      before.conversation.primaryKeyFingerprint !== after.conversation.primaryKeyFingerprint,
+      "conversation fingerprint must change with the conversation"
+    );
+    assert(before.href.pathTemplate === "/chat/<conversationKey>", before.href.pathTemplate);
+    assert(after.href.pathTemplate === "/chat/<conversationKey>", after.href.pathTemplate);
+  });
+
+  await check("probe reports non-empty composer without exposing draft content", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.textarea.value = "  \n draft with leading space";
+    const probe = await w.hostRequest({ id: 32, op: "probe", tabId: 101 });
+    assert(probe.ok === true, JSON.stringify(probe));
+    assert(probe.result.composerEmpty === false, JSON.stringify(probe.result));
+    assert(probe.result.composerKind === "textarea", JSON.stringify(probe.result));
+    assert(!JSON.stringify(probe.result).includes("draft with leading"), "draft leaked via probe");
+    assert(page.textarea.value === "  \n draft with leading space", "probe touched the draft");
+  });
+
+  await check("survey hostile canaries never cross (button title, slug attr, path, query)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    page.sendButton.innerText = "PRIVATE CONVERSATION TITLE";
+    page.seedMessage({ messageId: "c1", speaker: "private-conversation-title", text: "body text" });
+    page.sandbox.location.search = "?privatequery=secret&x=1";
+    let res = await w.runtimeMessage({ type: "survey" });
+    assert(res.ok === true, JSON.stringify(res));
+    let blob = JSON.stringify(res.result.survey);
+    assert(!blob.includes("PRIVATE CONVERSATION TITLE"), "button label leaked: " + blob);
+    assert(!blob.includes("private-conversation-title"), "slug attr value leaked: " + blob);
+    assert(!blob.includes("privatequery"), "query name leaked: " + blob);
+    assert(!blob.includes("body text"), "message text leaked: " + blob);
+    assert(res.result.survey.href.searchParamCount === 2, blob);
+    const btn = res.result.survey.sendButtons.find((b) => b.textLength === 26);
+    assert(btn && /^[0-9a-f]{8}$/.test(btn.textFingerprint), "button must be length+fingerprint only: " + blob);
+    assert(!("textVerbatim" in res.result.survey.sendButtons[0]), "textVerbatim must not exist");
+    // Worker audit storage is metadata-only too.
+    assert(!JSON.stringify(w.env.storageBacking).includes("PRIVATE CONVERSATION"), "audit/storage leaked canary");
+    // Private path segments collapse; only allowlisted route words survive.
+    page.navigate("/PRIVATETITLESEGMENT/chat/fake-conv-1");
+    res = await w.runtimeMessage({ type: "survey" });
+    blob = JSON.stringify(res.result.survey);
+    assert(!blob.includes("PRIVATETITLESEGMENT"), "path segment leaked: " + blob);
+    assert(res.result.survey.href.pathTemplate === "/<segment>/chat/<conversationKey>", res.result.survey.href.pathTemplate);
+  });
+
+  await check("long astral draft reads back full and untruncated (UTF-16 units)", async () => {
+    const w = makeWorld();
+    const page = w.addPage(101);
+    const d = await w.designate("s1");
+    const bindingId = d.result.binding.bindingId;
+    const text = "🚀".repeat(11000); // 22000 UTF-16 units > old 20000 cap
+    const s = await w.hostRequest({ id: 41, op: "send", bindingId, text, attemptId: "long-astral" });
+    assert(s.ok === true && s.result.clicked === true, JSON.stringify(s));
+    assert(page.clicks === 1);
+    const read = await w.hostRequest({ id: 42, op: "read", bindingId, afterNodeId: 0, limit: 50 });
+    assert(read.ok === true, JSON.stringify(read));
+    const row = read.result.find((r) => r.role === "own");
+    assert(row, "own row missing: " + JSON.stringify(read.result.map((r) => r.role)));
+    assert(row.text.length === 22000, "readback truncated at " + row.text.length + " units");
+    assert(row.truncated === false, "full readback must not be marked truncated");
+    assert(row.text === text, "readback text must be exact");
   });
 
   for (const line of results) console.log(line);

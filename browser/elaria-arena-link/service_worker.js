@@ -23,7 +23,12 @@
 //   outcome is surfaced honestly, never retried here.
 // - sender-side validation on every op: binding fields (incl. expiry)
 //   must match storage, session not stopped, page instance must match
-//   the binding (navigation/replacement fails closed as stale_page).
+//   the binding (navigation/replacement fails closed as stale_page);
+// - read-only site survey: served ONLY to the popup (owner click on
+//   the active tab, before any binding exists). Deliberately absent
+//   from PORT_OPS below — the daemon/native host can never trigger a
+//   survey of an unattended tab. Reports are metadata-only by
+//   construction in the adapter (see survey() in content_adapter.js).
 // Injection only via chrome.scripting into the ONE designated tab;
 // never activates/focuses any tab or window, never synthesizes keys.
 // Attempt write-ahead is mirrored here (storage.session ledger) before
@@ -33,7 +38,7 @@
 const KEY = "elaria-arena-link-v1";
 const NATIVE_HOST = "com.elaria.arena_link";
 const ADAPTER_FILE = "content_adapter.js";
-const ADAPTER_VERSION = "2";
+const ADAPTER_VERSION = "3";
 const SCRIPT_TIMEOUT_MS = 8000;
 
 // Synchronous in-memory stop state. Updated before any await in stop
@@ -511,6 +516,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (msg.type === "status") {
         sendResponse(await opStatus({ sessionId: msg.sessionId }));
+        return;
+      }
+      if (msg.type === "survey") {
+        // Read-only first pilot step. Owner-clicked, active tab only
+        // (same visible surface as designate). No binding/session is
+        // required or created; nothing is sent, written, or clicked
+        // in the page beyond the adapter's page-instance stamp.
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const tab = tabs && tabs[0];
+        if (!tab) {
+          sendResponse({ ok: false, error: "no_active_tab" });
+          return;
+        }
+        const report = await callAdapter(
+          tab.id,
+          () => globalThis.__elariaAdapter.survey(),
+          []
+        ).catch(() => null);
+        if (!report || typeof report !== "object") {
+          sendResponse({ ok: false, error: "adapter_unavailable" });
+          return;
+        }
+        const state = await loadState();
+        audit(state, "survey", {
+          tabId: tab.id,
+          origin: typeof report.origin === "string" ? report.origin : null,
+          messages:
+            report.messages && typeof report.messages.nodeCount === "number"
+              ? report.messages.nodeCount
+              : null,
+          composers: Array.isArray(report.composers) ? report.composers.length : null,
+        });
+        await saveState(state);
+        sendResponse({ ok: true, result: { survey: report } });
         return;
       }
       if (msg.type === "designate") {
