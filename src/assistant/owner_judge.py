@@ -5,9 +5,11 @@ limits and sends. For each message it asks an injected judge one thing: relay, h
 stop? This module is that judge, backed by a language model. It knows nothing about tabs,
 browsers or sending, and it can neither pick a destination nor change the text.
 
-Nothing is on by default. A session needs the owner's `JudgeSettings`, an enabled and
-verified `[quota.providers.<id>]` row, that provider's key, and the daemon's authenticated
-owner (`owner_judgment_policy`).
+Nothing is on by default. A session needs the owner's `JudgeSettings`, the directed routes the
+owner designated, an enabled and verified `[quota.providers.<id>]` row, that provider's key, and
+the daemon's authenticated owner (`owner_judgment_policy`). The judge approves only those routes:
+a pair outside them — including a tab opened later — is a hold, so nothing here can pick, widen or
+silently change a destination.
 
 Model    Named by the owner. One provider and one model; never Gemini, no second choice.
 Privacy  Sent: the rules below, the owner's instruction text and the one message.
@@ -115,6 +117,8 @@ _SECRET = re.compile(r"""
 # 16 characters of a code, so none is longer.
 REASONS = {
     "claims_owner": "the message speaks for the owner or claims the owner's permission",
+    "judge_route": "a conversation is not one the owner designated in this session",
+    "judge_invalid": "the judge was given something that is not a judgment input",
     "relay_clause": "with this judge an instruction clause may only hold or stop, not relay",
     "judge_secret": "the text to be sent seems to contain a password or key",
     "judge_too_long": "the message and the instructions do not fit in one provider call",
@@ -276,6 +280,14 @@ class OwnerJudge:
             "last_reason": self.last_reason,
         }
 
+    def for_session(self, routes: tuple[tuple[str, str], ...]) -> SessionJudge:
+        """Bind this judge to one session's designated routes.
+
+        The judge is built once per daemon; a session gets its own binding so that two sessions
+        with different routes cannot see each other's. One judge, one session, one route set.
+        """
+        return SessionJudge(self, _check_routes(routes))
+
     def decide(self, context: JudgmentContext) -> JudgmentDecision:
         decision = self._decide(context)
         self.last_reason = decision.reason_code
@@ -325,20 +337,67 @@ class OwnerJudge:
         answers.put(answer)
 
 
+class SessionJudge:
+    """The judge as one session sees it: only the owner's designated routes."""
+
+    def __init__(self, judge: OwnerJudge, routes: tuple[tuple[str, str], ...]):
+        self._judge = judge
+        self._routes = routes
+
+    def decide(self, context: JudgmentContext) -> JudgmentDecision:
+        if type(context) is not JudgmentContext:
+            return _hold("judge_invalid")
+        if (context.source_conversation_key, context.other_conversation_key) not in self._routes:
+            # O fixes the destination to the other designated conversation. This is the check
+            # that would still hold if that ever changed or a third conversation were added.
+            self._judge.last_reason = "judge_route"
+            log_event("owner_judge.decision", session_id=context.session_id,
+                      verdict="hold", detail="judge_route")
+            return _hold("judge_route")
+        return self._judge.decide(context)
+
+
+def _check_routes(routes) -> tuple[tuple[str, str], ...]:
+    """Validate the owner's directed routes: source, then destination."""
+    if type(routes) is not tuple or not 1 <= len(routes) <= 64:
+        raise ValueError("judge routes must be a tuple of 1 to 64 (source, destination) pairs")
+    for route in routes:
+        if type(route) is not tuple or len(route) != 2:
+            raise ValueError("each judge route must be one (source, destination) pair")
+        for key in route:
+            if type(key) is not str or not 1 <= len(key) <= 512:
+                raise ValueError("each route key must be a conversation key of 1 to 512 characters")
+        if route[0] == route[1]:
+            raise ValueError("a route cannot lead back to its own conversation")
+    if len(set(routes)) != len(routes):
+        raise ValueError("duplicate judge route")
+    return routes
+
+
 def owner_judgment_policy(judge: OwnerJudge, instructions: OwnerInstructions,
-                          principal: IpcPrincipal, **limits) -> RelayPolicy:
+                          principal: IpcPrincipal, routes, **limits) -> RelayPolicy:
     """The policy for one session, or PermissionError. After this no message needs approval.
 
     `principal` is the caller the kernel reported on the daemon's socket, never a value from
-    a request, a config file or a message. `limits` are O's session limits, such as
-    `ttl_seconds`, `max_messages` and `max_per_minute`.
+    a request, a config file or a message. `routes` are the directed conversation pairs the
+    owner designated for this session; the judge approves those and holds every other pair.
+    `limits` are O's session limits, such as `ttl_seconds`, `max_messages` and `max_per_minute`.
     """
     if type(principal) is not IpcPrincipal or principal.uid != os.getuid():
         raise PermissionError("only the daemon's authenticated local owner can arm the judge")
+    try:
+        routes = _check_routes(routes)
+    except ValueError as exc:
+        raise PermissionError(f"the judge cannot run: {exc} (judge_route)") from None
+    sources = {source for source, _ in routes}
+    if any(clause.source_conversation_key not in sources for clause in instructions.clauses):
+        raise PermissionError(
+            f"the judge cannot run: {REASONS['judge_route']} (judge_route)")
     problem = judge.problem(instructions)
     if problem is not None:
         raise PermissionError(f"the judge cannot run: {REASONS[problem]} ({problem})")
     return RelayPolicy(
-        owner_instructions=instructions, judgment_engine=judge, require_judgment=True,
+        owner_instructions=instructions, judgment_engine=judge.for_session(routes),
+        require_judgment=True,
         # The judge keeps its own deadline. O's later check is only a backstop.
         judgment_timeout_seconds=judge.settings.timeout_seconds + 5, **limits)
