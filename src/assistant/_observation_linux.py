@@ -83,6 +83,15 @@ def portal():
         bus.signal_unsubscribe(subscription)
 
 
+#: One-shot per-ask read caps (issue #240). Hitting any of them, or any
+#: null/failed/unreadable node, fails the WHOLE read closed: the rows are
+#: discarded and an explicit ``incomplete`` reason travels with the JSON, so
+#: no caller can mistake a truncated tree for a complete one. The child and
+#: visit budgets are the watch walk's shared ``MAX_CHILDREN`` /
+#: ``MAX_WALK_VISITED`` (defined below; both are module-level constants).
+ONESHOT_MAX_ROWS = 150
+
+
 def atspi():
     import gi
     gi.require_version('Atspi', '2.0')
@@ -95,94 +104,130 @@ def atspi():
     tolerance = 8
     reasons = Counter()
     candidates = []
-    for i in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(i)
-        if app.get_process_id() != pid:
-            continue
-        for j in range(app.get_child_count()):
-            window = app.get_child_at_index(j)
-            if not window.get_state_set().contains(Atspi.StateType.ACTIVE):
-                reasons['inactive'] += 1
-                continue
-            component = window.get_component_iface()
-            if component is None:
-                reasons['no_component'] += 1
-                continue
-            r = component.get_extents(Atspi.CoordType.SCREEN)
-            if (min(r.width, r.height, width, height) <= 0
-                    or abs(r.width - width) > tolerance or abs(r.height - height) > tolerance):
-                reasons['size_mismatch'] += 1
-            elif abs(r.x - x) <= tolerance and abs(r.y - y) <= tolerance:
-                candidates.append((window, (r.x, r.y, r.width, r.height), 0, 0))
-            elif abs(r.x) <= tolerance and abs(r.y) <= tolerance:
-                # Some Wayland toolkits return window-relative extents for SCREEN.
-                candidates.append((window, (r.x, r.y, r.width, r.height), x, y))
-            else:
-                reasons['origin_mismatch'] += 1
-
     rows = []
-    if len(candidates) > 1:
-        reasons['ambiguous'] = len(candidates)
-    elif not candidates and not reasons:
-        reasons['no_pid_windows'] = 1
-    if len(candidates) == 1:
-        window, screen_rect, dx, dy = candidates[0]
-        screen_x, screen_y, window_width, window_height = screen_rect
-        window_rect = (screen_x + dx, screen_y + dy, window_width, window_height)
-        window_x, window_y = window_rect[:2]
-        escaped = False
-        stack = [(window, True, False)]
-        visited = 0
-        while stack and visited < 1000:
-            node, is_window, sealed = stack.pop()
-            visited += 1
-            if node is None:
+    incomplete = None
+    escaped = False
+    try:
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if app.get_process_id() != pid:
                 continue
-            states = node.get_state_set()
-            if not states.contains(Atspi.StateType.SHOWING):
-                continue
-            # Decide sensitivity before requesting any accessible content. A
-            # password field, a role that identifies nothing, and anything in a
-            # sealed subtree (see below) keep only a geometry tombstone, with a
-            # canonical role (not node text).
-            sensitive, role = (True, 'unknown') if sealed else _classify_role(node, Atspi)
-            rect = None
-            component = node.get_component_iface()
-            if component:
-                # SCREEN is needed to validate and place the top-level window.
-                # GTK/Wayland can report every descendant at SCREEN origin, so
-                # obtain descendants in WINDOW coordinates and translate them
-                # from the accepted top-level window origin instead.
-                if is_window:
-                    rx, ry, rw, rh = screen_rect
+            for j in range(app.get_child_count()):
+                window = app.get_child_at_index(j)
+                if not window.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    reasons['inactive'] += 1
+                    continue
+                component = window.get_component_iface()
+                if component is None:
+                    reasons['no_component'] += 1
+                    continue
+                r = component.get_extents(Atspi.CoordType.SCREEN)
+                if (min(r.width, r.height, width, height) <= 0
+                        or abs(r.width - width) > tolerance or abs(r.height - height) > tolerance):
+                    reasons['size_mismatch'] += 1
+                elif abs(r.x - x) <= tolerance and abs(r.y - y) <= tolerance:
+                    candidates.append((window, (r.x, r.y, r.width, r.height), 0, 0))
+                elif abs(r.x) <= tolerance and abs(r.y) <= tolerance:
+                    # Some Wayland toolkits return window-relative extents for SCREEN.
+                    candidates.append((window, (r.x, r.y, r.width, r.height), x, y))
                 else:
-                    r = component.get_extents(Atspi.CoordType.WINDOW)
-                    rx, ry, rw, rh = r.x, r.y, r.width, r.height
-                if rw > 0 and rh > 0 and rx != -2147483648 and ry != -2147483648:
+                    reasons['origin_mismatch'] += 1
+
+        if len(candidates) > 1:
+            reasons['ambiguous'] = len(candidates)
+        elif not candidates and not reasons:
+            reasons['no_pid_windows'] = 1
+        if len(candidates) == 1:
+            window, screen_rect, dx, dy = candidates[0]
+            screen_x, screen_y, window_width, window_height = screen_rect
+            window_rect = (screen_x + dx, screen_y + dy, window_width, window_height)
+            window_x, window_y = window_rect[:2]
+            stack = [(window, True, False)]
+            visited = 0
+            while stack:
+                node, is_window, sealed = stack.pop()
+                visited += 1
+                if visited > MAX_WALK_VISITED:
+                    incomplete = 'visit-cap'
+                    break
+                if node is None:
+                    # AT-SPI returns NULL when a child lookup fails: an
+                    # unseen node could hold anything, password included.
+                    incomplete = 'read-error'
+                    break
+                states = node.get_state_set()
+                if not states.contains(Atspi.StateType.SHOWING):
+                    continue
+                # Decide sensitivity before requesting any accessible content. A
+                # password field, a role that identifies nothing, and anything in
+                # a sealed subtree (see below) keep only a geometry tombstone,
+                # with a canonical role (not node text).
+                sensitive, role = (True, 'unknown') if sealed else _classify_role(node, Atspi)
+                rect = None
+                component = node.get_component_iface()
+                if component:
+                    # SCREEN is needed to validate and place the top-level window.
+                    # GTK/Wayland can report every descendant at SCREEN origin, so
+                    # obtain descendants in WINDOW coordinates and translate them
+                    # from the accepted top-level window origin instead.
                     if is_window:
-                        rect = [rx + dx, ry + dy, rw, rh]
+                        rx, ry, rw, rh = screen_rect
                     else:
-                        rect = [window_x + rx, window_y + ry, rw, rh]
-                        if not (window_x <= rect[0] and window_y <= rect[1]
-                                and rect[0] + rect[2] <= window_x + window_width
-                                and rect[1] + rect[3] <= window_y + window_height):
-                            reasons['descendant_outside_window'] += 1
-                            escaped = True
-                            rect = None
-                    if rect is not None and len(rows) < 150:
-                        rows.append(['' if sensitive else node.get_name()[:256],
-                                     role, rect, sensitive])
-            # Do not expose content through descendants of a password or
-            # unidentified node. An unidentified one with no tombstone to cover
-            # it is walked sealed: what is below gets tombstones, never reads.
-            if role == 'password text' or (sensitive and rect is not None):
-                continue
-            stack.extend((node.get_child_at_index(k), False, sensitive)
-                         for k in reversed(range(min(150, node.get_child_count()))))
-        if escaped:
-            # A partial accessibility tree must not become a partial target map.
-            rows.clear()
-    print(json.dumps({"rows": rows, "rejections": reasons}))
+                        r = component.get_extents(Atspi.CoordType.WINDOW)
+                        rx, ry, rw, rh = r.x, r.y, r.width, r.height
+                    if rw > 0 and rh > 0 and rx != -2147483648 and ry != -2147483648:
+                        if is_window:
+                            rect = [rx + dx, ry + dy, rw, rh]
+                        else:
+                            rect = [window_x + rx, window_y + ry, rw, rh]
+                            if not (window_x <= rect[0] and window_y <= rect[1]
+                                    and rect[0] + rect[2] <= window_x + window_width
+                                    and rect[1] + rect[3] <= window_y + window_height):
+                                reasons['descendant_outside_window'] += 1
+                                escaped = True
+                                rect = None
+                if rect is not None:
+                    if len(rows) >= ONESHOT_MAX_ROWS:
+                        # The row cap used to drop rows silently; a password
+                        # tombstone beyond it vanished while the read looked
+                        # complete. Fail the whole read closed instead.
+                        incomplete = 'node-cap'
+                        break
+                    rows.append(['' if sensitive else node.get_name()[:256],
+                                 role, rect, sensitive])
+                # Do not expose content through descendants of a password or
+                # unidentified node. An unidentified one with no tombstone to
+                # cover it is walked sealed: what is below gets tombstones,
+                # never reads.
+                if role == 'password text' or (sensitive and rect is not None):
+                    continue
+                count = node.get_child_count()
+                if count < 0:  # AT-SPI reports a failed read as -1
+                    incomplete = 'read-error'
+                    break
+                if count > MAX_CHILDREN:
+                    incomplete = 'child-cap'
+                    break
+                # Never queue more than the visit budget can still cover.
+                if visited + len(stack) + count > MAX_WALK_VISITED:
+                    incomplete = 'visit-cap'
+                    break
+                stack.extend((node.get_child_at_index(k), False, sensitive)
+                             for k in reversed(range(count)))
+    except Exception:
+        # Any failed read (get_name, get_extents, get_role, ...) means the
+        # tree is not complete. Never let a traceback stand in for the JSON
+        # contract: report the failure as an explicit reason instead.
+        incomplete = 'read-error'
+    if incomplete is None and escaped:
+        incomplete = 'tree-escape'
+    if incomplete is not None:
+        # A partial accessibility tree must not become a partial target map.
+        rows = []
+    output = {"rows": rows, "rejections": reasons}
+    if incomplete is not None:
+        output["incomplete"] = incomplete
+    print(json.dumps(output))
     return 0
 
 
@@ -239,6 +284,10 @@ COALESCE_S = 0.2
 PER_WINDOW_RATE = 50.0
 GLOBAL_RATE = 300.0
 SUSTAINED_FLOOD_S = 5.0
+#: Desktop liveness probe cadence. A bus that dies silently stops events
+#: without ever raising here, so the last walked tree would stay `live`
+#: while the screen moved on (issue #218).
+ATSPI_PROBE_S = 2.0
 
 _SENSITIVE_ROLES = frozenset({"password text"})
 _UNKNOWN_ROLES = frozenset({"", "unknown", "invalid", "extended"})
@@ -877,6 +926,7 @@ class AtspiSource:
         self._desktop = None
         self._subscriptions = []
         self._failed = False
+        self._last_probe = None
 
     def bind(self, session):
         self._session = session
@@ -912,6 +962,23 @@ class AtspiSource:
     def drain(self):
         if self._failed:
             self._session.lose_source("atspi-error")
+            return
+        # A bus that dies silently stops events but not this tick: without a
+        # probe, the last walked tree would stay `live` for ever while the
+        # screen moved on. Probe the desktop on a slow cadence; anything
+        # unreadable loses the source (issue #218 fail-dark disconnects).
+        now = self._session._now()
+        if self._last_probe is None or now - self._last_probe >= ATSPI_PROBE_S:
+            self._last_probe = now
+            try:
+                # None means "no desktop yet" — windows simply stay
+                # unresolved while the child keeps watching. A READ that
+                # raises, or a failed count, is a dead bus: go dark.
+                desktop = self._atspi.get_desktop(0)
+                if desktop is not None and desktop.get_child_count() < 0:
+                    raise RuntimeError("unreadable desktop")
+            except Exception:
+                self._session.lose_source("atspi-error")
 
     def resolve(self, source):
         """Map an AT-SPI event source to a tracked window key."""
@@ -1054,20 +1121,34 @@ class HyprlandSource:
         self._offer(failure)
 
     def drain(self):
-        """Feed queued socket2 events to the session (called from tick)."""
+        """Feed queued socket2 events to the session (called from tick).
+
+        Workspace/monitor events coalesce to ONE resync per drain: a full
+        queue of them used to amplify into a full sync per event (1024 syncs
+        × every window ≈ 21 MB in a single tick), which is exactly the
+        bounded-buffering gap the review left open (issue #218).
+        """
         if self._overflowed:
             self._session.lose_source("event-overflow")
             return
+        resync = False
         # At most one queue's worth per tick, so a fast sender cannot hold it.
         for _ in range(MAX_QUEUED_EVENTS):
             try:
                 name, detail = self._queue.get_nowait()
             except queue.Empty:
-                return
+                break
             if name in ("socket-error", "socket-eof", "bad-event"):
                 self._session.lose_source(name)
                 return
+            if name in ("workspace", "monitoradded", "monitorremoved"):
+                # These move or re-home many windows at once; one sync at the
+                # end of the drain covers every queued occurrence of them.
+                resync = True
+                continue
             self._session.on_hypr_event(name, detail)
+        if resync and not (self._session.closed or self._session.lost is not None):
+            self._session.on_hypr_event("workspace", "")
 
 
 def _import_atspi():
