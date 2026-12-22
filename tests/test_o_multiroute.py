@@ -400,3 +400,295 @@ def test_combined_z_navigation_and_uncertain_fail_closed():
     assert pages["conv-b"].click_count == 1
     assert app.poll_once().status == "stopped"
     assert pages["conv-b"].click_count == 1
+
+
+# --- Round 8: configurable caps, owner-authorized participation, C coordination ---
+
+def test_participant_cap_is_configurable_and_transparent():
+    policy = RelayPolicy(ttl_seconds=600, default_action="relay",
+                         max_messages=500, max_per_minute=120, max_participants=3)
+    _, transport, app = world3(policy=policy, extra_pages=((44, "conv-d"),))
+    assert app.status()["max_participants"] == 3
+    with pytest.raises(ValueError, match="participant cap"):
+        app.add_target(TD, route_to="conv-a")
+    assert app.active  # transparent refusal, session untouched
+    transport.append(11, role="assistant", text="still works")
+    assert app.poll_once().status == "processed"
+
+
+def test_no_fixed_participant_limit_by_default():
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    targets = []
+    for i in range(20):
+        transport.add_page(100 + i, f"conv-{i}")
+        targets.append(ConversationTarget(100 + i, ORIGIN, f"conv-{i}"))
+    policy = RelayPolicy(ttl_seconds=600, default_action="relay")
+    app = OwnerScopedRelay.start(transport, "many", tuple(targets), policy,
+                                 owner_armed=True, clock=clock,
+                                 routes=(("conv-0", "conv-1"),))
+    assert len(app.bindings) == 20
+    assert app.status()["max_participants"] is None
+
+
+def test_auto_add_policy_requires_scope_and_template():
+    with pytest.raises(ValueError, match="designated window"):
+        RelayPolicy(ttl_seconds=600, auto_add_authorized=True, auto_route_to="conv-a")
+    with pytest.raises(ValueError, match="auto_add_authorized"):
+        RelayPolicy(ttl_seconds=600, auto_route_to="conv-a")
+
+
+def test_wildcard_clause_judges_added_tab():
+    clauses = (InstructionClause("*", "always", "relay"),)
+    ins = OwnerInstructions("wild", "relay all authorized sources", clauses)
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")):
+        transport.add_page(tab_id, key)
+    policy = RelayPolicy(ttl_seconds=600, default_action="hold",
+                         owner_instructions=ins,
+                         judgment_engine=BoundedInstructionJudge(),
+                         max_messages=500, max_per_minute=120)
+    app = OwnerScopedRelay.start(transport, "wild-session", (TA, TB), policy,
+                                 owner_armed=True, clock=clock)
+    app.add_target(TC, route_to="conv-a")
+    transport.append(33, role="assistant", text="new tab judged by wildcard")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == ["new tab judged by wildcard"]
+
+
+def test_wildcard_exact_hold_and_exact_precedence():
+    import hashlib
+
+    from assistant.hands.core import OwnerDecisionRule
+    text = "specific text"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    rules = (OwnerDecisionRule("*", "hold"),
+             OwnerDecisionRule("conv-c", "relay", digest))
+    policy = RelayPolicy(ttl_seconds=600, default_action="relay", owner_rules=rules,
+                         max_messages=500, max_per_minute=120)
+    _, transport, app = world3(routes=(("conv-a", "conv-b"), ("conv-b", "conv-c"),
+                                       ("conv-c", "conv-a")), policy=policy)
+    transport.append(33, role="assistant", text="other text")
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "owner_rule_hold")
+
+    _, transport, app = world3(routes=(("conv-a", "conv-b"), ("conv-b", "conv-c"),
+                                       ("conv-c", "conv-a")), policy=policy)
+    transport.append(33, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == [text]
+
+
+class _RouteRecordingJudge:
+    def __init__(self, *, fail_routes=False):
+        self.routes_seen = []
+        self.contexts = []
+        self.fail_routes = fail_routes
+
+    def add_route(self, source_key, destination_key):
+        if self.fail_routes:
+            raise RuntimeError("nope")
+        self.routes_seen.append((source_key, destination_key))
+
+    def decide(self, context):
+        from assistant.hands.core import JudgmentDecision
+        self.contexts.append(context)
+        return JudgmentDecision("relay")
+
+
+def _judge_world(engine):
+    clauses = (InstructionClause("conv-a", "always", "relay"),
+               InstructionClause("conv-b", "always", "relay"),
+               InstructionClause("conv-c", "always", "relay"))
+    ins = OwnerInstructions("route-notify", "relay designated", clauses)
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c"), (44, "conv-d")):
+        transport.add_page(tab_id, key)
+    policy = RelayPolicy(ttl_seconds=600, default_action="hold",
+                         owner_instructions=ins, judgment_engine=engine,
+                         max_messages=500, max_per_minute=120,
+                         allow_continuations=True,
+                         continuation_protocol_id="receiver-v1")
+    app = OwnerScopedRelay.start(transport, "notify-session", (TA, TB, TC), policy,
+                                 owner_armed=True, clock=clock, routes=CYCLE)
+    return transport, app
+
+
+def test_engine_add_route_notified_for_authorized_new_tab():
+    engine = _RouteRecordingJudge()
+    transport, app = _judge_world(engine)
+    app.add_target(TD, route_to="conv-a")
+    assert engine.routes_seen == [("conv-d", "conv-a")]
+    transport.append(44, role="assistant", text="judged after wiring")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == ["judged after wiring"]
+
+
+def test_engine_route_refusal_stops_fail_closed():
+    engine = _RouteRecordingJudge(fail_routes=True)
+    _, app = _judge_world(engine)
+    with pytest.raises(PermissionError, match="refused an authorized route"):
+        app.add_target(TD, route_to="conv-a")
+    assert app.poll_once().status == "stopped"
+
+
+class _FixedRouteJudge:
+    """Mimics C SessionJudge fixed route set (no add_route capability)."""
+    def __init__(self, routes):
+        self.routes = set(routes)
+
+    def decide(self, context):
+        from assistant.hands.core import JudgmentDecision
+        if (context.source_conversation_key,
+                context.other_conversation_key) not in self.routes:
+            return JudgmentDecision("hold", reason_code="judge_route")
+        return JudgmentDecision("relay")
+
+
+def test_fixed_route_engine_holds_new_pair_until_coordinated():
+    clauses = (InstructionClause("*", "always", "relay"),)
+    ins = OwnerInstructions("fixed-route", "relay", clauses)
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (44, "conv-d")):
+        transport.add_page(tab_id, key)
+    engine = _FixedRouteJudge({("conv-a", "conv-b"), ("conv-b", "conv-a")})
+    policy = RelayPolicy(ttl_seconds=600, default_action="hold",
+                         owner_instructions=ins, judgment_engine=engine,
+                         max_messages=500, max_per_minute=120)
+    app = OwnerScopedRelay.start(transport, "fixed-session", (TA, TB), policy,
+                                 owner_armed=True, clock=clock)
+    app.add_target(TD, route_to="conv-a")
+    transport.append(44, role="assistant", text="unlisted pair holds")
+    tick = app.poll_once()
+    assert tick.status == "paused"
+    assert delivered(transport, 11) == []
+
+
+def test_sync_authorized_tabs_only_designated_window():
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    transport.add_page(11, "conv-a", window_id="win-1")
+    transport.add_page(22, "conv-b", window_id="win-1")
+    transport.add_page(33, "conv-c", window_id="win-1")
+    transport.add_page(44, "conv-d", window_id="win-2")
+    transport.add_page(55, "conv-e")  # window unknown
+    transport.append(33, role="assistant", text="c history not replayed")
+    policy = RelayPolicy(ttl_seconds=600, default_action="relay",
+                         max_messages=500, max_per_minute=120,
+                         authorized_window_id="win-1", auto_add_authorized=True,
+                         auto_route_to="conv-a", auto_route_from="conv-b")
+    app = OwnerScopedRelay.start(transport, "sync-session", (TA, TB), policy,
+                                 owner_armed=True, clock=clock,
+                                 routes=(("conv-a", "conv-b"),))
+    summary = app.sync_authorized_tabs()
+    assert summary["added"] == [{"tab_id": 33, "conversation_key": "conv-c"}]
+    reasons = {row["tab_id"]: row["reason"] for row in summary["skipped"]}
+    assert reasons[44] == "outside_designated_window"
+    assert reasons[55] == "window_identity_unavailable"
+    assert {b.conversation_key for b in app.bindings} == {"conv-a", "conv-b", "conv-c"}
+    assert app.routes == {0: 1, 1: 2, 2: 0}
+
+    assert app.poll_once().status == "idle"  # c history baselined, not replayed
+    transport.append(33, role="assistant", text="c joined without per-tab approval")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == ["c joined without per-tab approval"]
+    transport.append(44, role="assistant", text="unrelated window tab")
+    app.poll_once()
+    assert delivered(transport, 11) == ["c joined without per-tab approval"]
+
+
+def test_sync_without_arm_authorization_refused():
+    _, _, app = world3()
+    with pytest.raises(PermissionError, match="auto-add authorization"):
+        app.sync_authorized_tabs()
+
+
+def test_long_text_reaches_judge_intact_never_truncated():
+    engine = _RouteRecordingJudge()
+    transport, app = _judge_world(engine)
+    text = "build " + "x" * 10000
+    reg = transport.register_long_message_evidence(
+        app.bindings[1], continuation_verified=True)
+    assert reg["ok"] is True
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    assert engine.contexts[-1].text == text
+    assert "".join(delivered(transport, 22)) == text  # exact portion reassembly
+
+
+def test_status_reports_participants_routes_and_cap():
+    _, _, app = world3()
+    status = app.status()
+    assert status["participants"] == ["conv-a", "conv-b", "conv-c"]
+    assert status["routes"] == [["conv-a", "conv-b"], ["conv-b", "conv-c"],
+                                ["conv-c", "conv-a"]]
+    assert status["binding_count"] == 3 and status["route_count"] == 3
+
+
+def test_combined_z_discovery_unavailable_over_fallback_host():
+    _, _, _, _, app = _z_world3()
+    with pytest.raises(PermissionError):
+        app.discover_tabs()
+
+
+def test_combined_c_sessionjudge_interop_and_route_wiring():
+    """Actual C SessionJudge (PR #239 head) as the O judgment engine.
+
+    Without an add_route capability the fixed route set holds new
+    pairs fail-closed; once the engine accepts authorized routes via
+    add_route (the coordinated C capability), O's notification wires
+    new tabs without any re-arm or per-tab approval.
+    """
+    try:
+        from assistant.owner_judge import SessionJudge
+    except Exception:
+        pytest.skip("C owner_judge not present in this tree")
+
+    from assistant.hands.core import JudgmentDecision
+
+    class _Inner:
+        last_reason = ""
+        def decide(self, context):
+            return JudgmentDecision("relay")
+
+    clauses = (InstructionClause("*", "always", "relay"),)
+    ins = OwnerInstructions("c-interop", "relay", clauses)
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (44, "conv-d")):
+        transport.add_page(tab_id, key)
+    engine = SessionJudge(_Inner(), (("conv-a", "conv-b"), ("conv-b", "conv-a")))
+    policy = RelayPolicy(ttl_seconds=600, default_action="hold",
+                         owner_instructions=ins, judgment_engine=engine,
+                         max_messages=500, max_per_minute=120)
+    app = OwnerScopedRelay.start(transport, "c-interop-session", (TA, TB), policy,
+                                 owner_armed=True, clock=clock)
+    app.add_target(TD, route_to="conv-a")
+    transport.append(44, role="assistant", text="held by fixed C routes")
+    assert app.poll_once().status == "paused"
+    assert delivered(transport, 11) == []
+
+    # Coordinated capability: engine accepts arm-authorized routes.
+    def _add_route(source_key, destination_key):
+        engine._routes = engine._routes + ((source_key, destination_key),)
+    engine.add_route = _add_route
+
+    clock2 = Clock()
+    transport2 = FakeScopedTransport(clock2)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (44, "conv-d")):
+        transport2.add_page(tab_id, key)
+    engine2 = SessionJudge(_Inner(), (("conv-a", "conv-b"), ("conv-b", "conv-a")))
+    engine2.add_route = lambda s, d: setattr(
+        engine2, "_routes", engine2._routes + ((s, d),))
+    policy2 = RelayPolicy(ttl_seconds=600, default_action="hold",
+                          owner_instructions=ins, judgment_engine=engine2,
+                          max_messages=500, max_per_minute=120)
+    app2 = OwnerScopedRelay.start(transport2, "c-interop-2", (TA, TB), policy2,
+                                  owner_armed=True, clock=clock2)
+    app2.add_target(TD, route_to="conv-a")
+    transport2.append(44, role="assistant", text="wired through add_route")
+    assert app2.poll_once().status == "processed"
+    assert delivered(transport2, 11) == ["wired through add_route"]

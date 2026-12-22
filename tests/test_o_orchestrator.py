@@ -33,6 +33,8 @@ class Binding:
     conversation_key: str
     page_instance_id: str
     expires_at: float
+    window_id: str | None = None
+    profile_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,8 +87,9 @@ class FakeScopedTransport:
         self.advance_after_send = 0.0
         self.sequence = 0
 
-    def add_page(self, tab_id, conversation, messages=()):
-        self.pages[tab_id] = {"conversation": conversation, "messages": [], "page": f"doc-{tab_id}"}
+    def add_page(self, tab_id, conversation, messages=(), window_id=None, profile_id=None):
+        self.pages[tab_id] = {"conversation": conversation, "messages": [], "page": f"doc-{tab_id}",
+                              "window_id": window_id, "profile_id": profile_id}
         for row in messages:
             self.append(tab_id, **row)
 
@@ -115,7 +118,8 @@ class FakeScopedTransport:
             return BindOutcome(False, None, "target_mismatch")
         binding = Binding(f"bind-{session_id}-{tab_id}", session_id, tab_id,
                           expected_origin, expected_conversation_key, page["page"],
-                          self.clock() + ttl_seconds)
+                          self.clock() + ttl_seconds,
+                          window_id=page.get("window_id"), profile_id=page.get("profile_id"))
         self.bindings[(session_id, tab_id)] = binding
         return BindOutcome(True, binding, "ok")
 
@@ -133,7 +137,9 @@ class FakeScopedTransport:
                 "bindings": [{"tab_id": b.tab_id, "conversation_key": b.conversation_key,
                               "binding_id": b.binding_id,
                               "page_instance_id": b.page_instance_id,
-                              "origin": b.origin}
+                              "origin": b.origin,
+                              "window_id": b.window_id,
+                              "profile_id": b.profile_id}
                              for b in owned]}
 
     def _binding_ok(self, binding):
@@ -268,7 +274,10 @@ class FakeScopedTransport:
 
     def list_tabs(self, session_id):
         return [{"tab_id": tab_id, "origin": "https://arena.ai",
-                 "conversation_key": page["conversation"]}
+                 "conversation_key": page["conversation"],
+                 "window_id": page.get("window_id"),
+                 "window_known": page.get("window_id") is not None,
+                 "profile_id": page.get("profile_id")}
                 for tab_id, page in sorted(self.pages.items())]
 
 

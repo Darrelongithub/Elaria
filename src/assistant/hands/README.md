@@ -250,7 +250,9 @@ sends never depend on long-evidence shape. Optional future Z surfacing
 above.
 
 **Multi-conversation routes (generalized):** a session may designate
-2-16 conversations with explicit owner routes
+any number of conversations (structural bound 4096; optional
+transparent `RelayPolicy.max_participants`, default unbounded and
+reported in status) with explicit owner routes
 `(source_conversation_key, destination_conversation_key)` (at most one
 outgoing route per source; empty routes keep the legacy two-tab mutual
 route, and >2 conversations without explicit routes refuse to arm).
@@ -269,7 +271,14 @@ streaming route waits without blocking independent routes; timeouts
 remain failure bounds only, never proof of completion). The judgment
 interface is unchanged in shape: `other_conversation_key` is the
 route's designated destination for that source, and the engine still
-cannot choose destinations or alter text.
+cannot choose destinations or alter text. Arm-time owner instructions
+may use wildcard source `"*"` for later-authorized tabs (exact-source
+rules win), and engines exposing `add_route(src, dst)` are notified of
+arm-authorized new pairs. With arm-time `authorized_window_id`/
+`profile` + `auto_add_authorized` + a route template,
+`sync_authorized_tabs()` admits transport-proven tabs from the
+designated window/profile without per-tab approval; unproven or
+unrelated tabs are skipped with named reasons, never participants.
 
 **Limitations:** the engine is synchronous trusted code — there is no safe
 preemption, only a post-return clock-delta timeout; an injected engine

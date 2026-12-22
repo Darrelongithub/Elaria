@@ -268,8 +268,8 @@ class SessionRules:
     routes: tuple[tuple[TabIdentity, TabIdentity], ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.session_id, str) or not self.session_id or type(self.tabs) is not tuple or not 2 <= len(self.tabs) <= 16:
-            raise ValueError("a session must explicitly bind between two and sixteen tabs")
+        if not isinstance(self.session_id, str) or not self.session_id or type(self.tabs) is not tuple or not 2 <= len(self.tabs) <= 4096:
+            raise ValueError("a session must explicitly bind at least two tabs (structural sanity bound 4096)")
         if any(type(value) is not int for value in (self.max_messages, self.max_per_minute)):
             raise ValueError("limits must be integer values, not booleans or coerced numbers")
         if not (1 <= self.max_messages <= 10_000 and 1 <= self.max_per_minute <= 1_000):
@@ -680,13 +680,15 @@ class ConversationTarget:
     tab_id: int
     origin: str
     conversation_key: str
-    window_id: str | None = None
-    profile_id: str | None = None
+    window_id: str | int | None = None
+    profile_id: str | int | None = None
 
     def __post_init__(self):
         for value, name in ((self.window_id, "window_id"), (self.profile_id, "profile_id")):
-            if value is not None and (type(value) is not str or not value or len(value) > 256):
-                raise ValueError(f"target {name} must be a bounded nonempty string when given")
+            if value is not None and (type(value) not in (str, int) or isinstance(value, bool)
+                                      or (type(value) is str and (not value or len(value) > 256))
+                                      or (type(value) is int and value < 0)):
+                raise ValueError(f"target {name} must be a bounded identifier when given")
 
 
 @dataclass(frozen=True)
@@ -892,6 +894,13 @@ class JudgmentEngine(Protocol):
     """
     def decide(self, context: JudgmentContext) -> JudgmentDecision: ...
 
+    # Optional capability: engines that bind fixed route sets (e.g. the
+    # C lane's SessionJudge) should expose add_route(source_key,
+    # destination_key) so owner-authorized tabs added mid-session can
+    # be judged without re-arming. The coordinator calls it only for
+    # routes authorized at arm time; absence means unknown pairs hold.
+    def add_route(self, source_conversation_key: str, destination_conversation_key: str) -> None: ...
+
 
 _SENSITIVE_NOUNS = (r"password|passcode|api[- ]?key|secret(?:[- ]?key)?|private[- ]?key"
                     r"|seed phrase|one[- ]time code|\botp\b|credit[- ]?card")
@@ -955,7 +964,7 @@ class BoundedInstructionJudge:
         actions: list[str] = []
         owner_required = False
         for clause in bundle.clauses:
-            if clause.source_conversation_key != context.source_conversation_key:
+            if clause.source_conversation_key not in (context.source_conversation_key, "*"):
                 continue
             if clause.condition == "always":
                 matched = True
@@ -1004,6 +1013,22 @@ class RelayPolicy:
     judgment_engine: JudgmentEngine | None = None
     require_judgment: bool = False
     judgment_timeout_seconds: float = 30.0
+    # Transparent participant bound: None = unbounded (up to the 4096
+    # structural sanity bound). A configured cap refuses explicitly at
+    # start/add time and is reported in status — never silently drops.
+    max_participants: int | None = None
+    # Owner-authorized auto-participation (arm-time authorization, no
+    # per-tab approval): when auto_add_authorized is True together with
+    # a designated window and/or profile, tabs the transport proves are
+    # in that window/profile and that carry reliable conversation
+    # identity may join via sync_authorized_tabs() under the route
+    # template below. Unrelated tabs (other window/profile, unknown
+    # window identity, incomplete identity) are never participants.
+    authorized_window_id: str | int | None = None
+    authorized_profile_id: str | int | None = None
+    auto_add_authorized: bool = False
+    auto_route_to: str | None = None    # new source -> this designated destination
+    auto_route_from: str | None = None  # this designated source -> new destination
 
     def __post_init__(self):
         if (type(self.ttl_seconds) not in (int, float) or not math.isfinite(self.ttl_seconds)
@@ -1050,6 +1075,30 @@ class RelayPolicy:
         if self.judgment_engine is not None and not callable(
                 getattr(self.judgment_engine, "decide", None)):
             raise ValueError("judgment_engine must provide a callable decide()")
+        if self.max_participants is not None and (
+                type(self.max_participants) is not int
+                or not 2 <= self.max_participants <= 4096):
+            raise ValueError("max_participants must be None (unbounded) or an int in [2, 4096]")
+        if type(self.auto_add_authorized) is not bool:
+            raise ValueError("auto_add_authorized must be a literal bool")
+        for value, name in ((self.authorized_window_id, "authorized_window_id"),
+                            (self.authorized_profile_id, "authorized_profile_id")):
+            if value is not None and (type(value) not in (str, int) or isinstance(value, bool)
+                                      or (type(value) is str and (not value or len(value) > 256))
+                                      or (type(value) is int and value < 0)):
+                raise ValueError(f"{name} must be a bounded identifier when given")
+        for value, name in ((self.auto_route_to, "auto_route_to"),
+                            (self.auto_route_from, "auto_route_from")):
+            if value is not None and (type(value) is not str or not value or len(value) > 512):
+                raise ValueError(f"{name} must be a bounded conversation key when given")
+        if self.auto_add_authorized:
+            if self.authorized_window_id is None and self.authorized_profile_id is None:
+                raise ValueError("auto-add authorization requires a designated window and/or profile")
+            if self.auto_route_to is None and self.auto_route_from is None:
+                raise ValueError("auto-add authorization requires a route template (auto_route_to/from)")
+        elif (self.auto_route_to is not None or self.auto_route_from is not None
+              or self.authorized_window_id is not None or self.authorized_profile_id is not None):
+            raise ValueError("auto-add template fields require auto_add_authorized=True at arm time")
 
 
 @dataclass(frozen=True)
@@ -1057,6 +1106,11 @@ class RelayTick:
     status: str
     processed: int = 0
     detail: str = ""
+
+
+def _identity_matches(actual, expected) -> bool:
+    """Exact durable-identity match with str/int normalization only."""
+    return actual is not None and expected is not None and str(actual) == str(expected)
 
 
 class OwnerScopedRelay:
@@ -1077,8 +1131,8 @@ class OwnerScopedRelay:
         # destination_index) explicit owner routes. Default preserves the
         # legacy two-tab mutual route; with >2 bindings routes are
         # required (no implicit mesh, no route-free relaying source).
-        if type(bindings) is not tuple or not 2 <= len(bindings) <= 16:
-            raise ValueError("between two and sixteen scoped bindings are required")
+        if type(bindings) is not tuple or not 2 <= len(bindings) <= 4096:
+            raise ValueError("at least two scoped bindings are required")
         if (len({b.binding_id for b in bindings}) != len(bindings)
                 or len({b.tab_id for b in bindings}) != len(bindings)
                 or len({b.conversation_key for b in bindings}) != len(bindings)):
@@ -1179,17 +1233,19 @@ class OwnerScopedRelay:
         if not isinstance(initial_status, dict) or initial_status.get("state") != "UNBOUND":
             raise PermissionError("session is not unbound; explicit fresh-session setup is required")
         if type(targets) is not tuple or any(type(t) is not ConversationTarget for t in targets) \
-                or not 2 <= len(targets) <= 16:
-            raise ValueError("between two and sixteen explicitly designated conversation targets are required")
+                or len(targets) < 2:
+            raise ValueError("at least two explicitly designated conversation targets are required")
+        if policy.max_participants is not None and len(targets) > policy.max_participants:
+            raise ValueError("target count exceeds the policy participant cap (transparent refusal)")
         if (len({t.tab_id for t in targets}) != len(targets)
                 or len({t.conversation_key for t in targets}) != len(targets)):
             raise ValueError("distinct tabs and conversations are required")
         route_pairs = cls._validate_route_keys(routes, targets)
-        if any(rule.source_conversation_key not in {t.conversation_key for t in targets}
+        if any(rule.source_conversation_key != "*" and rule.source_conversation_key not in {t.conversation_key for t in targets}
                for rule in policy.owner_rules):
             raise ValueError("owner rule references a conversation outside the designated targets")
         if policy.owner_instructions is not None and any(
-                clause.source_conversation_key not in {t.conversation_key for t in targets}
+                clause.source_conversation_key != "*" and clause.source_conversation_key not in {t.conversation_key for t in targets}
                 for clause in policy.owner_instructions.clauses):
             raise ValueError("instruction clause references a conversation outside the designated targets")
         now = clock()
@@ -1216,9 +1272,9 @@ class OwnerScopedRelay:
                     or binding.origin != target.origin
                     or binding.conversation_key != target.conversation_key
                     or (target.window_id is not None
-                        and getattr(binding, "window_id", None) != target.window_id)
+                        and not _identity_matches(getattr(binding, "window_id", None), target.window_id))
                     or (target.profile_id is not None
-                        and getattr(binding, "profile_id", None) != target.profile_id)
+                        and not _identity_matches(getattr(binding, "profile_id", None), target.profile_id))
                     or not isinstance(binding.binding_id, str) or not binding.binding_id
                     or type(binding.expires_at) not in (int, float)
                     or not math.isfinite(binding.expires_at) or binding.expires_at <= now
@@ -1313,7 +1369,36 @@ class OwnerScopedRelay:
                                           if self.policy.owner_instructions else None),
             "binding_count": len(self.bindings),
             "route_count": len(self.routes),
+            "participants": [b.conversation_key for b in self.bindings],
+            "routes": [[self.bindings[src].conversation_key,
+                        self.bindings[dst].conversation_key]
+                       for src, dst in sorted(self.routes.items())],
+            "max_participants": self.policy.max_participants,
+            "auto_add_authorized": self.policy.auto_add_authorized is True,
         }
+
+    def _notify_engine_routes(self, pairs) -> None:
+        """Apply owner-authorized new routes to the judgment engine.
+
+        Engines exposing ``add_route(source_key, destination_key)``
+        (the C-lane capability being coordinated) are notified for
+        each newly authorized pair; engines without it keep failing
+        closed on unlisted pairs. A raising capability stops the
+        session fail-closed rather than judging under a route set the
+        engine did not accept.
+        """
+        engine = self.policy.judgment_engine
+        if engine is None or not pairs:
+            return
+        fn = getattr(engine, "add_route", None)
+        if not callable(fn):
+            return
+        for source_key, destination_key in pairs:
+            try:
+                fn(source_key, destination_key)
+            except Exception as exc:
+                self.stop("judge_route_apply_failed")
+                raise PermissionError("judgment engine refused an authorized route") from exc
 
     def _baseline(self, binding) -> int:
         """Page one binding's existing history to its stable cursor.
@@ -1373,7 +1458,14 @@ class OwnerScopedRelay:
         if not callable(fn):
             raise PermissionError("transport tab discovery is unavailable")
         try:
-            raw = fn(self.session_id)
+            import inspect as _inspect
+            arity = len([prm for prm in _inspect.signature(fn).parameters.values()
+                         if prm.kind in (prm.POSITIONAL_ONLY, prm.POSITIONAL_OR_KEYWORD)
+                         and prm.default is prm.empty])
+        except (TypeError, ValueError):
+            arity = 1
+        try:
+            raw = fn(self.session_id) if arity else fn()
         except Exception as exc:
             raise PermissionError("transport tab discovery failed") from exc
         if type(raw) not in (list, tuple):
@@ -1385,11 +1477,86 @@ class OwnerScopedRelay:
             tab_id = field("tab_id")
             if type(tab_id) is not int or tab_id < 0:
                 raise PermissionError("transport tab discovery malformed")
-            found.append({"tab_id": tab_id,
-                          "origin": field("origin") if type(field("origin")) is str else None,
-                          "conversation_key": field("conversation_key")
-                          if type(field("conversation_key")) is str else None})
+            found.append({
+                "tab_id": tab_id,
+                "origin": field("origin") if type(field("origin")) is str else None,
+                "conversation_key": field("conversation_key")
+                if type(field("conversation_key")) is str else None,
+                "window_id": field("window_id") if type(field("window_id")) in (str, int) else None,
+                "window_known": field("window_known") if type(field("window_known")) is bool else None,
+                "profile_id": field("profile_id") if type(field("profile_id")) in (str, int) else None,
+            })
         return found
+
+    def sync_authorized_tabs(self) -> dict:
+        """Add every transport-proven tab inside the owner's designated
+        window/profile under the arm-time route template.
+
+        Authorization was given at arm time (policy window/profile +
+        route template) — no per-tab approval. A tab joins only when
+        the transport proves its window/profile matches the designated
+        one (unknown window identity never joins), it carries reliable
+        origin/conversation identity, and a template route applies.
+        Skips are transparent in the returned summary; the session
+        itself only stops on designation/identity failures (fail
+        closed), exactly as add_target does.
+        """
+        if not self.active:
+            raise PermissionError("session is not active")
+        if self.policy.auto_add_authorized is not True:
+            raise PermissionError("owner auto-add authorization was not configured at arm time")
+        summary = {"added": [], "skipped": []}
+        for entry in self.discover_tabs():
+            tab_id = entry["tab_id"]
+            keys = [b.conversation_key for b in self.bindings]
+            if tab_id in {b.tab_id for b in self.bindings}:
+                summary["skipped"].append({"tab_id": tab_id, "reason": "already_participant"})
+                continue
+            if (self.policy.max_participants is not None
+                    and len(self.bindings) >= self.policy.max_participants):
+                summary["skipped"].append({"tab_id": tab_id, "reason": "participant_cap_reached"})
+                continue
+            if self.policy.authorized_window_id is not None:
+                if entry["window_known"] is False or entry["window_id"] is None:
+                    summary["skipped"].append({"tab_id": tab_id, "reason": "window_identity_unavailable"})
+                    continue
+                if not _identity_matches(entry["window_id"], self.policy.authorized_window_id):
+                    summary["skipped"].append({"tab_id": tab_id, "reason": "outside_designated_window"})
+                    continue
+            if self.policy.authorized_profile_id is not None:
+                if entry["profile_id"] is None:
+                    summary["skipped"].append({"tab_id": tab_id, "reason": "profile_identity_unavailable"})
+                    continue
+                if not _identity_matches(entry["profile_id"], self.policy.authorized_profile_id):
+                    summary["skipped"].append({"tab_id": tab_id, "reason": "outside_designated_profile"})
+                    continue
+            if not entry["origin"] or not entry["conversation_key"]:
+                summary["skipped"].append({"tab_id": tab_id, "reason": "identity_incomplete"})
+                continue
+            if entry["conversation_key"] in keys:
+                summary["skipped"].append({"tab_id": tab_id, "reason": "conversation_already_designated"})
+                continue
+            route_to = self.policy.auto_route_to if self.policy.auto_route_to in keys else None
+            route_from = None
+            if self.policy.auto_route_from in keys:
+                source_index = keys.index(self.policy.auto_route_from)
+                if source_index not in self.routes:
+                    route_from = self.policy.auto_route_from
+            if route_to is None and route_from is None:
+                summary["skipped"].append({"tab_id": tab_id, "reason": "no_applicable_route_template"})
+                continue
+            target = ConversationTarget(
+                tab_id, entry["origin"], entry["conversation_key"],
+                window_id=self.policy.authorized_window_id,
+                profile_id=self.policy.authorized_profile_id)
+            try:
+                self.add_target(target, route_to=route_to, route_from=route_from)
+            except ValueError as exc:
+                summary["skipped"].append({"tab_id": tab_id, "reason": f"refused:{exc}"})
+                continue
+            summary["added"].append({"tab_id": tab_id,
+                                     "conversation_key": entry["conversation_key"]})
+        return summary
 
     def add_target(self, target: ConversationTarget, *, route_to: str | None = None,
                    route_from: str | None = None) -> int:
@@ -1416,8 +1583,9 @@ class OwnerScopedRelay:
         if target.tab_id in {b.tab_id for b in self.bindings} \
                 or target.conversation_key in keys:
             raise ValueError("tab or conversation already designated")
-        if len(self.bindings) >= 16:
-            raise ValueError("participant limit reached")
+        if (self.policy.max_participants is not None
+                and len(self.bindings) >= self.policy.max_participants):
+            raise ValueError("participant cap reached (policy max_participants; transparent refusal)")
         new_index = len(self.bindings)
         new_routes = dict(self.routes)
         if route_to is not None:
@@ -1449,9 +1617,9 @@ class OwnerScopedRelay:
                 or binding.origin != target.origin
                 or binding.conversation_key != target.conversation_key
                 or (target.window_id is not None
-                    and getattr(binding, "window_id", None) != target.window_id)
+                    and not _identity_matches(getattr(binding, "window_id", None), target.window_id))
                 or (target.profile_id is not None
-                    and getattr(binding, "profile_id", None) != target.profile_id)
+                    and not _identity_matches(getattr(binding, "profile_id", None), target.profile_id))
                 or not isinstance(binding.binding_id, str) or not binding.binding_id
                 or binding.binding_id in {b.binding_id for b in self.bindings}
                 or type(binding.expires_at) not in (int, float)
@@ -1464,6 +1632,10 @@ class OwnerScopedRelay:
         self.cursors.append(cursor)
         self.routes = new_routes
         self._rebuild_rules()
+        self._notify_engine_routes(
+            [(self.bindings[src].conversation_key, self.bindings[dst].conversation_key)
+             for src, dst in sorted(new_routes.items())
+             if src == new_index or dst == new_index])
         if not self._transport_state_ready():
             self.stop("transport_not_armed")
             raise PermissionError("transport status does not confirm all immutable bindings")
@@ -1562,7 +1734,7 @@ class OwnerScopedRelay:
                     ("origin", binding.origin),
                     ("window_id", getattr(binding, "window_id", None)),
                     ("profile_id", getattr(binding, "profile_id", None))):
-                if expected_value is not None and key in row and row[key] != expected_value:
+                if expected_value is not None and key in row and not _identity_matches(row[key], expected_value):
                     return False
         return True
 
@@ -1686,15 +1858,24 @@ class OwnerScopedRelay:
         return None, "continuation_unverified", self._PORTION_CHARS, False
 
     def _exact_owner_action(self, source_index: int, text: str) -> str | None:
-        """Exact owner rules only; input text is compared as opaque bytes."""
+        """Exact owner rules only; input text is compared as opaque bytes.
+
+        Owner-authored wildcard rules (source "*") apply to any
+        designated source — including tabs added after arming — but
+        exact-source rules take precedence over wildcard rules, and a
+        wildcard relay never overrides an exact-source hold/stop.
+        """
         source = self.bindings[source_index].conversation_key
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        for rule in self.policy.owner_rules:
-            if rule.source_conversation_key == source and (
-                rule.text_sha256 == digest
-                or (rule.text_sha256 is None and rule.action in {"hold", "stop"})
-            ):
-                return rule.action
+        for wanted in (source, "*"):
+            if wanted == "*" and source == "*":
+                continue
+            for rule in self.policy.owner_rules:
+                if rule.source_conversation_key == wanted and (
+                    rule.text_sha256 == digest
+                    or (rule.text_sha256 is None and rule.action in {"hold", "stop"})
+                ):
+                    return rule.action
         return None
 
     def _owner_action(self, source_index: int, text: str) -> str:

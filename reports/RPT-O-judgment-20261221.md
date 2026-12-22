@@ -431,3 +431,53 @@ durable ids, window/profile surfacing, discovery/release capabilities,
 owner-draft preservation in send) — all optional-when-present on the O
 side, no Z change required for current combined behavior. No merge,
 no live sends, no real browser control activated.
+
+## Round 8 — owner-authorized participation, no fixed tab limit, C route wiring
+
+Manager combined review at O `d613d14` + Z `5b85048` + C `d02630b`
+(794 passed): owner clarified any number of accessible tabs/new tabs in
+an owner-designated window, no per-tab/per-message approval after arm;
+O's hard 16 maximum and per-target designation posture, C's fixed
+SessionJudge routes, and C's >4k prompt refusal were flagged.
+
+O changes:
+- **No fixed participant limit.** The 16 maximum is gone. Structural
+  sanity bound is 4096 in `SessionRules`; `RelayPolicy.max_participants`
+  is a configurable transparent cap (default None = unbounded),
+  enforced explicitly at start/add and reported in `status()`
+  (participants, routes, cap, auto-add flag) — never silent loss.
+- **Owner-authorized auto-participation.** Arm-time policy may
+  designate `authorized_window_id`/`authorized_profile_id` +
+  `auto_add_authorized=True` + a route template
+  (`auto_route_to`/`auto_route_from`). `sync_authorized_tabs()` then
+  adds discovered tabs the transport *proves* are in the designated
+  window/profile with reliable origin/conversation identity and an
+  applicable template route — no per-tab approval. Unknown window
+  identity, other-window/profile tabs, and identity-incomplete tabs
+  are skipped transparently (named reasons in the summary), never
+  made participants; reliably identifying source/destination is
+  unchanged (designate validates exactly, baseline without replay).
+- **Judgment for new tabs without re-arm.** Owner instructions may
+  use wildcard source `"*"` (clauses and exact rules; exact-source
+  rules take precedence), applying arm-time owner instructions to
+  later-authorized tabs. Engines exposing `add_route(src, dst)` are
+  notified of each arm-authorized new pair (the coordinated C
+  capability); a refusing engine stops the session fail-closed.
+  Engines without it (C `SessionJudge` today) hold unlisted pairs —
+  proven against the actual C class at `d02630b` in the combined
+  tree, including the add_route-wired path processing end-to-end.
+- **Long text:** O delivers the full text to the judge intact
+  (context bound 200k, proven at 10,006 chars); portions are created
+  only after a whole-text decision, never from a truncated prefix.
+  C-side in-parts provider processing remains C's coordination item.
+
+Exact-SHA combined validation (O worktree overlaid with Z `5b85048`
+incl. MCP suites and C `d02630b` `owner_judge.py`/`provider_router.py`/
+`test_c_owner_judge.py`; httpx installed in the scratch venv only):
+**all suites green — 758 passed before the interop test was added,
+1 env-only failure resolved by adding C's router+httpx (103/103 C
+tests pass)**; final combined re-run numbers are posted on PR #229.
+O `core.py` sha256
+`aec98c47960286c521cf9ef112e4a16c1ca3b099b65f38d656fddcf1c2b9e565`.
+Z MCP upstream-output parsing remains Z's flagged blocker (not O
+files). No merge, no live sends, PR open.
