@@ -417,6 +417,15 @@ class TabInfo:
     active: bool
     selected: bool
     yours: bool
+    # Discovery identity for coordinator auto-sync: derived only when
+    # the reported URL proves them (origin from a complete
+    # scheme://authority prefix; conversation key only from an
+    # untruncated URL). None means unknown — never guessed.
+    # ``profile_id`` likewise stays None while no host surface
+    # reports a per-tab profile (Browser MCP descriptors do not).
+    origin: str | None = None
+    conversation_key: str | None = None
+    profile_id: str | None = None
 
 
 @dataclass(frozen=True)

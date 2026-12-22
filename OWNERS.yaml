@@ -91,6 +91,7 @@
     "src/assistant/modes.py",
     "src/assistant/offline_queue.py",
     "src/assistant/organiser.py",
+    "src/assistant/owner_judge.py",
     "src/assistant/persona.py",
     "src/assistant/planner.py",
     "src/assistant/planner_llm.py",

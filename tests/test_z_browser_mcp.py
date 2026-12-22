@@ -937,7 +937,7 @@ def test_new_tab_flow_and_fallback_host_capability_gate():
 
     legacy = ScopedTabTransport(LegacyHost())
     with pytest.raises(HostError) as exc:
-        legacy.list_tabs()
+        legacy.list_tabs("s1")
     assert exc.value.reason == "tab_management_unavailable"
 
 
@@ -1151,7 +1151,7 @@ def test_transport_discovery_session_scoped_and_stop_gated():
     found = transport.list_tabs("s1")
     assert {t.tab_id for t in found} == {tab_a, tab_b}
     assert {t.tab_id for t in transport.discover_tabs("s1")} == {tab_a, tab_b}
-    assert {t.tab_id for t in transport.list_tabs()} == {tab_a, tab_b}
+    assert {t.tab_id for t in transport.list_tabs("s1")} == {tab_a, tab_b}
     transport.stop("s1")
     with pytest.raises(HostError) as exc:
         transport.list_tabs("s1")
@@ -1211,3 +1211,51 @@ def test_no_tab_count_cap_on_z_side():
     ids = {server.add_tab(FakeMcpPage(path=f"/chat/c{i}", conversation_key=f"c{i}")) for i in range(40)}
     assert {t.tab_id for t in transport.list_tabs("s1")} == ids
     assert len(host.list_tabs()) == 40
+
+
+# --------------------------------------------------------------- discovery descriptors
+
+
+def test_tabinfo_carries_proven_origin_and_conversation_key():
+    server, host, _clock, _transport = make_world()
+    a = server.add_tab(FakeMcpPage(path="/chat/conv-1", conversation_key="conv-1"))
+    b = server.add_tab(FakeMcpPage(path="/other/page", conversation_key=None))
+    infos = {t.tab_id: t for t in host.list_tabs()}
+    assert infos[a].origin == ARENA
+    assert infos[a].conversation_key == "conv-1"
+    assert infos[b].origin == ARENA
+    assert infos[b].conversation_key is None
+    # Window/profile remain honestly unknown on this host surface.
+    assert infos[a].window_id is None and infos[a].window_known is False
+    assert infos[a].profile_id is None
+
+
+def test_tabinfo_truncated_url_never_yields_half_key():
+    server, host, _clock, _transport = make_world()
+    long_key = "k" * 200
+    page = FakeMcpPage(path="/chat/" + long_key, conversation_key=long_key)
+    tab_id = server.add_tab(page)
+    info = {t.tab_id: t for t in host.list_tabs()}[tab_id]
+    assert info.url_truncated is True
+    assert info.conversation_key is None  # truncated path: never a half key
+    assert info.origin == ARENA  # authority prefix + delimiter survived
+    # Opened tabs carry the exact (untruncated) URL, so both derive.
+    opened = host.open_tab("https://arena.example/chat/conv-9")
+    assert opened.origin == ARENA and opened.conversation_key == "conv-9"
+    assert opened.url_truncated is False
+
+
+def test_transport_list_tabs_signature_takes_session():
+    # O's coordinator probes arity: a required session parameter must
+    # be visible so discovery is session-scoped (stop-gated).
+    import inspect
+
+    sig = inspect.signature(ScopedTabTransport.list_tabs)
+    required = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        and p.default is inspect.Parameter.empty
+        and p.name != "self"
+    ]
+    assert [p.name for p in required] == ["session_id"]

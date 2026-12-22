@@ -866,6 +866,21 @@ class Config:
         """Did the owner's config file name this key (vs a merged default)?"""
         return key in self.explicit_keys.get(section, set())
 
+    def judge_section(self) -> dict:
+        """The owner's judge settings, raw (HR-C-4): exactly the four keys
+        `JudgeSettings` requires, None when the owner's file does not name
+        one. No defaults are invented here — validation (known provider,
+        exact model, call bounds, timeout bound) lives in the judge's own
+        `JudgeSettings`, and an incomplete/invalid section must refuse
+        arming rather than degrade. Never log the returned values."""
+        section = self.section("judge")
+        return {
+            "provider": section.get("provider"),
+            "model": section.get("model"),
+            "max_calls_per_day": section.get("max_calls_per_day"),
+            "timeout_seconds": section.get("timeout_seconds"),
+        }
+
     def model_for_role(self, role: str) -> str:
         gemini = self.section("gemini")
         if role == "voice":
@@ -1258,6 +1273,21 @@ def validate_config(config: Config) -> dict:
                 "warnings": [], "detail": "INVALID: config root must be a table"}
 
     for sec, sec_val in raw.items():
+        if sec == "judge":
+            # HR-C-4: [judge] has no defaults by design (all four keys are
+            # required when judgment is enabled); JudgeSettings owns value
+            # validation at arm time. Doctor still names a non-table
+            # section and any key outside the four the judge reads.
+            if not isinstance(sec_val, dict):
+                errors.append(f"section [judge] must be a table, not "
+                              f"{type(sec_val).__name__}")
+                continue
+            for key in sec_val:
+                if not key.startswith("_") and key not in (
+                        "provider", "model", "max_calls_per_day",
+                        "timeout_seconds"):
+                    warnings.append(f"unknown key [judge] {key}")
+            continue
         if sec not in DEFAULTS:
             warnings.append(f"unknown section [{sec}]")
             continue

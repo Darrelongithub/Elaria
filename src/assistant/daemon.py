@@ -272,6 +272,11 @@ class Daemon:
             f"elaria_ipc_principal_{id(self)}", default=None)
         self._ipc_method: ContextVar[str | None] = ContextVar(
             f"elaria_ipc_method_{id(self)}", default=None)
+        # Judged relay sessions (HR-C-4): the transport is injected by
+        # whoever constructs browser-link objects; None means relay
+        # arming refuses fail-closed (never unjudged).
+        self.relay_transport = None
+        self._relay_sessions: dict = {}
         config.ensure_dirs()
         self.store = Store(config.db_path)
         from .provider_router import create_provider_router
@@ -1271,6 +1276,8 @@ class Daemon:
             "phone.approve": self._phone_approve,
             "phone.reject": self._phone_reject,
             "phone.revoke": self._phone_revoke,
+            "relay.arm": self._relay_arm,
+            "relay.stop": self._relay_stop,
         }
 
     def _require_ipc_owner(self) -> IpcPrincipal:
@@ -1280,6 +1287,202 @@ class Daemon:
             raise PermissionError(
                 "state-changing IPC requires the daemon's authenticated local owner")
         return principal
+
+    # -- judged relay arming (HR-C-4) -----------------------------------------
+    #
+    # The judge is built once from the daemon's own provider router so
+    # quota/ledger counting stays single-sourced. Arming always goes
+    # through owner_judgment_policy with the socket's SO_PEERCRED
+    # principal; instruction text/clauses come from the (owner-only)
+    # request, never from tab/message content. Any refusal — no router,
+    # no/invalid settings, judge module unavailable, unproven routes —
+    # is returned to the owner as text; judgment NEVER falls back to
+    # unjudged relay. Window identity is never invented: window-scoped
+    # routes arm only when transport discovery proves both endpoints
+    # inside the owner-designated window.
+
+    def _build_owner_judge(self):
+        router = getattr(self, "provider_router", None)
+        if router is None:
+            raise PermissionError(
+                "the judge cannot run: daemon has no provider router"
+                " (judge_no_router)")
+        try:
+            from .owner_judge import JudgeSettings, OwnerJudge
+        except Exception:
+            raise PermissionError(
+                "the judge cannot run: judge module unavailable"
+                " (judge_unavailable)") from None
+        try:
+            settings = JudgeSettings(**self.config.judge_section())
+        except (TypeError, ValueError) as exc:
+            raise PermissionError(
+                f"the judge cannot run: {exc} (judge_settings)") from None
+        try:
+            return OwnerJudge(router, settings)
+        except TypeError:
+            raise PermissionError(
+                "the judge cannot run: daemon has no provider router"
+                " (judge_no_router)") from None
+
+    def _judge_routes(self, params, transport) -> tuple:
+        raw = params.get("routes")
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise PermissionError(
+                "the judge cannot run: no directed routes designated"
+                " (judge_route)")
+        routes = []
+        for pair in raw:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or type(pair[0]) is not str or not pair[0]
+                    or type(pair[1]) is not str or not pair[1]):
+                raise PermissionError(
+                    "the judge cannot run: malformed directed route"
+                    " (judge_route)")
+            routes.append((pair[0], pair[1]))
+        window_id = params.get("window_id")
+        if window_id is not None:
+            try:
+                tabs = transport.list_tabs(params["session_id"])
+            except Exception:
+                raise PermissionError(
+                    "the judge cannot run: designated-window tabs cannot"
+                    " be proven (judge_route)") from None
+            proven = set()
+            for tab in tabs or ():
+                if (getattr(tab, "window_known", False) is True
+                        and getattr(tab, "window_id", None) is not None
+                        and str(tab.window_id) == str(window_id)
+                        and getattr(tab, "conversation_key", None)):
+                    proven.add(tab.conversation_key)
+            for src, dst in routes:
+                if src not in proven or dst not in proven:
+                    raise PermissionError(
+                        "the judge cannot run: route endpoint not proven"
+                        " in the designated window (judge_route)")
+        return tuple(routes)
+
+    def _arm_judged_relay_policy(self, params):
+        """(session_id, transport, targets, policy, routes) for a judged
+        arm, or PermissionError/ValueError refusal. No fallback."""
+        if not isinstance(params, dict):
+            raise ValueError("relay arm params must be an object")
+        session_id = params.get("session_id")
+        if type(session_id) is not str or not session_id:
+            raise ValueError("session_id is required")
+        self._require_ipc_owner()
+        transport = getattr(self, "relay_transport", None)
+        if transport is None:
+            raise PermissionError(
+                "the judge cannot run: relay transport unavailable"
+                " (judge_unavailable)")
+        judge = self._build_owner_judge()
+        try:
+            from .owner_judge import owner_judgment_policy
+            from .hands.core import (ConversationTarget, InstructionClause,
+                                     OwnerInstructions)
+        except Exception:
+            raise PermissionError(
+                "the judge cannot run: judge module unavailable"
+                " (judge_unavailable)") from None
+        raw_instructions = params.get("instructions")
+        if not isinstance(raw_instructions, dict):
+            raise ValueError("instructions are required")
+        clauses = []
+        for clause in raw_instructions.get("clauses") or ():
+            if not isinstance(clause, dict):
+                raise ValueError("malformed instruction clause")
+            clauses.append(InstructionClause(
+                source_conversation_key=clause.get("source_conversation_key"),
+                condition=clause.get("condition"),
+                action=clause.get("action"),
+                terms=tuple(clause.get("terms") or ()),
+            ))
+        instructions = OwnerInstructions(
+            instruction_id=raw_instructions.get("instruction_id"),
+            text=raw_instructions.get("text"),
+            clauses=tuple(clauses),
+        )
+        routes = self._judge_routes(params, transport)
+        allow_new = params.get("allow_new_routes", False)
+        if type(allow_new) is not bool:
+            raise ValueError("allow_new_routes must be a boolean")
+        limits = {}
+        for key in ("ttl_seconds", "max_messages", "max_per_minute",
+                    "authorized_window_id", "authorized_profile_id",
+                    "auto_add_authorized"):
+            if key in params:
+                limits[key] = params[key]
+        if params.get("window_id") is not None \
+                and "authorized_window_id" not in limits:
+            limits["authorized_window_id"] = params["window_id"]
+        policy = owner_judgment_policy(
+            judge, instructions, self._require_ipc_owner(), routes,
+            allow_new_routes=allow_new, **limits)
+        targets = []
+        for raw_target in params.get("targets") or ():
+            if not isinstance(raw_target, dict):
+                raise ValueError("malformed relay target")
+            extra = {}
+            if raw_target.get("window_id") is not None:
+                extra["window_id"] = raw_target["window_id"]
+            if raw_target.get("profile_id") is not None:
+                extra["profile_id"] = raw_target["profile_id"]
+            targets.append(ConversationTarget(
+                tab_id=raw_target.get("tab_id"),
+                origin=raw_target.get("origin"),
+                conversation_key=raw_target.get("conversation_key"),
+                **extra,
+            ))
+        return session_id, transport, tuple(targets), policy, routes
+
+    async def _relay_arm(self, params):
+        try:
+            session_id, transport, targets, policy, routes = \
+                self._arm_judged_relay_policy(params)
+        except (PermissionError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        sessions = getattr(self, "_relay_sessions", None)
+        if sessions is None:
+            sessions = self._relay_sessions = {}
+        if session_id in sessions:
+            return {"ok": False, "error": "relay session already armed"}
+        try:
+            from .hands.core import OwnerScopedRelay
+        except Exception:
+            return {"ok": False,
+                    "error": "the judge cannot run: relay unavailable"
+                             " (judge_unavailable)"}
+        relay = OwnerScopedRelay.start(
+            transport, session_id, targets, policy,
+            owner_armed=True, routes=routes)
+        sessions[session_id] = relay
+        return {"ok": True, "session_id": session_id, "state": "armed",
+                "targets": len(targets)}
+
+    async def _relay_stop(self, params):
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        if type(session_id) is not str or not session_id:
+            return {"ok": False, "error": "session_id is required"}
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        relay = sessions.pop(session_id, None)
+        if relay is None:
+            return {"ok": False, "error": "unknown relay session"}
+        stop = getattr(relay, "stop", None)
+        if callable(stop):
+            try:
+                stop("owner_stop")
+            except TypeError:
+                stop()
+        transport_stop = getattr(getattr(self, "relay_transport", None),
+                                 "stop", None)
+        if callable(transport_stop):
+            try:
+                transport_stop(session_id)
+            except Exception:
+                pass  # relay already stopped; transport latch is best-effort
+        return {"ok": True, "session_id": session_id, "state": "stopped"}
 
     async def handle(self, method: str, params: dict, writer=None) -> dict:
         principal_token = method_token = None

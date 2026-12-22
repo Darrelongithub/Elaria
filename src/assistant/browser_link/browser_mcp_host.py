@@ -121,6 +121,44 @@ def _str_or_none(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _origin_and_key(
+    url: str | None, *, truncated: bool, path_pattern: str
+) -> tuple[str | None, str | None]:
+    """Derive (origin, conversation_key) only where the URL proves them.
+
+    Origin: scheme://authority at the very start. When the URL was
+    truncated by the listing surface, the authority counts as proven
+    only if a path delimiter survived after it (otherwise the cut may
+    have landed inside the authority). Conversation key: from the
+    adapter's path pattern, only for untruncated URLs — a truncated
+    path can cut a key in half, and a half key must never sync.
+    """
+    origin: str | None = None
+    key: str | None = None
+    if not isinstance(url, str) or not url:
+        return None, None
+    m = re.match(r"^(https?)://([^/?#\s]+)", url)
+    if m:
+        authority = m.group(2)
+        if "@" in authority:  # userinfo is not part of an origin
+            authority = authority.rsplit("@", 1)[-1]
+        proven = True
+        if truncated:
+            rest = url[m.end():]
+            proven = bool(rest) and rest[0] in "/?#"
+        if proven and authority:
+            origin = f"{m.group(1)}://{authority}"
+    if not truncated:
+        try:
+            km = re.search(path_pattern, url)
+        except re.error:
+            km = None
+        if km and km.groups():
+            cand = km.group(1)
+            key = cand if isinstance(cand, str) and cand else None
+    return origin, key
+
+
 class BrowserMcpHost:
     """BrowserHost + TabManagingHost over a Browser MCP client."""
 
@@ -679,10 +717,16 @@ class BrowserMcpHost:
             marks = [w for w in ("yours", "active") if w in mark_text]
             rest = rest[: mm.start()].strip()
         url = rest or None
+        url_truncated = bool(url and len(url) >= 120)
+        origin, conv_key = _origin_and_key(
+            url, truncated=url_truncated, path_pattern=self._conversation_path_pattern
+        )
         return TabInfo(
             tab_id=tab_id,
             url=url,
-            url_truncated=bool(url and len(url) >= 120),
+            url_truncated=url_truncated,
+            origin=origin,
+            conversation_key=conv_key,
             title=title if isinstance(title, str) else None,
             window_id=window_id,
             window_known=window_id is not None,
@@ -752,10 +796,16 @@ class BrowserMcpHost:
             if info.tab_id == tab_id:
                 title_obj = info
                 break
+        exact = exact_url if isinstance(exact_url, str) else None
+        origin, conv_key = _origin_and_key(
+            exact, truncated=False, path_pattern=self._conversation_path_pattern
+        )
         return TabInfo(
             tab_id=tab_id,
-            url=exact_url if isinstance(exact_url, str) else None,
+            url=exact,
             url_truncated=False,
+            origin=origin,
+            conversation_key=conv_key,
             title=title_obj.title if title_obj else None,
             window_id=title_obj.window_id if title_obj else None,
             window_known=bool(title_obj and title_obj.window_known),

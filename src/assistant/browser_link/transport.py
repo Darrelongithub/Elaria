@@ -404,19 +404,20 @@ class ScopedTabTransport:
             raise HostError("tab_management_unavailable")
         return fn
 
-    def list_tabs(self, session_id: str | None = None):
+    def list_tabs(self, session_id: str):
         """Content-free enumeration of accessible tabs (no message
-        content; discovery never designates). With a session_id, a
-        stopped session refuses; O's coordinator treats any refusal
-        as clean unavailability and keeps its session untouched."""
-        if session_id is not None:
-            if type(session_id) is not str or not session_id:
-                raise HostError("invalid_session")
-            if session_id in self._load()["stopped"]:
-                raise HostError("session_stopped")
+        content; discovery never designates). Session-scoped: a
+        stopped session refuses ``session_stopped``; O's coordinator
+        treats any refusal as clean unavailability and keeps its
+        session untouched. (Required positional: callers probing the
+        signature for a session argument must find one.)"""
+        if type(session_id) is not str or not session_id:
+            raise HostError("invalid_session")
+        if session_id in self._load()["stopped"]:
+            raise HostError("session_stopped")
         return self._tab_capability("list_tabs")()
 
-    def discover_tabs(self, session_id: str | None = None):
+    def discover_tabs(self, session_id: str):
         return self.list_tabs(session_id)
 
     def release_binding(self, binding: TabBinding) -> None:

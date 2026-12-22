@@ -632,3 +632,88 @@ failures; manager real-pytest at these heads already passed
 Z head requested. Uncertain-send, Stop, and draft gates
 unchanged; still no live sends, installs, or real-site contact;
 selectors/completion remain UNVERIFIED.
+
+## 13. Addendum — discovery descriptors + HR-C-4 judge wiring (manager final-check round)
+
+Manager final combined check (O `cfc923b` + Z `372e5ae` + C
+`43504f9`: 828 passed / 1 skipped, upstream-frame repro parses)
+asked Z to prioritize HR-C-4/#235 daemon+config arming wiring and
+the Browser MCP designated-window/new-tab discovery gap together,
+without inventing window/profile identity.
+
+Discovery descriptors (enables O `sync_authorized_tabs`):
+`TabInfo` gains `origin`, `conversation_key`, `profile_id`
+(defaults None). The MCP host derives origin/conversation key
+only where the reported URL proves them: origin from a complete
+scheme://authority prefix (when the listing truncated the URL,
+only if a path delimiter survived after the authority —
+otherwise the cut may have landed inside it); conversation key
+only from untruncated URLs (a truncated path could halve a key;
+half keys never sync). Opened tabs use the exact eval-read URL,
+so both fields derive there. `profile_id` stays None — no
+pinned-engine surface reports a per-tab profile. Window
+identity likewise has no verified source: the pinned engine's
+command outputs never print `windowId` (protocol carries it;
+`tab list` drops it), so descriptors keep `window_id=None`,
+`window_known=False`. Explicit safe fallback, preserved:
+O sync skips unknown-window tabs transparently
+(`window_identity_unavailable`), window-scoped arming refuses,
+and Z-side `designate_window` still fails closed — unknown is
+surfaced, never fabricated. Transport discovery is now
+session-scoped with a REQUIRED `session_id` (O's arity probe
+passes it, so the stopped-session gate actually engages).
+
+HR-C-4 wiring (Z-owned `OWNERS.yaml`, `config.py`, `daemon.py`):
+1. Ownership map: `src/assistant/owner_judge.py` added to
+   cluster C (one line; guard regression test asserts the map).
+2. Config: `Config.judge_section()` returns exactly the four
+   `JudgeSettings` keys, raw, None when unnamed — no defaults
+   invented. `validate_config` knows `[judge]` (table check +
+   unknown-key warnings; value validation stays in
+   `JudgeSettings`, the single source of truth).
+3. Daemon: `_build_owner_judge()` constructs `OwnerJudge` from
+   the daemon's own `provider_router` (quota counted once) +
+   `JudgeSettings(**config.judge_section())`; missing router /
+   unavailable judge module / invalid settings refuse with
+   coded `PermissionError` text. `_arm_judged_relay_policy`
+   takes instruction text/clauses from the owner-only request,
+   principal ONLY from `_require_ipc_owner()` (SO_PEERCRED
+   ContextVar), routes from the request — and, when a
+   `window_id` is designated, requires transport discovery to
+   prove BOTH endpoints inside that window (unknown never
+   joins, unprovable routes refuse rather than silently drop).
+   Arms via `owner_judgment_policy` → `OwnerScopedRelay.start(
+   ..., owner_armed=True, routes=...)`; handlers `relay.arm` /
+   `relay.stop` return refusal text as `{ok: False, error}` —
+   judgment never falls back to unjudged relay. The transport
+   is an injected daemon attribute (`relay_transport`, default
+   None → arming refuses), so no browser objects are
+   constructed implicitly by the daemon. Limits pass through a
+   whitelist (`ttl_seconds`, `max_messages`, `max_per_minute`,
+   `authorized_window_id`, `authorized_profile_id`,
+   `auto_add_authorized`); unknown limit keys are not forwarded.
+
+Tests: descriptor derivation (proven/truncated/half-key cases,
+opened-tab exactness, O-arity signature) and 14 wiring tests
+with stubbed judge/coordinator modules — happy arm (daemon
+router identity, principal passthrough, routes into both policy
+and start), non-owner refusal, missing/invalid settings,
+missing router, unavailable module, verbatim policy-refusal
+propagation with no start, window-proven vs window-unknown
+routes, transport-less refusal, clean `{}` error dict,
+duplicate-arm + stop lifecycle, config section/doctor behavior,
+ownership map. Daemon/config/ipc suites that need a live
+daemon fixture fail identically under the local shim with and
+without this change (verified by stash A/B); manager real-pytest
+covers them.
+
+Verification: standalone Z suites 210 passed / 0 failed /
+1 skipped. Combined isolated tree (O `cfc923b` archive + C
+`43504f9` judge + this Z overlay incl. daemon/config/OWNERS):
+O coordinator/orchestrator/judgment/injection/typing + Z
+capacity/survey/link/transport/mcp/judge-wiring = 405 passed /
+0 failed / 1 skipped; Node harness ALL PASS (26 checks); real
+`owner_judge`/`hands.core` signature smoke in the combined tree
+passes (wiring calls match). Real-pytest re-run at O `cfc923b` +
+C `43504f9` + this Z head requested. Gates unchanged; no live
+sends, installs, or real-site contact.
