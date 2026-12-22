@@ -608,7 +608,7 @@ def test_combined_z_transport_refuses_long_message_without_verified_continuation
     # continuation consent + protocol id. Works both where the shipped
     # transport enforces its registry (Z >= aa169b6) and where it has no
     # evidence interface at all (coordinator refuses pre-send).
-    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _, _, page_a, page_b, _transport, app = z_world(_z_long_policy())
     text = ("Māua 🚀\nline 雪\n" * 700) + "終わり"
     page_a.seed("assistant", text)
     tick = app.poll_once()
