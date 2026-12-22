@@ -22,7 +22,9 @@ Parts    A message that does not fit one call is sent as at most `MAX_MESSAGE_PA
          accepted it at arming (`judge_multipart` otherwise), because separate part verdicts
          cannot prove whole-message meaning. A part-judged message that runs out of time or
          budget is `judge_deferred` with the parts already judged kept for the next attempt,
-         never silently refused.
+         never silently refused. What is kept is bound to the owner's instruction digest, the
+         route, the provider and model, and the exact split: an edited instruction set, a
+         different model or a different plan never inherits an earlier part verdict.
 Cost     One call per part, and at most `max_calls_per_day` counted in the shared ledger with
          failures included. A message whose parts cannot be afforded is held, not part-judged.
 Time     `timeout_seconds` is one part's deadline and `MAX_JUDGE_SECONDS` caps a whole message.
@@ -31,10 +33,15 @@ Failure  Every problem is a hold with a fixed reason code. Nothing is retried.
 Routes   The judge approves only the directed conversation pairs the owner designated. A route
          may be added during a session only through the same authenticated owner path
          (`SessionJudge.extend_routes`), never from a message, a page or a config value alone.
+         An owner clause whose source is `*` applies to every designated route; it is bound to
+         the message's source before the clauses are read, and it can only hold or stop, because
+         arming refuses a relay clause.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import os
 import queue
@@ -48,6 +55,7 @@ from dataclasses import dataclass
 from .cost import LedgerWriteError, day_start_iso, provider_cost_report
 from .hands.core import (
     BoundedInstructionJudge,
+    InstructionClause,
     JudgmentContext,
     JudgmentDecision,
     OwnerInstructions,
@@ -77,6 +85,7 @@ _BREAK_WINDOW = 200        # prefer to cut a part at a line or space this close 
 _MAX_ANSWER_CHARS = 500
 _PROGRESS_SECONDS = 600.0  # how long a partly judged message is remembered for a later attempt
 _MAX_PROGRESS = 8          # partly judged messages remembered at once
+WILDCARD_SOURCE = "*"      # O's clause source meaning "every designated conversation"
 
 _PROMPT_SOURCE = """
 You check one message before it passes from one AI assistant to another. Both work on the
@@ -343,7 +352,7 @@ class OwnerJudge:
         self.last_reason = ""
         self._router = router
         self._runtime = router.config.socket_path.parent  # where the halt flag lives
-        self._progress: dict[tuple[str, str, str, str], tuple[int, float]] = {}
+        self._progress: dict[tuple[str, ...], tuple[int, str, float]] = {}
         self._progress_lock = threading.Lock()
 
     def calls_today(self) -> int:
@@ -445,6 +454,9 @@ class OwnerJudge:
         return decision
 
     def _decide(self, context: JudgmentContext, allow_multipart: bool) -> JudgmentDecision:
+        # A wildcard clause is the owner saying "every conversation we designated": bind it to
+        # this message's source before anything reads the clauses. It can only narrow.
+        context = _for_source(context)
         # The owner's own hold and stop clauses need no model. They can only refuse.
         by_clause = BoundedInstructionJudge().decide(context)
         if by_clause.action != "relay" and not by_clause.ambiguous:
@@ -483,28 +495,54 @@ class OwnerJudge:
             return _hold("judge_halted")
         return answer if isinstance(answer, JudgmentDecision) else _read_answer(answer, nonce)
 
-    def _progress_key(self, context: JudgmentContext) -> tuple[str, str, str, str]:
-        return (context.session_id, context.text_sha256,
-                context.source_conversation_key, context.other_conversation_key)
+    def _progress_key(self, context: JudgmentContext) -> tuple[str, ...]:
+        """Everything an earlier part verdict rests on. Change any of it and nothing is reused.
 
-    def _resume_at(self, context: JudgmentContext) -> int:
-        """How many parts of this exact message were already judged and relayed."""
+        The owner's instruction digest covers the id, the text and every clause, so an edited
+        instruction set cannot inherit parts judged under the old one; the provider and model are
+        in the key so a differently configured judge cannot inherit them either. The exact split
+        is checked separately, in `_resume_at`.
+        """
+        return (context.session_id, context.instructions.digest if context.instructions else "",
+                context.source_conversation_key, context.other_conversation_key,
+                context.text_sha256, self.settings.provider, self.settings.model)
+
+    def _resume_at(self, context: JudgmentContext, plan: str) -> int:
+        """How many parts of this exact message, split this exact way, were already relayed."""
         with self._progress_lock:
             saved = self._progress.get(self._progress_key(context))
             if saved is None:
                 return 0
-            index, expires = saved
-            if time.monotonic() >= expires:
+            index, plan_digest, expires = saved
+            if plan_digest != plan or time.monotonic() >= expires:
                 self._progress.pop(self._progress_key(context), None)
                 return 0
             return index
 
-    def _remember(self, context: JudgmentContext, next_index: int) -> None:
+    def _remember(self, context: JudgmentContext, next_index: int, plan: str) -> None:
         with self._progress_lock:
             if len(self._progress) >= _MAX_PROGRESS:
                 self._progress.pop(next(iter(self._progress)), None)
             self._progress[self._progress_key(context)] = (
-                next_index, time.monotonic() + _PROGRESS_SECONDS)
+                next_index, plan, time.monotonic() + _PROGRESS_SECONDS)
+
+    def deferred_parts(self, context: JudgmentContext) -> int:
+        """How many parts of this message are judged and waiting, for a caller that retries.
+
+        Zero means nothing is pending: the message was never part-judged, has finished, holds, or
+        the owner's instructions, the route, the split or the model changed since. A non-zero
+        answer means the same message, presented again unchanged, continues at that part.
+        """
+        context = _for_source(context)
+        if context.instructions is None:
+            return 0
+        capacity = self.part_room(context.instructions)
+        if capacity <= 0:
+            return 0
+        parts = _split_message(context.text, capacity)
+        if len(parts) > MAX_MESSAGE_PARTS:
+            return 0
+        return self._resume_at(context, _plan_digest(parts))
 
     def _forget(self, context: JudgmentContext) -> None:
         with self._progress_lock:
@@ -535,7 +573,8 @@ class OwnerJudge:
         if any(not part for part in parts) or "".join(parts) != context.text:
             return _hold("judge_partial")  # never approve text we cannot rebuild exactly
 
-        start = self._resume_at(context)
+        plan = _plan_digest(parts)
+        start = self._resume_at(context, plan)
         if start >= len(parts):
             self._forget(context)
             return JudgmentDecision("relay", reason_code="judge_relay")
@@ -553,13 +592,13 @@ class OwnerJudge:
         for index in range(start, len(parts)):
             remaining = deadline - (time.monotonic() - started)
             if remaining <= 0:
-                self._remember(context, index)
+                self._remember(context, index, plan)
                 return _hold("judge_deferred")
             if is_halted(self._runtime):
-                self._remember(context, index)
+                self._remember(context, index, plan)
                 return _hold("judge_halted")
             if index - start >= budget:
-                self._remember(context, index)
+                self._remember(context, index, plan)
                 return _hold("judge_deferred")  # not refused: come back with budget
             nonce = secrets.token_hex(8)
             prompt = _prompt(
@@ -573,7 +612,7 @@ class OwnerJudge:
             if decision.action != "relay" or decision.ambiguous or decision.owner_input_required:
                 self._forget(context)  # nothing is sent and the remaining parts are not judged
                 return decision
-            self._remember(context, index + 1)
+            self._remember(context, index + 1, plan)
             log_event("owner_judge.part", session_id=context.session_id, verdict="relay",
                       detail=f"part {index + 1} of {len(parts)}")
         self._forget(context)
@@ -653,6 +692,10 @@ class SessionJudge:
                   detail=f"added {len(added)} route(s), {total} in all")
         return added
 
+    def deferred_parts(self, context: JudgmentContext) -> int:
+        """How many parts of this message are judged and waiting to be continued."""
+        return self._judge.deferred_parts(context)
+
     def decide(self, context: JudgmentContext) -> JudgmentDecision:
         if type(context) is not JudgmentContext:
             return _hold("judge_invalid")
@@ -670,6 +713,48 @@ class SessionJudge:
         # The one-argument call is the older engine contract: a session not armed for parts works
         # with any engine, and an engine that never sees `allow_multipart` cannot widen itself.
         return self._judge.decide(context)
+
+
+_ACTION_RANK = {"relay": 0, "hold": 1, "stop": 2}
+
+
+def _clauses_for(instructions: OwnerInstructions, source_key: str) -> OwnerInstructions:
+    """The owner's clauses with each `*` clause written out for this message's source.
+
+    O's clause model allows a wildcard source. A wildcard clause can only hold or stop, because
+    `problem()` refuses to arm on a relay clause, so binding it to the route in hand narrows
+    judgment and can never add a destination or an authority. Where a wildcard clause and an
+    exact-source clause share a condition and terms, the more restrictive action is kept: the
+    bundle forbids duplicate clause keys, and holding when one of the two says hold is the
+    conservative reading.
+    """
+    if not any(clause.source_conversation_key == WILDCARD_SOURCE
+               for clause in instructions.clauses):
+        return instructions
+    merged: dict[tuple[str, str, tuple[str, ...]], InstructionClause] = {}
+    for clause in instructions.clauses:
+        source = (source_key if clause.source_conversation_key == WILDCARD_SOURCE
+                  else clause.source_conversation_key)
+        key = (source, clause.condition, clause.terms)
+        earlier = merged.get(key)
+        if earlier is None or _ACTION_RANK[clause.action] > _ACTION_RANK[earlier.action]:
+            merged[key] = InstructionClause(source, clause.condition, clause.action, clause.terms)
+    return OwnerInstructions(instructions.instruction_id, instructions.text, tuple(merged.values()))
+
+
+def _for_source(context: JudgmentContext) -> JudgmentContext:
+    """The same context, with the owner's wildcard clauses bound to this message's route."""
+    if context.instructions is None:
+        return context
+    instructions = _clauses_for(context.instructions, context.source_conversation_key)
+    if instructions is context.instructions:
+        return context
+    return dataclasses.replace(context, instructions=instructions)
+
+
+def _plan_digest(parts: tuple[str, ...]) -> str:
+    """Identifies one exact split of one message: same text, same capacity, same cuts."""
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def _check_routes(routes) -> tuple[tuple[str, str], ...]:
@@ -715,7 +800,9 @@ def owner_judgment_policy(judge: OwnerJudge, instructions: OwnerInstructions,
         routes = _check_routes(routes)
     except ValueError as exc:
         raise PermissionError(f"the judge cannot run: {exc} (judge_route)") from None
-    sources = {source for source, _ in routes}
+    sources = {source for source, _ in routes} | {WILDCARD_SOURCE}
+    # A wildcard clause applies to every designated conversation; it never designates one. The
+    # route set is checked above, so a wildcard cannot widen a destination or arm a new pair.
     if any(clause.source_conversation_key not in sources for clause in instructions.clauses):
         raise PermissionError(
             f"the judge cannot run: {REASONS['judge_route']} (judge_route)")

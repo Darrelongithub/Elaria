@@ -33,11 +33,13 @@ from assistant.ipc import IpcPrincipal
 from assistant.owner_judge import (
     MAX_MESSAGE_PARTS,
     REASONS,
+    WILDCARD_SOURCE,
     JudgeSettings,
     OwnerJudge,
     SessionJudge,
     _head,
     _payload,
+    _plan_digest,
     _prompt,
     _split_message,
     _tail,
@@ -840,6 +842,37 @@ def test_a_new_tab_the_owner_authorized_is_judged_without_re_arming(world):
     assert len(world.prompts) == 2  # both messages judged; none approved by route alone
 
 
+def test_a_wildcard_clause_covers_a_new_tab_the_owner_authorized(world):
+    """Exact-head integration with O's multi-conversation coordinator (skipped until it lands)."""
+    if "routes" not in inspect.signature(OwnerScopedRelay.start).parameters:
+        pytest.skip("this tree has O's two-tab coordinator only; run the O overlay to exercise it")
+    world.build()
+    instructions = OwnerInstructions("shop", RULES, (WILDCARD,))
+    policy = owner_judgment_policy(
+        world.judge, instructions, OWNER, CYCLE,
+        allow_new_routes=True, ttl_seconds=600, max_messages=50)
+    clock = Clock()
+    tabs = FakeScopedTransport(clock)
+    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c"), (44, "conv-d")):
+        tabs.add_page(tab_id, key)
+    targets = tuple(ConversationTarget(tab_id, "https://arena.ai", key)
+                    for tab_id, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")))
+    try:
+        relay = OwnerScopedRelay.start(tabs, "wild", targets, policy, owner_armed=True,
+                                       clock=clock, routes=CYCLE)
+    except ValueError as exc:  # O's own start() still refuses a `*` clause; HR-C-9
+        pytest.skip(f"O's coordinator does not accept a wildcard clause yet: {exc}")
+    assert relay.add_target(ConversationTarget(44, "https://arena.ai", "conv-d"),
+                            route_to="conv-a") == 3
+    tabs.append(44, role="assistant", text="A plain status line from the new tab.")
+    assert relay.poll_once().status == "processed"
+    assert delivered(tabs, 11) == ["A plain status line from the new tab."]
+    # The same wildcard clause holds the text it names, from that same new tab.
+    tabs.append(44, role="assistant", text="the secret plan")
+    assert relay.poll_once().status == "paused"
+    assert delivered(tabs, 11) == ["A plain status line from the new tab."]
+
+
 def test_without_arm_time_authorization_a_new_tab_cannot_be_relayed(world):
     """The judge declines the route, so O's new participant holds instead of being judged."""
     if "routes" not in inspect.signature(OwnerScopedRelay.start).parameters:
@@ -851,6 +884,104 @@ def test_without_arm_time_authorization_a_new_tab_cannot_be_relayed(world):
     tabs.append(44, role="assistant", text="From a tab the owner did not authorize here.")
     assert relay.poll_once().status == "paused"
     assert delivered(tabs, 11) == [] and world.prompts == []
+
+
+WILDCARD = InstructionClause(WILDCARD_SOURCE, "contains_any", "hold", ("secret",))
+
+
+def wildcard_engine(world, *, clauses=(WILDCARD,), routes=ROUTES):
+    """C's session policy for a wildcard clause. O's coordinator start is exercised separately."""
+    world.build()
+    instructions = OwnerInstructions("shop", RULES, clauses)
+    policy = owner_judgment_policy(world.judge, instructions, OWNER, routes, ttl_seconds=600)
+    world.rules = instructions
+    return policy.judgment_engine
+
+
+def test_a_wildcard_clause_arms_and_holds_that_text(world):
+    """O's clause model allows `*`; the owner meant "in every conversation I designated"."""
+    engine = wildcard_engine(world)
+    decision = engine.decide(context("the secret plan is ready", world.rules))
+    assert (decision.action, decision.reason_code) == ("hold", "clause_hold")
+    assert world.prompts == []
+
+
+def test_a_wildcard_clause_leaves_other_text_alone(world):
+    engine = wildcard_engine(world)
+    assert engine.decide(context("the cart totals are checked", world.rules)).action == "relay"
+    assert len(world.prompts) == 1
+
+
+def test_a_wildcard_clause_still_cannot_designate_a_destination(world):
+    """A wildcard binds clauses to a route; it never adds one. An undesignated pair still holds."""
+    engine = wildcard_engine(world)
+    elsewhere = context("the secret plan", world.rules, source="conv-c", other="conv-b")
+    assert engine.decide(elsewhere).reason_code == "judge_route"
+    assert engine.routes() == ROUTES
+
+
+def test_a_wildcard_relay_clause_still_refuses_to_arm(world):
+    with pytest.raises(PermissionError, match="relay_clause"):
+        wildcard_engine(world, clauses=(
+            InstructionClause(WILDCARD_SOURCE, "always", "relay", ()),))
+
+
+def test_a_wildcard_and_an_exact_clause_keep_the_more_restrictive_action(world):
+    """The bundle forbids two clauses with one condition and terms, so the two must merge."""
+    engine = wildcard_engine(world, clauses=(
+        WILDCARD, InstructionClause("conv-a", "contains_any", "stop", ("secret",))))
+    forward = engine.decide(context("the secret plan", world.rules))
+    assert (forward.action, forward.reason_code) == ("stop", "clause_stop")
+    reverse = engine.decide(context("the secret plan", world.rules,
+                                    source="conv-b", other="conv-a"))
+    assert (reverse.action, reverse.reason_code) == ("hold", "clause_hold")
+
+
+def test_earlier_parts_are_bound_to_the_owner_instructions(world):
+    """An edited instruction set never inherits parts judged under the old one."""
+    world.build(max_calls_per_day=2).arm()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    probe = context(text, world.rules)
+    assert world.judge.decide(probe, allow_multipart=True).reason_code == "judge_deferred"
+    assert world.judge.deferred_parts(probe) == 2
+    edited = OwnerInstructions("shop", RULES + " Prefer short replies.", ())
+    assert world.judge.deferred_parts(dataclasses.replace(probe, instructions=edited)) == 0
+    # A different destination or a different text is a different message too.
+    assert world.judge.deferred_parts(dataclasses.replace(
+        probe, other_conversation_key="conv-c")) == 0
+    assert world.judge.deferred_parts(dataclasses.replace(probe, text=text + " ")) == 0
+
+
+def test_a_stored_part_count_is_bound_to_the_exact_split(world):
+    world.arm()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    probe = context(text, world.rules)
+    parts = _split_message(text, world.judge.part_room(world.rules))
+    world.judge._remember(probe, 1, _plan_digest(parts))
+    assert world.judge.deferred_parts(probe) == 1
+    world.judge._remember(probe, 1, "a different split")
+    assert world.judge.deferred_parts(probe) == 0
+
+
+def test_parts_are_reachable_through_arming_and_the_coordinator(world):
+    """The whole path: armed for parts, judged part by part, then sent as the original text."""
+    world.arm(**CONTINUATIONS).allow_long_sends()
+    text = "".join(f"row {index:03d}: cart totals are checked.\n" for index in range(200))
+    assert world.hear(text)[0] == "processed"
+    assert len(world.prompts) > 1 and world.sent == [text]
+    assert world.judge.status(world.rules)["pending_parts"] == 0
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "O stops the session on any hold and has already advanced the cursor, so judge_deferred is "
+    "never re-presented; HR-C-9 asks O for a bounded retry of the same source message"))
+def test_the_coordinator_presents_a_deferred_message_again(world):
+    world.build(max_calls_per_day=1).arm().allow_long_sends()
+    text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
+    assert world.hear(text)[0] == "paused"
+    assert world.judge.last_reason == "judge_deferred" and world.sent == []
+    # A coordinator that keeps the message instead of stopping would look at it again.
+    assert world.relay.poll_once().status == "processed"
 
 
 def test_a_clause_for_an_undesignated_conversation_cannot_arm(world):
