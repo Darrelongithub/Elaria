@@ -1245,3 +1245,134 @@ def test_global_attribute_cannot_bypass_per_binding_evidence():
     )
     assert out3.state is SendState.REFUSED, out3
     assert page3.click_count == 0
+
+
+# ---------------- review round 4: known capacity < 2000 enforced at dispatch
+
+
+def _cap_world(capacity=1000, continuation=False):
+    _clock, _host, page, transport = make_world()
+    binding = designate(transport)
+    reg = transport.register_long_message_evidence(
+        binding,
+        single_draft_capacity_chars=capacity,
+        continuation_verified=continuation,
+    )
+    assert reg["ok"] is True, reg
+    return page, transport, binding
+
+
+def _owner_texts(page):
+    return [m["text"] for m in page.messages if m.get("speaker") == "owner"]
+
+
+def test_known_capacity_1000_fit_boundary_and_over_refusals():
+    # Exactly at capacity: one draft, one click, exact text.
+    page, transport, binding = _cap_world()
+    out = transport.send(binding, "a" * 1000, attempt_id="cap-fit")
+    assert out.state is SendState.CONFIRMED, out
+    assert out.parts_total == 1
+    assert page.click_count == 1
+    assert "".join(_owner_texts(page)) == "a" * 1000
+
+    # One over, the reviewer's 1500 repro, and the 2000 boundary:
+    # all over the KNOWN capacity -> refuse pre-dispatch, zero
+    # clicks, nothing truncated, nothing portioned without consent.
+    for n, tag in ((1001, "cap-1001"), (1500, "cap-1500"), (2000, "cap-2000")):
+        page, transport, binding = _cap_world()
+        out = transport.send(binding, "b" * n, attempt_id=tag)
+        assert out.state is SendState.REFUSED, (n, out)
+        assert page.click_count == 0
+        assert _owner_texts(page) == []
+
+
+def test_known_capacity_over_with_consent_but_unverified_continuation_refuses():
+    # Consent alone is not verified continuation.
+    page, transport, binding = _cap_world(continuation=False)
+    out = transport.send(
+        binding, "c" * 1500, attempt_id="cap-nocont", portion_consent=True
+    )
+    assert out.state is SendState.REFUSED, out
+    assert out.reason == "continuation_unverified"
+    assert page.click_count == 0
+    assert _owner_texts(page) == []
+
+
+def test_known_capacity_verified_portions_sized_at_capacity_exact():
+    page, transport, binding = _cap_world(continuation=True)
+    text = ("word " * 500) + "tail"  # 2504 chars, newline-free
+    out = transport.send(
+        binding, text, attempt_id="cap-portions", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    chunks = _owner_texts(page)
+    assert out.parts_total == len(chunks) == 3
+    assert page.click_count == 3
+    assert all(len(c) <= 1000 for c in chunks)  # sized at VERIFIED capacity
+    assert "".join(chunks) == text  # exact reassembly, never truncated
+
+    # Exactly 2000 chars at capacity 1000: two 1000-char portions.
+    page, transport, binding = _cap_world(continuation=True)
+    out = transport.send(
+        binding, "d" * 2000, attempt_id="cap-2000p", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    assert _owner_texts(page) == ["d" * 1000, "d" * 1000]
+
+
+def test_known_capacity_kwarg_also_enforced_below_2000():
+    _clock, _host, page, transport = make_world()
+    binding = designate(transport)
+    out = transport.send(
+        binding, "e" * 1500, attempt_id="cap-kwarg",
+        single_draft_capacity_chars=1000,
+    )
+    assert out.state is SendState.REFUSED, out
+    assert page.click_count == 0
+
+
+def test_known_capacity_astral_unicode_boundaries():
+    # Capacity counts code points for drafting; astral chars are
+    # never halved and never truncated to fit.
+    page, transport, binding = _cap_world()
+    text = "🚀" * 1000  # 1000 code points, 2000 UTF-16 units
+    out = transport.send(binding, text, attempt_id="cap-astral-fit")
+    assert out.state is SendState.CONFIRMED, out
+    assert _owner_texts(page) == [text]
+
+    page, transport, binding = _cap_world(continuation=True)
+    text = "🚀" * 1500
+    out = transport.send(
+        binding, text, attempt_id="cap-astral-portions", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    chunks = _owner_texts(page)
+    assert all(len(c) <= 1000 for c in chunks)
+    assert "".join(chunks) == text
+
+    page, transport, binding = _cap_world()
+    out = transport.send(binding, "🚀" * 1001, attempt_id="cap-astral-over")
+    assert out.state is SendState.REFUSED, out
+    assert page.click_count == 0
+    assert _owner_texts(page) == []
+
+
+def test_known_capacity_is_per_destination_not_borrowed():
+    _clock, host, page_a, transport = make_world()
+    page_b = FakePage(conversation="conv-b")
+    host.pages[202] = page_b
+    bind_a = designate(transport, tab_id=101, session="s1", key="conv-main")
+    bind_b = designate(transport, tab_id=202, session="s1", key="conv-b")
+    assert transport.register_long_message_evidence(
+        bind_b, single_draft_capacity_chars=1000, continuation_verified=True
+    )["ok"] is True
+    # 1500 chars to B (known cap 1000, no consent) refuses...
+    out_b = transport.send(bind_b, "f" * 1500, attempt_id="cap-wrong-b")
+    assert out_b.state is SendState.REFUSED, out_b
+    assert page_b.click_count == 0
+    # ...while A (no known capacity) sends the same length as one
+    # ordinary <=2000 draft: B's evidence neither blocks nor helps A.
+    out_a = transport.send(bind_a, "f" * 1500, attempt_id="cap-wrong-a")
+    assert out_a.state is SendState.CONFIRMED, out_a
+    assert out_a.parts_total == 1
+    assert page_a.click_count == 1

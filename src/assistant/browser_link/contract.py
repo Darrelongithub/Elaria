@@ -324,8 +324,11 @@ class BrowserHost(Protocol):
     registry, are settable by nobody, and are never consulted by
     dispatch — evidence for one destination can never authorize a
     send to another. Dispatch re-checks the registry for the
-    actual destination binding, and a one-draft receipt requires
-    ``parts_total == 1``.
+    actual destination binding and enforces the known capacity
+    before EVERY dispatch — even below PORTION_CHARS: over-capacity
+    text is portioned at the verified capacity only with explicit
+    consent + verified continuation, else refused pre-click; never
+    truncated. A one-draft receipt requires ``parts_total == 1``.
     """
 
     def probe(self, tab_id: int) -> dict:

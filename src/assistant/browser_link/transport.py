@@ -825,9 +825,14 @@ class ScopedTabTransport:
            readback cap refuses BEFORE dispatch
            (``readback_cap_exceeded``): it could never confirm.
         2. **Portions (fail-closed fallback).** Otherwise the text is
-           split at PORTION_CHARS only with explicit
+           split into ordered portions — sized at the verified
+           capacity when one is known (even below PORTION_CHARS),
+           else at PORTION_CHARS — only with explicit
            ``portion_consent`` AND verified continuation evidence
            (`continuation_verified` kwarg or registered evidence).
+           Known capacity is enforced before EVERY dispatch:
+           over-capacity text without consent/verification refuses
+           pre-click; nothing is ever truncated to fit.
            ``require_verified_continuation`` defaults True — the
            production path fails closed; pass False ONLY in fixtures
            that intentionally model an already-verified receiver.
@@ -867,6 +872,14 @@ class ScopedTabTransport:
             return SendOutcome(
                 SendState.REFUSED, "readback_cap_exceeded", attempt_id, parts_total=1
             )
+        # Verified-capacity enforcement BEFORE every dispatch: a
+        # known per-destination capacity binds even below
+        # PORTION_CHARS — a 1500-char text to a capacity-1000 binding
+        # is NOT a normal single draft. Over-capacity text goes only
+        # as ordered portions of at most `capacity` chars, and only
+        # with explicit consent + verified continuation; otherwise
+        # it refuses pre-dispatch (never truncated, never sent over
+        # the measured limit, zero clicks).
         single_draft = capacity is not None and len(text) <= capacity
         if single_draft:
             portions = [text]
@@ -879,6 +892,31 @@ class ScopedTabTransport:
                         attempt_id,
                         parts_total=len(portions),
                     )
+        elif capacity is not None:
+            portions = split_portions(text, cap=capacity)
+            for portion in portions:
+                bad_portion = validate_portion(portion, cap=capacity)
+                if bad_portion is not None:
+                    return SendOutcome(
+                        SendState.REFUSED,
+                        bad_portion,
+                        attempt_id,
+                        parts_total=len(portions),
+                    )
+            if not portion_consent:
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "portion_consent_required",
+                    attempt_id,
+                    parts_total=len(portions),
+                )
+            if require_verified_continuation and not continuation_verified:
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "continuation_unverified",
+                    attempt_id,
+                    parts_total=len(portions),
+                )
         else:
             portions = split_portions(text)
             for portion in portions:

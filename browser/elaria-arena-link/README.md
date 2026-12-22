@@ -175,7 +175,11 @@ properties are read-only diagnostics derived from the live
 registry (no setters; assignment raises), are never trusted by
 the coordinator, and are never consulted by `send()` — so another
 destination's evidence can never mint a send here, and consent
-alone never authorizes portions.
+alone never authorizes portions. A known capacity is enforced
+before EVERY dispatch, even below 2000 chars (e.g. a 1500-char
+text to a capacity-1000 binding refuses pre-click, or portions at
+≤1000 chars with consent + verified continuation) — never
+truncated, never dispatched over the measured limit.
 
 Scan honesty: a post-send readback scan is tainted
 (incomplete ⇒ UNCERTAIN, never CONFIRMED) by ANY uninspectable
