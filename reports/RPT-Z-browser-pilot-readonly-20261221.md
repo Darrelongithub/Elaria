@@ -783,3 +783,52 @@ Combined isolated tree (O `cfc923b` + C `43504f9` + this Z):
 order independence verified (wiring↔orchestrator both orders).
 Real-pytest re-run at O `cfc923b` + C `43504f9` + this Z head
 requested. No live sites/sends; nothing activated or deployed.
+
+## 15. Addendum — lifecycle blockers fixed (streaming waiting, latch-first shutdown)
+
+Synced merged main first (`7f3211d` → `c3813e0`, O lane #229;
+clean merge, no conflicts in Z paths). Manager review of
+`d1cffd7` (856 passed real-pytest) reproduced two lifecycle
+blockers against the real loop; both fixed in `daemon.py`
+(+ `BrowserMcpHost.close`):
+
+1. **Streaming `waiting` is nonterminal.** The loop continued
+   only on `idle`/`processed`, so O's
+   `RelayTick("waiting", ..., "source_streaming")` killed it and
+   the completed message never relayed. `waiting` now continues
+   (the coordinator dispatches nothing on such ticks; unknown
+   statuses still fail safe as paused/terminal). Real-coordinator
+   regression: A streaming + B complete → B→A relays while A is
+   incomplete, ticks record `waiting`, A completes → exactly one
+   send of the exact text.
+2. **Latch-first stop/shutdown.** `_stop_relay_entry` now:
+   (1) latches coordinator (`relay.stop`) and transport
+   (`transport.stop(session_id)`) FIRST — thread workers cannot
+   be cancelled, so the latches are what fail a still-running
+   poll closed (no new dispatch, host stop-latch engaged);
+   (2) sets the stop event, cancels the loop task, drains with a
+   bounded `wait_for` (a latched worker may outlive the bound);
+   (3) records `stopped`. Ticks arriving after the latch are
+   discarded by the loop — an in-flight click is never recorded
+   as a successful delivery. `_relay_stop` uses the helper;
+   `aclose` awaits `_shutdown_relay_sessions()` (latch all +
+   bounded close of transport host resources via
+   `BrowserMcpHost.close` → MCP client close, or channel close).
+   Regression tests: stop during a blocked poll (latches assert
+   before release; in-flight tick discarded; no further polls),
+   shutdown latch + transport close, and real-coordinator stop
+   during a gated in-flight click (status STOPPED while blocked;
+   after release exactly one click landed, state `stopped`, no
+   processed success recorded, no retry).
+
+Window scope remains unavailable on the Browser MCP path
+(honestly unknown; sync skips transparently) — not claimed as
+completed integration.
+
+Verification: standalone Z 226 passed / 0 failed / 1 skipped
+(real-coordinator integration now runs in-tree post-merge).
+Combined isolated tree (merged-main O + C `43504f9` judge + this
+Z): 462 passed / 0 failed / 1 skipped incl. new
+`test_o_multiroute`; Node ALL PASS (26); wiring↔orchestrator
+pair order-clean. Real-pytest re-run at merged main + this head
+requested. No live sends; nothing activated/deployed.

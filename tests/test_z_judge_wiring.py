@@ -779,3 +779,221 @@ def test_real_coordinator_transport_integration():
             assert page_b2.clicks == 1  # never auto-retried
 
     asyncio.run(main2())
+
+
+# --------------------------------------------------------------- lifecycle blockers (manager round)
+
+
+def test_loop_waiting_tick_is_nonterminal():
+    seq = [
+        types.SimpleNamespace(status="waiting", detail="source_streaming", processed=0),
+        types.SimpleNamespace(status="waiting", detail="source_streaming", processed=0),
+        types.SimpleNamespace(status="processed", detail="", processed=1),
+        types.SimpleNamespace(status="idle", detail="", processed=0),
+    ]
+    relay = FakeRelay()
+    relay.tick_plan = lambda n: seq[min(n - 1, len(seq) - 1)]
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(lambda: relay.polls >= 4)
+            entry = daemon._relay_sessions["s1"]
+            assert entry["state"] == "running"  # waiting did not kill the loop
+            assert (await daemon._relay_stop({"session_id": "s1"}))["ok"] is True
+
+    asyncio.run(main())
+
+
+def _blocking_relay(release):
+    relay = FakeRelay()
+
+    def plan(n):
+        release.wait(10)
+        return types.SimpleNamespace(status="processed", detail="", processed=1)
+
+    relay.tick_plan = plan
+    return relay
+
+
+def test_stop_during_blocked_poll_latches_before_drain():
+    import threading
+
+    release = threading.Event()
+    relay = _blocking_relay(release)
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(lambda: relay.polls >= 1)
+            entry = daemon._relay_sessions["s1"]
+            stop_task = asyncio.create_task(
+                daemon._relay_stop({"session_id": "s1"}))
+            await asyncio.sleep(0.15)
+            # Latches engage BEFORE the blocked worker is released:
+            assert relay.active is False
+            assert daemon.relay_transport.stopped == ["s1"]
+            assert entry["state"] in ("stopping", "stopped")
+            release.set()
+            out = await asyncio.wait_for(stop_task, timeout=5)
+            assert out["ok"] is True
+            await asyncio.sleep(0.05)
+            assert relay.polls == 1  # no further polls after latch
+            assert entry["state"] == "stopped"
+            assert entry["last_tick"] is None  # in-flight tick discarded, not success
+
+    asyncio.run(main())
+
+
+def test_shutdown_latches_sessions_and_closes_transport():
+    import threading
+
+    release = threading.Event()
+    relay = _blocking_relay(release)
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+    closed = []
+    daemon.relay_transport._host = types.SimpleNamespace(
+        close=lambda: closed.append(1))
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(lambda: relay.polls >= 1)
+            entry = daemon._relay_sessions["s1"]
+            await daemon._shutdown_relay_sessions(drain_timeout=0.2)
+            assert relay.active is False
+            assert daemon.relay_transport.stopped == ["s1"]
+            assert closed == [1]
+            assert entry["state"] == "stopped"
+            release.set()
+            await asyncio.sleep(0.05)
+            assert relay.polls == 1
+            assert entry["last_tick"] is None
+
+    asyncio.run(main())
+
+
+def _real_world():
+    """Real coordinator/transport world; skips when the tree lacks the
+    real coordinator API. Only the judge-policy factory is stubbed
+    (returning a real RelayPolicy)."""
+    import inspect as _inspect
+
+    try:
+        from assistant.hands.core import OwnerScopedRelay, RelayPolicy
+        capable = ("routes" in _inspect.signature(OwnerScopedRelay.start).parameters
+                   and hasattr(OwnerScopedRelay, "sync_authorized_tabs")
+                   and hasattr(OwnerScopedRelay, "poll_once"))
+    except Exception:
+        capable = False
+    if not capable:
+        pytest.skip("real coordinator API not present in this tree")
+
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import ARENA, FakeBrowserMcpServer, FakeMcpPage
+
+    judge_mod = make_fake_owner_judge()
+
+    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, **limits):
+        kw = {"ttl_seconds": 600, "default_action": "relay"}
+        kw.update(limits)
+        return RelayPolicy(**kw)
+
+    judge_mod.owner_judgment_policy = real_policy
+    server = FakeBrowserMcpServer()
+    transport = ScopedTabTransport(BrowserMcpHost(server))
+    page_a = FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a")
+    page_b = FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b")
+    tab_a = server.add_tab(page_a)
+    tab_b = server.add_tab(page_b)
+    params = arm_params(
+        ttl_seconds=600,
+        targets=[
+            {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
+            {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
+        ],
+    )
+    return server, transport, page_a, page_b, judge_mod, params
+
+
+def test_real_streaming_waiting_then_complete_independent_routes():
+    server, transport, page_a, page_b, judge_mod, params = _real_world()
+    daemon, _p = make_daemon(
+        transport=transport, relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            assert (await daemon._relay_arm(params))["ok"] is True
+            page_a.seed("assistant", "streaming body", complete_state="streaming")
+            page_b.seed("assistant", "independent from b")
+            # B -> A proceeds while A is still streaming (independent routes);
+            # A -> B dispatches nothing while its source is incomplete.
+            assert await wait_until(
+                lambda: any(r["text"] == "independent from b" for r in page_a.rows),
+                timeout=8.0)
+            assert page_b.clicks == 0
+            entry = daemon._relay_sessions["s1"]
+            assert await wait_until(
+                lambda: (entry.get("last_tick") or {}).get("status") == "waiting",
+                timeout=8.0)
+            assert entry["state"] == "running"
+            for row in page_a.rows:
+                if row["text"] == "streaming body":
+                    row["complete_state"] = "complete"
+            assert await wait_until(
+                lambda: any(r["text"] == "streaming body" for r in page_b.rows),
+                timeout=8.0)
+            await asyncio.sleep(0.15)
+            sent = [r for r in page_b.rows if r["text"] == "streaming body"]
+            assert len(sent) == 1 and page_b.clicks == 1  # exactly one send
+            assert (await daemon._relay_stop({"session_id": "s1"}))["ok"] is True
+
+    asyncio.run(main())
+
+
+def test_real_stop_during_click_in_flight_is_not_success():
+    import threading
+
+    server, transport, page_a, page_b, judge_mod, params = _real_world()
+    entered = threading.Event()
+    gate = threading.Event()
+    orig_deliver = page_b.deliver_click
+
+    def gated_deliver():
+        entered.set()
+        gate.wait(10)
+        orig_deliver()
+
+    page_b.deliver_click = gated_deliver
+    daemon, _p = make_daemon(
+        transport=transport, relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            assert (await daemon._relay_arm(params))["ok"] is True
+            entry = daemon._relay_sessions["s1"]
+            relay = entry["relay"]
+            page_a.seed("assistant", "in flight text")
+            assert await wait_until(lambda: entered.is_set(), timeout=8.0)
+            stop_task = asyncio.create_task(
+                daemon._relay_stop({"session_id": "s1"}))
+            await asyncio.sleep(0.2)
+            # Latched while the click is still blocked in the worker:
+            assert relay.active is False
+            assert transport.status("s1")["state"] == "STOPPED"
+            gate.set()
+            out = await asyncio.wait_for(stop_task, timeout=8.0)
+            assert out["ok"] is True
+            await asyncio.sleep(0.2)
+            assert page_b.clicks == 1  # the in-flight click landed once...
+            assert entry["state"] == "stopped"
+            last = entry.get("last_tick")
+            # ...but was never recorded as a successful delivery.
+            assert last is None or last.get("status") != "processed"
+
+    asyncio.run(main())

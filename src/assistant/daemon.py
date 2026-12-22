@@ -1532,6 +1532,8 @@ class Daemon:
             owner_armed=True, routes=routes)
         entry = {
             "relay": relay,
+            "transport": transport,
+            "session_id": session_id,
             "task": None,
             "stop_event": asyncio.Event(),
             "state": "armed",
@@ -1574,8 +1576,16 @@ class Daemon:
             try:
                 tick = await asyncio.to_thread(relay.poll_once)
             except Exception as exc:  # coordinator blew up: record, stop looping
+                if stop_event.is_set():
+                    break
                 entry["state"] = "failed"
                 entry["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                break
+            if stop_event.is_set():
+                # Stopped while this poll was in flight (the worker
+                # thread cannot be cancelled): discard the tick. A
+                # click already dispatched is uncertain by definition
+                # and must never be recorded here as a success.
                 break
             if isinstance(tick, dict):
                 t_status, t_detail = tick.get("status"), tick.get("detail", "")
@@ -1587,7 +1597,12 @@ class Daemon:
                 "detail": str(t_detail)[:200],
                 "at": time.time(),
             }
-            if t_status not in ("idle", "processed"):
+            # "waiting" (source still streaming) is NONTERMINAL: the
+            # coordinator dispatches nothing for that tick and the
+            # message completes on a later poll. Terminal statuses
+            # (paused/stopped/expired, uncertain sends included) end
+            # the loop; anything unknown fails safe as paused.
+            if t_status not in ("idle", "processed", "waiting"):
                 entry["state"] = (
                     t_status if t_status in ("paused", "stopped", "expired")
                     else "paused")
@@ -1612,16 +1627,80 @@ class Daemon:
             entry["state"] = "stopped"
         entry["task"] = None
 
-    def _shutdown_relay_sessions(self):
+    async def _stop_relay_entry(self, entry, reason="owner_stop", *,
+                                drain_timeout=5.0):
+        """Latch, then drain — in that order, always.
+
+        Thread-cancellation cannot stop a worker inside `poll_once`
+        (asyncio.to_thread), so the fail-closed latches engage FIRST:
+        the coordinator stops accepting work and the transport latch
+        refuses any new dispatch, including from that still-running
+        worker. Only then is the loop task cancelled and awaited
+        with a bounded drain; a worker that outlives the drain is
+        already latched out, and its tick is discarded by the loop.
+        """
+        relay = entry.get("relay") if isinstance(entry, dict) else entry
+        if isinstance(entry, dict):
+            entry["state"] = "stopping"
+        stop = getattr(relay, "stop", None)
+        if callable(stop):
+            try:
+                stop(reason)
+            except TypeError:
+                try:
+                    stop()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        transport = None
+        session_id = None
+        if isinstance(entry, dict):
+            transport = entry.get("transport")
+            session_id = entry.get("session_id")
+        if transport is None:
+            transport = getattr(self, "relay_transport", None)
+        transport_stop = getattr(transport, "stop", None)
+        if callable(transport_stop) and session_id:
+            try:
+                transport_stop(session_id)
+            except Exception:
+                pass  # coordinator latch already engaged; best-effort
+        if isinstance(entry, dict):
+            event = entry.get("stop_event")
+            if event is not None:
+                event.set()
+            task = entry.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(task, return_exceptions=True),
+                        timeout=drain_timeout,
+                    )
+                except TimeoutError:
+                    pass  # latched worker may outlive the drain bound
+            entry["state"] = "stopped"
+            entry["task"] = None
+
+    async def _close_relay_transport(self):
+        transport = getattr(self, "relay_transport", None)
+        if transport is None:
+            return
+        host = getattr(transport, "_host", None)
+        close = getattr(host, "close", None) or getattr(transport, "close", None)
+        if callable(close):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(close), timeout=5.0)
+            except Exception:
+                pass
+
+    async def _shutdown_relay_sessions(self, *, drain_timeout=5.0):
         sessions = getattr(self, "_relay_sessions", None) or {}
         for entry in list(sessions.values()):
-            if isinstance(entry, dict):
-                event = entry.get("stop_event")
-                if event is not None:
-                    event.set()
-                task = entry.get("task")
-                if task is not None and not task.done():
-                    task.cancel()
+            await self._stop_relay_entry(
+                entry, reason="shutdown", drain_timeout=drain_timeout)
+        await self._close_relay_transport()
 
     async def _relay_stop(self, params):
         self._require_ipc_owner()
@@ -1632,28 +1711,9 @@ class Daemon:
         entry = sessions.pop(session_id, None)
         if entry is None:
             return {"ok": False, "error": "unknown relay session"}
-        relay = entry.get("relay") if isinstance(entry, dict) else entry
-        if isinstance(entry, dict):
-            event = entry.get("stop_event")
-            if event is not None:
-                event.set()
-            task = entry.get("task")
-            if task is not None and not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        stop = getattr(relay, "stop", None)
-        if callable(stop):
-            try:
-                stop("owner_stop")
-            except TypeError:
-                stop()
-        transport_stop = getattr(getattr(self, "relay_transport", None),
-                                 "stop", None)
-        if callable(transport_stop):
-            try:
-                transport_stop(session_id)
-            except Exception:
-                pass  # relay already stopped; transport latch is best-effort
+        if isinstance(entry, dict) and not entry.get("session_id"):
+            entry["session_id"] = session_id
+        await self._stop_relay_entry(entry, reason="owner_stop")
         return {"ok": True, "session_id": session_id, "state": "stopped"}
 
     async def _relay_status(self, params):
@@ -6030,7 +6090,7 @@ class Daemon:
         if self._stop_event is not None:
             self._stop_event.set()
         try:
-            self._shutdown_relay_sessions()
+            await self._shutdown_relay_sessions()
         except Exception:  # noqa: S110 - relay loop stop must never block shutdown
             pass
         # Event capture first: bounded best-effort finalize (assembles the

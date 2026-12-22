@@ -818,6 +818,12 @@ class BrowserMcpHost:
     def select_tab(self, tab_id: int) -> None:
         self._select(tab_id)
 
+    def close(self) -> None:
+        """Close the underlying MCP client transport (daemon shutdown)."""
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()
+
     def close_tab(self, tab_id: int) -> None:
         """Close a tab this session opened (engine-enforced: tabs the
         session did not open stay open and the call errors)."""
