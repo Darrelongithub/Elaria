@@ -383,10 +383,22 @@ class JournalLog:
         """Structural check of the whole journal. Binary, with numbers.
 
         Violations found: observations with an unknown action, actions with a
-        duplicate observation, unknown/missing outcomes, or unpaired actions.
-        ``ok`` is True only when there are zero violations AND every action
-        has exactly one observation. An empty journal verifies clean with
-        zero records — and says so, rather than implying coverage.
+        duplicate observation, unknown/missing outcomes, unpaired actions,
+        and duplicate action IDs (BUG-B11: an append-only journal of uuid4
+        IDs cannot legitimately hold the same ID twice — a repeat is
+        corruption or tampering, counted and failed closed, never a silent
+        overwrite of the first record's counts). ``ok`` is True only when
+        there are zero violations AND every action has exactly one
+        observation.
+
+        Counting is identity-based: ``actions`` counts distinct action IDs,
+        ``duplicate_action_ids`` counts every action record whose ID was
+        already seen (so actions + duplicate_action_ids = total action
+        records), and an observation pairs with its ID however many times
+        that ID appears — matching ``observe()``/``outstanding()``/
+        ``pairs()``, which all resolve by ID. An empty journal verifies
+        clean with zero records — and says so, rather than implying
+        coverage.
         """
         actions: dict[str, int] = {}
         observations = 0

@@ -198,6 +198,37 @@ def test_destination_appearing_after_policy_check_is_never_overwritten(
     assert src.exists() and src.read_bytes() == b"incoming"
 
 
+def test_bug_b11_dangling_symlink_destination_never_overwritten(config, tmp_path):
+    """BUG-B11 (end-to-end): a broken symlink where the move would land is
+    an existing destination. check_operation used to say "within policy"
+    (exists() follows symlinks → dangling reports False); now the policy
+    sends the source to _Conflicts, the link survives untouched, and undo
+    restores the original tree byte-for-byte.
+    """
+    root = tmp_path / "docs"
+    src = aged(root / "a" / "invoice.txt", "incoming")
+    victim = root / "Finance" / "invoice.txt"
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.symlink_to(root / "Finance" / "no-such-target.txt")  # dangling
+    store, executor, spec = setup(config, tmp_path, root)
+    index(config, store, spec)
+    before = tree_state(root)
+    plan_id = manual_plan(store, root, [{"src": src}])
+
+    report = executor.apply_plan(plan_id, spec, allow_tripwire=True)
+
+    assert report.applied == 0 and report.conflicts == 1, report.refused
+    assert not report.refused
+    # the dangling link is never clobbered and never resolved away
+    assert victim.is_symlink() and not victim.exists()
+    # the source was preserved in _Conflicts — never lost, never on the victim
+    assert not src.exists()
+    assert (root / "_Conflicts" / "invoice.txt").read_bytes() == b"incoming"
+    undo = executor.undo(plan_id=plan_id)
+    assert undo["problems"] == [] and undo["undone"] == 1
+    assert tree_state(root) == before
+
+
 def test_cross_device_move_is_copy_verify_mark_then_unlink(
         config, tmp_path, monkeypatch):
     root = tmp_path / "docs"

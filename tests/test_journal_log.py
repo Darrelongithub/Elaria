@@ -14,6 +14,7 @@ import pytest
 
 from assistant.safety import PolicyDecision
 from assistant.safety_journal import (
+    JOURNAL_VERSION,
     OUTCOME_FAILED,
     OUTCOME_OK,
     OUTCOME_REFUSED,
@@ -225,6 +226,9 @@ def test_clean_journal_verifies_with_numbers(journal):
         with journal.governed("A", f"voice.op{n}"):
             pass
     result = journal.verify()
+    # Full output schema pinned, every counter zero — including
+    # duplicate_action_ids (BUG-B11's violation class, added 2026-12-22):
+    # a clean journal never holds a repeated action ID.
     assert result == {
         "ok": True,
         "path": str(journal.path),
@@ -235,8 +239,64 @@ def test_clean_journal_verifies_with_numbers(journal):
         "actions_with_multiple_observations": 0,
         "observations_unknown_action": 0,
         "duplicate_observations": 0,
+        "duplicate_action_ids": 0,
         "unknown_outcomes": 0,
     }
+
+
+def test_duplicate_action_ids_fail_verification_bug_b11(journal):
+    """BUG-B11 contract: a repeated action ID never verifies clean.
+
+    The masking repro — action(act_1), action(act_1),
+    observation(act_1) — used to return ok=True with unpaired_actions=0,
+    because the second action record overwrote the first in the count map
+    and the lone observation then "covered" it. Deliberate contract
+    (established 2026-12-22, verified by this test AND
+    tests/test_repair_pass_20261222.py):
+
+    * duplicate action records are violations — ``duplicate_action_ids``
+      counts every record whose ID was already seen, and ``ok`` is False;
+    * counting is identity-based: ``actions`` counts distinct IDs and an
+      observation pairs with its ID (actions + duplicate_action_ids =
+      total action records), matching observe()/outstanding()/pairs(),
+      which all resolve by ID — the ambiguity a duplicate creates is
+      flagged, never silently re-counted;
+    * the verdict is False whether or not the observation is present.
+    """
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    action = {
+        "v": JOURNAL_VERSION, "kind": "action", "id": "act_1",
+        "ts": "2026-12-22T00:00:00+00:00", "actor": "D",
+        "action": "test.dup", "target": None,
+        "correlation_id": "corr_1", "consent_present": False,
+        "consent_via": None, "detail": {},
+    }
+    observation = {
+        "v": JOURNAL_VERSION, "kind": "observation", "id": "obs_1",
+        "action_id": "act_1", "ts": "2026-12-22T00:00:01+00:00",
+        "actor": "D", "correlation_id": "corr_1",
+        "outcome": OUTCOME_OK, "detail": {},
+    }
+    journal.path.write_text(
+        "".join(json.dumps(r) + "\n" for r in (action, action, observation)),
+        encoding="utf-8")
+
+    masked = journal.verify()
+    assert masked["ok"] is False, "duplicate action ID verified clean (BUG-B11)"
+    assert masked["duplicate_action_ids"] == 1
+    # identity-based counting: one distinct ID, one observation, paired
+    assert masked["actions"] == 1
+    assert masked["observations"] == 1
+    assert masked["pairs"] == 1
+    assert masked["unpaired_actions"] == 0
+
+    # the verdict does not depend on the observation being present
+    journal.path.write_text(
+        json.dumps(action) + "\n" + json.dumps(action) + "\n",
+        encoding="utf-8")
+    bare = journal.verify()
+    assert bare["ok"] is False
+    assert bare["duplicate_action_ids"] == 1
 
 
 def test_empty_journal_verifies_clean_and_says_zero(journal):
