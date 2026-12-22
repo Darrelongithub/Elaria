@@ -131,20 +131,22 @@ def atspi():
         window_rect = (screen_x + dx, screen_y + dy, window_width, window_height)
         window_x, window_y = window_rect[:2]
         escaped = False
-        stack = [(window, True)]
+        stack = [(window, True, False)]
         visited = 0
         while stack and visited < 1000:
-            node, is_window = stack.pop()
+            node, is_window, sealed = stack.pop()
             visited += 1
             if node is None:
                 continue
             states = node.get_state_set()
             if not states.contains(Atspi.StateType.SHOWING):
                 continue
-            sensitive = node.get_role() == Atspi.Role.PASSWORD_TEXT
-            # Decide sensitivity before requesting any accessible content. Keep
-            # only a geometry tombstone, with a canonical role (not node text).
-            role = 'password text' if sensitive else node.get_role_name()
+            # Decide sensitivity before requesting any accessible content. A
+            # password field, a role that identifies nothing, and anything in a
+            # sealed subtree (see below) keep only a geometry tombstone, with a
+            # canonical role (not node text).
+            sensitive, role = (True, 'unknown') if sealed else _classify_role(node, Atspi)
+            rect = None
             component = node.get_component_iface()
             if component:
                 # SCREEN is needed to validate and place the top-level window.
@@ -170,10 +172,12 @@ def atspi():
                     if rect is not None and len(rows) < 150:
                         rows.append(['' if sensitive else node.get_name()[:256],
                                      role, rect, sensitive])
-            if sensitive:
-                # Do not expose content through descendants of a password node.
+            # Do not expose content through descendants of a password or
+            # unidentified node. An unidentified one with no tombstone to cover
+            # it is walked sealed: what is below gets tombstones, never reads.
+            if role == 'password text' or (sensitive and rect is not None):
                 continue
-            stack.extend((node.get_child_at_index(k), False)
+            stack.extend((node.get_child_at_index(k), False, sensitive)
                          for k in reversed(range(min(150, node.get_child_count()))))
         if escaped:
             # A partial accessibility tree must not become a partial target map.
@@ -299,6 +303,7 @@ def _classify_role(node, atspi):
     "password text". Identity is compared with the binding's own member and the
     name comes from ``get_role_name()``. A role that identifies nothing counts
     as sensitive: the node could be a password field. Read errors propagate.
+    Shared by the one-shot read and the watch walk.
     """
     role = node.get_role()
     if role == atspi.Role.PASSWORD_TEXT:
@@ -348,8 +353,8 @@ def _walk_window_tree(window_node, window_rect, atspi, *,
     its name/description/text/value nor its subtree is requested. D1
     geometry-only roles yield a row with no name key at all. ``escaped`` means a
     descendant fell outside its window, so the caller drops the whole window
-    (same rule as the one-shot helper). Raises ``IncompleteTree`` when a cap or
-    a failed read leaves any part of the window unseen.
+    (same rule as the one-shot helper). Raises ``IncompleteTree`` when a cap, a
+    failed read or an unplaced unidentified node leaves part of the window unseen.
     """
     if window_node is None:
         raise IncompleteTree("unresolved")
@@ -391,6 +396,10 @@ def _walk_window_tree(window_node, window_rect, atspi, *,
                 rows.append(_node_row(parent, role, rect, name, sensitive))
                 below = len(rows) - 1
             if sensitive:
+                # Unidentified, unplaced and with children: nothing covers what
+                # is below, so the window cannot be called complete.
+                if rect is None and role == "unknown" and node.get_child_count() != 0:
+                    raise IncompleteTree("unplaced-node")
                 continue
             count = node.get_child_count()
             if count < 0:  # AT-SPI reports a failed read as -1

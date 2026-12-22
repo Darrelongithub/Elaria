@@ -13,7 +13,7 @@ Rules (design §6 + D1):
 - SECRET name hits (any role) become tombstones; the name is dropped.
 - Names capped at 64 chars (tightening the one-shot helper's 256).
 - D1 geometry-only roles (label/static/paragraph/terminal/document) keep
-  geometry with name=None; controls keep names.
+  geometry with name=None and are never asked for a name; controls keep names.
 - Window titles/apps: SECRET-screened, 64-char capped, else "" (§6.5).
 
 Zero cloud API budget: this module makes no provider calls, ever. It imports
@@ -172,14 +172,14 @@ def _rect_from_node(node, coord_type: str = "window") -> Rect | None:
 
 def ingest_node(node, window_key: str, parent: int | None = None,
                 coord_type: str = "window") -> Node | Tombstone | None:
-    """Ingest one node-like object. Role first; properties only if allowed.
+    """Ingest one node-like object. Role first; a name only if it can be stored.
 
     - PASSWORD_TEXT or unidentifiable role → Tombstone (role + rect only;
       get_name never called).
+    - Geometry-only role → Node(name=None); get_name never called.
     - SECRET name hit → Tombstone (name dropped after the test).
-    - Geometry-only role → Node(name=None).
     - Otherwise → Node(name=capped).
-    Returns None when the node has no valid geometry.
+    Returns None, without asking for a name, when the node has no valid geometry.
     """
     # 1. Role before any property read (rail 1).
     get_role = getattr(node, "get_role", None)
@@ -191,12 +191,15 @@ def ingest_node(node, window_key: str, parent: int | None = None,
         return None
     role = normalize_role(raw_role)
 
-    # 2. A sensitive or unidentifiable role short-circuits BEFORE any
+    # 2. Geometry reads extents only. A node that cannot be placed is not
+    # stored, so nothing else is asked of it.
+    rect = _rect_from_node(node, coord_type)
+    if rect is None:
+        return None
+
+    # 3. A sensitive or unidentifiable role short-circuits BEFORE any
     # name/description/text/value.
     if role in _SENSITIVE_ROLES or role in _UNKNOWN_ROLES:
-        rect = _rect_from_node(node, coord_type)
-        if rect is None:
-            return None
         role = role or "unknown"
         journal_log.log_event(
             "watch.ingest", level="info", verdict="tombstone",
@@ -204,7 +207,11 @@ def ingest_node(node, window_key: str, parent: int | None = None,
         )
         return Tombstone(window=window_key, parent=parent, role=role, rect=rect)
 
-    # 3. Non-sensitive: name may be read (capped, SECRET-screened).
+    # 4. D1: geometry-only text roles are never asked for a name.
+    if is_geometry_only_role(role):
+        return Node(window=window_key, parent=parent, role=role, rect=rect, name=None)
+
+    # 5. A control: the name may be read (capped, SECRET-screened).
     get_name = getattr(node, "get_name", None)
     raw_name = ""
     if callable(get_name):
@@ -215,22 +222,11 @@ def ingest_node(node, window_key: str, parent: int | None = None,
 
     # SECRET name hit → tombstone; the name is dropped right after the test.
     if is_secret_text(raw_name):
-        rect = _rect_from_node(node, coord_type)
-        if rect is None:
-            return None
         journal_log.log_event(
             "watch.ingest", level="info", verdict="tombstone",
             detail=f"window={window_key} role={role} reason=secret-name",
         )
         return Tombstone(window=window_key, parent=parent, role=role, rect=rect)
-
-    rect = _rect_from_node(node, coord_type)
-    if rect is None:
-        return None
-
-    # D1: geometry-only text roles never store a name.
-    if is_geometry_only_role(role):
-        return Node(window=window_key, parent=parent, role=role, rect=rect, name=None)
 
     return Node(window=window_key, parent=parent, role=role, rect=rect,
                 name=cap_name(raw_name))

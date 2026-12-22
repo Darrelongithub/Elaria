@@ -13,6 +13,7 @@ import io
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace as NS
@@ -50,6 +51,7 @@ class Role(enum.IntEnum):
 
 
 class State(enum.IntEnum):
+    ACTIVE = 1
     DEFUNCT = 6
     SHOWING = 25
 
@@ -115,8 +117,25 @@ class Sealed(Node):
     get_role_name = get_child_count = get_child_at_index = _forbidden
 
 
+class Unplaced(Node):
+    """An unidentified node with no geometry. Its content must never be asked for."""
+
+    def __init__(self, children=()):
+        super().__init__(Role.UNKNOWN, children)
+        self.reads = []
+
+    def _forbidden(self, *args):
+        self.reads.append(True)
+        raise AssertionError(CANARY)
+
+    get_name = get_description = get_text = get_value = get_role_name = _forbidden
+
+    def get_component_iface(self):
+        return None
+
+
 class Atspi:
-    """The parts of the ``Atspi`` namespace the child uses."""
+    """The parts of the ``Atspi`` namespace the helper uses."""
 
     Role = Role
     StateType = State
@@ -303,9 +322,27 @@ def test_daemon_filter_keeps_sensitive_and_unidentified_rows_as_tombstones(row, 
     assert CANARY not in repr(result) + journal_stream.getvalue()
 
 
-@pytest.mark.parametrize(
-    "role", [Role.LABEL, Role.STATIC, Role.PARAGRAPH, Role.TERMINAL, Role.DOCUMENT_FRAME,
-             Role.DOCUMENT_WEB])
+TEXT_ROLES = [Role.LABEL, Role.STATIC, Role.PARAGRAPH, Role.TERMINAL, Role.DOCUMENT_FRAME,
+              Role.DOCUMENT_WEB]
+
+
+@pytest.mark.parametrize("role", TEXT_ROLES)
+def test_daemon_filter_never_requests_a_geometry_only_name(role):
+    node = Sealed(role, name=CANARY, rect=(30, 60, 210, 32))
+    result = ingest_node(node, "w1")
+    assert node.reads == []
+    assert result == Element(window="w1", parent=None, name=None, rect=(30.0, 60.0, 210.0, 32.0),
+                             role=role.name.lower().replace("_", " "))
+
+
+def test_daemon_filter_never_requests_the_name_of_a_node_it_cannot_place():
+    node = Sealed(Role.BUTTON, name=CANARY)
+    node.get_component_iface = lambda: None
+    assert ingest_node(node, "w1") is None
+    assert node.reads == []
+
+
+@pytest.mark.parametrize("role", TEXT_ROLES)
 def test_text_bearing_roles_never_carry_a_name(role):
     node = Node(role)
 
@@ -316,6 +353,57 @@ def test_text_bearing_roles_never_carry_a_name(role):
     row = _walk(node)[1]
     assert "name" not in row
     assert ingest_delta({**row, "name": CANARY}, "w1").name is None
+
+
+# ---------------------------------------------------------------------------
+# the one-shot per-ask read follows the same role rule
+# ---------------------------------------------------------------------------
+def _one_shot(monkeypatch, capsys, window):
+    """``atspi()`` over one active window, invoked the way observation does it."""
+    window.states = (State.ACTIVE, State.SHOWING)
+    window.get_extents = lambda coord_type: NS(x=0, y=0, width=300, height=200)
+    monkeypatch.setitem(sys.modules, "gi", NS(require_version=lambda *_: None))
+    monkeypatch.setitem(sys.modules, "gi.repository", NS(Atspi=Atspi(_app(window))))
+    monkeypatch.setattr(sys, "argv", ["helper", "atspi", "42", "100", "50", "300", "200"])
+    assert obs.atspi() == 0
+    return json.loads(capsys.readouterr().out)["rows"]
+
+
+@pytest.mark.parametrize(
+    "role", [Role.PASSWORD_TEXT, Role.INVALID, Role.UNKNOWN, Role.EXTENDED, 999],
+    ids=["password", "invalid", "unknown", "extended", "unnamed-int"])
+def test_one_shot_never_reads_a_password_or_unidentifiable_node(role, monkeypatch, capsys):
+    node = Sealed(role, name=CANARY, rect=(30, 60, 210, 32))
+    rows = _one_shot(monkeypatch, capsys, _frame(children=[node]))
+    assert node.reads == []  # no name, role name or children
+    assert rows[1] == ["", "password text" if role == Role.PASSWORD_TEXT else "unknown",
+                       [130, 110, 210, 32], True]
+
+
+def test_one_shot_treats_an_unreadable_role_name_as_sensitive(monkeypatch, capsys):
+    node = Node(Role.ENTRY, name=CANARY)
+    node.get_role_name = lambda: ""
+    rows = _one_shot(monkeypatch, capsys, _frame(children=[node]))
+    assert rows[1] == ["", "unknown", [100, 50, 10, 10], True]
+
+
+def test_one_shot_reduces_an_unidentified_window_to_one_tombstone(monkeypatch, capsys):
+    window = Sealed(Role.UNKNOWN, name=CANARY)
+    rows = _one_shot(monkeypatch, capsys, window)
+    assert rows == [["", "unknown", [100, 50, 300, 200], True]]
+    assert window.reads == []
+
+
+def test_one_shot_tombstones_all_below_an_unplaced_unidentified_node(monkeypatch, capsys):
+    field = Sealed(Role.PASSWORD_TEXT, name=CANARY, rect=(30, 60, 210, 32))
+    button = Sealed(Role.BUTTON, name=CANARY, rect=(5, 5, 50, 20))
+    label = Sealed(Role.LABEL, name=CANARY, rect=(5, 40, 50, 20))
+    inner = Unplaced([label])
+    box = Unplaced([field, button, inner])
+    rows = _one_shot(monkeypatch, capsys, _frame(children=[box]))
+    assert rows[1:] == [["", "unknown", rect, True] for rect in
+                        ([130, 110, 210, 32], [105, 55, 50, 20], [105, 90, 50, 20])]
+    assert [node.reads for node in (box, field, button, inner, label)] == [[]] * 5
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +421,8 @@ INCOMPLETE = {
     "child-is-null": (lambda: [None], "read-error"),
     "child-count-failed": (lambda: [_broken("get_child_count", result=-1)], "read-error"),
     "defunct-node": (lambda: [Node(Role.PANEL, states=(State.DEFUNCT,))], "read-error"),
+    "unplaced-unidentified": (
+        lambda: [Unplaced([Node(Role.PASSWORD_TEXT)])], "unplaced-node"),
 }
 
 
@@ -355,6 +445,12 @@ def test_tree_exactly_at_the_caps_is_still_live(build, count):
     delta = _deltas(lines, "nodes")[-1]
     assert delta["state"] == "live"
     assert len(delta["nodes"]) == count
+
+
+def test_unplaced_unidentified_leaf_does_not_darken_the_window():
+    leaf = Unplaced()
+    assert [row["role"] for row in _walk(leaf)] == ["frame"]
+    assert leaf.reads == []
 
 
 def test_truncated_delta_fits_the_line_cap_including_its_marks():
