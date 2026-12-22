@@ -19,6 +19,8 @@ from .contract import (
     SendOutcome,
     SendState,
     TabBinding,
+    portion_plan,
+    portion_size,
     split_portions,
 )
 from .pilot import PilotEvidence, authorize_long_send, next_authorized_step
@@ -50,6 +52,8 @@ __all__ = [
     "compare_survey_reports",
     "load_survey_report",
     "next_authorized_step",
+    "portion_plan",
+    "portion_size",
     "scrub_survey_report",
     "split_portions",
 ]

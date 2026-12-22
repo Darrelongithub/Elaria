@@ -72,6 +72,18 @@ def _owner_texts(page):
     return [m["text"] for m in page.messages if m.get("speaker") == "owner"]
 
 
+def _decision_queries_evidence(app):
+    # Capability probe: O >= 85490e8 decides from validated evidence
+    # at every size (4-tuple decision); older coordinators return a
+    # 2-tuple and short-circuit <=2000 (transport enforcement then
+    # pauses fail-safe instead of portioning). Strict processed
+    # assertions below require the querying decision.
+    try:
+        return len(app._long_evidence_decision(1, 1500)) == 4
+    except Exception:  # noqa: BLE001 - probe only
+        return False
+
+
 def _register(transport, binding, **kw):
     reg = transport.register_long_message_evidence(binding, **kw)
     assert reg["ok"] is True, reg
@@ -195,3 +207,70 @@ def test_combined_uncertain_send_one_click_never_retried():
     assert page_b.click_count == 1  # exactly one dispatch attempt
     app.poll_once()
     assert page_b.click_count == 1  # uncertain sends are never retried
+
+
+def test_combined_reviewer_multiline_case_receipt_matches_plan():
+    # Exact reviewer case: capacity 1000, verified continuation,
+    # 2000-char multiline text. Coordinator receipt expects
+    # ceil(2000/1000)==2; the shared deterministic plan is 2 pieces.
+    _c, _h, page_a, page_b, transport, app = _world()
+    _register(
+        transport,
+        app.bindings[1],
+        single_draft_capacity_chars=1000,
+        continuation_verified=True,
+    )
+    text = ("x" * 600 + "\n") * 3 + "y" * 197
+    assert len(text) == 2000
+    page_a.seed("assistant", text)
+    tick = app.poll_once()
+    if _decision_queries_evidence(app):
+        assert tick.status == "processed", tick
+        assert _owner_texts(page_b) == [text[:1000], text[1000:]]
+        assert page_b.click_count == 2
+    else:
+        # Older coordinator: fail-safe pause, nothing dispatched.
+        assert tick.status == "paused", tick
+        assert page_b.click_count == 0
+        assert _owner_texts(page_b) == []
+
+
+def test_combined_frequent_newlines_many_parts_exact():
+    _c, _h, page_a, page_b, transport, app = _world()
+    _register(
+        transport,
+        app.bindings[1],
+        single_draft_capacity_chars=1000,
+        continuation_verified=True,
+    )
+    text = "ab\n" * 1000  # >2000: processed via query path (new
+    # coordinators) or enforcement path (older) — either way the
+    # deterministic plan receipt must match exactly.
+    page_a.seed("assistant", text)
+    tick = app.poll_once()
+    assert tick.status == "processed", tick
+    chunks = _owner_texts(page_b)
+    assert len(chunks) == 3
+    assert all(len(c) == 1000 for c in chunks)
+    assert "".join(chunks) == text
+
+
+def test_combined_capacity_one_and_reverse_direction():
+    _c, _h, page_a, page_b, transport, app = _world()
+    # Destination A (bindings[0]) capacity 1, verified; relay B->A.
+    _register(
+        transport,
+        app.bindings[0],
+        single_draft_capacity_chars=1,
+        continuation_verified=True,
+    )
+    page_b.seed("assistant", "ab")
+    tick = app.poll_once()
+    if _decision_queries_evidence(app):
+        assert tick.status == "processed", tick
+        assert _owner_texts(page_a) == ["a", "b"]
+        assert page_a.click_count == 2
+    else:
+        assert tick.status == "paused", tick
+        assert page_a.click_count == 0
+        assert _owner_texts(page_a) == []

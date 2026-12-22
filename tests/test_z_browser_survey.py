@@ -1376,3 +1376,86 @@ def test_known_capacity_is_per_destination_not_borrowed():
     assert out_a.state is SendState.CONFIRMED, out_a
     assert out_a.parts_total == 1
     assert page_a.click_count == 1
+
+
+# ---------------- review round 5: single deterministic portion plan
+
+
+def test_portion_plan_identity_and_counts():
+    from assistant.browser_link.contract import portion_plan, portion_size
+
+    texts = [
+        "x",
+        "a" * 999,
+        ("x" * 600 + "\n") * 3 + "y" * 197,  # reviewer exact case, 2000
+        "ab\n" * 1000,  # frequent newlines, 3000
+        "🚀" * 1500,  # astral, 1500 cp
+        "word " * 900,  # 4500
+        "\n".join("line%d" % i for i in range(300)),
+    ]
+    for text in texts:
+        for capacity in (None, 1, 7, 1000, 2000, 8000):
+            plan = portion_plan(text, capacity)
+            assert "".join(plan) == text  # exact, never truncated
+            if capacity is not None and len(text) <= capacity:
+                assert plan == [text]
+            else:
+                size = portion_size(capacity)
+                assert len(plan) == -(-len(text) // size)
+                assert all(len(p) == size for p in plan[:-1])
+                assert all(len(p) <= size for p in plan)
+    assert portion_size(None) == 2000
+    assert portion_size(1000) == 1000
+    assert portion_size(8000) == 2000
+    with pytest.raises((TypeError, ValueError)):
+        portion_plan("abc", "1000")
+    with pytest.raises((TypeError, ValueError)):
+        portion_plan("abc", 0)
+
+
+def test_reviewer_multiline_case_two_parts_exact():
+    # ("x"*600+"\n")*3 + "y"*197 = 2000 chars at capacity 1000:
+    # the deterministic plan is exactly two 1000-char pieces (the
+    # old newline-preferring split made 3 and broke receipt counts).
+    page, transport, binding = _cap_world(continuation=True)
+    text = ("x" * 600 + "\n") * 3 + "y" * 197
+    assert len(text) == 2000
+    out = transport.send(
+        binding, text, attempt_id="plan-reviewer", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    assert out.parts_total == 2
+    assert page.click_count == 2
+    assert _owner_texts(page) == [text[:1000], text[1000:]]
+
+
+def test_frequent_newlines_and_extreme_capacities():
+    page, transport, binding = _cap_world(continuation=True)
+    text = "ab\n" * 1000  # 3000 chars, newline every 3 chars
+    out = transport.send(
+        binding, text, attempt_id="plan-freqnl", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    assert out.parts_total == 3
+    assert "".join(_owner_texts(page)) == text
+
+    # Capacity 1: every char its own portion; fit is one char.
+    _c, _h, page1, transport1 = make_world()
+    binding1 = designate(transport1)
+    assert transport1.register_long_message_evidence(
+        binding1, single_draft_capacity_chars=1, continuation_verified=True
+    )["ok"] is True
+    out1 = transport1.send(
+        binding1, "ab", attempt_id="plan-cap1", portion_consent=True
+    )
+    assert out1.state is SendState.CONFIRMED, out1
+    assert _owner_texts(page1) == ["a", "b"]
+
+    # Capacity 2000: 4000 chars -> exactly two 2000-char portions.
+    page, transport, binding = _cap_world(capacity=2000, continuation=True)
+    out = transport.send(
+        binding, "z" * 4000, attempt_id="plan-cap2000", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    assert out.parts_total == 2
+    assert _owner_texts(page) == ["z" * 2000, "z" * 2000]

@@ -490,21 +490,12 @@ def _validate_portion(portion) -> str | None:
 def _split_portions(text: str, cap: int = PORTION_CHARS) -> list[str]:
     """Split into ordered portions whose concatenation is EXACTLY `text`.
 
-    Prefers a newline boundary in the second half of the window; falls
-    back to a code-point slice (Python strings slice by code point, so
-    astral characters are never halved). No characters are added,
-    dropped, or normalized — assembly is `"".join(portions) == text`.
+    Mirror of contract.split_portions: deterministic fixed-size
+    code-point slices (astral characters never halved), count ==
+    ceil(len/cap). No characters are added, dropped, or normalized
+    — assembly is `"".join(portions) == text`.
     """
-    portions: list[str] = []
-    rest = text
-    while len(rest) > cap:
-        window = rest[:cap]
-        cut = window.rfind("\n", cap // 2)
-        cut = cut + 1 if cut >= 0 else cap
-        portions.append(rest[:cut])
-        rest = rest[cut:]
-    portions.append(rest)
-    return portions
+    return [text[i : i + cap] for i in range(0, len(text), cap)] or [text]
 
 
 class ScopedTabTransport:
@@ -2328,8 +2319,10 @@ def test_split_portions_exact_assembly_and_astral_safety():
     assert parts[0].endswith("🚀")  # astral char never halved
     lines = _split_portions(LONG_TEXT)
     assert "".join(lines) == LONG_TEXT
-    assert all(p.endswith("\n") for p in lines[:-1])
-    assert len(lines) >= 3
+    # Deterministic fixed-size plan: count == ceil(len/cap), every
+    # portion but the last exactly cap chars (no newline preference).
+    assert len(lines) == -(-len(LONG_TEXT) // PORTION_CHARS)
+    assert all(len(p) == PORTION_CHARS for p in lines[:-1])
 
 
 def test_long_message_sent_in_ordered_confirmed_portions(world):

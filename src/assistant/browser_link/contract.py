@@ -136,20 +136,56 @@ def validate_portion(portion, cap: int = PORTION_CHARS) -> str | None:
 def split_portions(text: str, cap: int = PORTION_CHARS) -> list[str]:
     """Ordered portions whose concatenation is EXACTLY `text`.
 
-    Prefers a newline boundary in the second half of the window; falls
-    back to a code-point slice (Python strings slice by code point, so
-    astral characters are never halved). Nothing is normalized.
+    Deterministic fixed-size code-point slices: every portion except
+    the last is exactly `cap` chars, so the portion count is exactly
+    ceil(len(text)/cap) (one portion for short text). Python strings
+    slice by code point, so astral characters are never halved.
+    Nothing is normalized, added, or dropped. This is the single
+    bounded ordered split of the O/Z portion-plan contract (see
+    ``portion_plan``): dispatch and the coordinator's expected
+    receipt count derive from this same deterministic split, so
+    they can never disagree on the count.
     """
-    portions: list[str] = []
-    rest = text
-    while len(rest) > cap:
-        window = rest[:cap]
-        cut = window.rfind("\n", cap // 2)
-        cut = cut + 1 if cut >= 0 else cap
-        portions.append(rest[:cut])
-        rest = rest[cut:]
-    portions.append(rest)
-    return portions
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+        raise ValueError("portion cap must be a positive integer")
+    return [text[i : i + cap] for i in range(0, len(text), cap)] or [text]
+
+
+def portion_size(capacity: int | None) -> int:
+    """Per-portion size of the shared O/Z portion plan.
+
+    Unknown capacity -> PORTION_CHARS. Known verified capacity ->
+    min(capacity, PORTION_CHARS): a portion never exceeds the
+    verified per-draft limit NOR the conservative portion size.
+    Invalid capacity raises (no silent fallback).
+    """
+    if capacity is None:
+        return PORTION_CHARS
+    check_single_draft_capacity(capacity)
+    return min(capacity, PORTION_CHARS)
+
+
+def portion_plan(text: str, capacity: int | None = None) -> list[str]:
+    """The single deterministic pre-dispatch portion plan (O/Z contract).
+
+    - A known verified capacity covering the whole text -> ``[text]``
+      (one draft, one click).
+    - Otherwise ordered fixed-size portions at
+      ``portion_size(capacity)`` whose concatenation is EXACTLY
+      ``text`` (never truncated).
+
+    ``ScopedTabTransport.send`` dispatches exactly this plan and
+    reports ``parts_total == len(plan)``; the coordinator derives
+    its expected receipt count from this same function (equivalently
+    ceil(len/portion_size), since the split is fixed-size), so plan
+    and receipt can never disagree on the count — including texts
+    with frequent newlines, which previously split differently.
+    """
+    if capacity is not None:
+        check_single_draft_capacity(capacity)
+        if len(text) <= capacity:
+            return [text]
+    return split_portions(text, cap=portion_size(capacity))
 
 
 class HostError(Exception):
@@ -329,6 +365,13 @@ class BrowserHost(Protocol):
     text is portioned at the verified capacity only with explicit
     consent + verified continuation, else refused pre-click; never
     truncated. A one-draft receipt requires ``parts_total == 1``.
+    Portion receipts use the single deterministic plan
+    ``portion_plan(text, capacity)`` (fixed-size portions at
+    ``portion_size(capacity)``; count == ceil(len/size) when
+    portioned): dispatch reports ``parts_total == len(plan)`` and
+    the coordinator derives its expected count from the same plan
+    function, so plan and receipt can never disagree — including
+    on frequent-newline texts.
     """
 
     def probe(self, tab_id: int) -> dict:
