@@ -444,6 +444,12 @@ def test_bh_h7_class_mode_toggle_racing_spoken_ack_speech_always_loses(tmp_path:
                 "sample_rate": 24000,
                 "voice_name": voice_name,
                 "usage": {"tokens_in": 2, "tokens_out": 4},
+                # FIX-HW9 shape: echo the source as the render transcription,
+                # so the fidelity gate passes and this test really exercises
+                # the class-mode re-check in speak() — not a gate refusal
+                # for a stale (transcription-less) fake render.
+                "transcription": text,
+                "transcription_finished": True,
             }
 
         def list_models(self) -> list[str]:
