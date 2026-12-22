@@ -297,3 +297,54 @@ combined long-message tests (owner continuation portions,
 registered-capacity one-click, wrong-binding blocked) pass; Z
 suites pass in the combined tree (142/1skip). Real pytest re-run
 at the exact new heads requested.
+
+## 9. Addendum — fourth review round: known capacity < 2000 enforced (Z 1bf2212 + O 1ba8885)
+
+Reviewer repro at Z `bb94f9b` + O `1ba8885`:
+`register_long_message_evidence(binding, single_draft_capacity_chars=1000)`
+then `send(binding, "x"*1500)` CONFIRMED with one click — over the
+measured capacity. Root cause on the Z side: over-capacity text fell
+into `split_portions(text)` at the fixed 2000 size, producing a
+single 1500-char "portion", and the consent/continuation gates only
+applied when there was more than one portion.
+
+**Z fix (`ScopedTabTransport.send`)**: a known per-destination
+capacity (registry or kwarg) is now enforced before EVERY dispatch:
+fits → one draft (`parts_total == 1`); over capacity → ordered
+portions sized at the VERIFIED capacity (not 2000), only with
+explicit portion consent AND verified continuation — otherwise
+REFUSED pre-dispatch (`portion_consent_required` /
+`continuation_unverified`), zero clicks, never truncated. Unknown
+capacity keeps the conservative 2000-portion semantics. The O-side
+decision at `1ba8885` still short-circuits `text_len <= 2000` before
+querying evidence; Z enforcement fails safe underneath it
+(coordinator pauses on the refused receipt, zero clicks) — but for
+clean coordinated semantics O should query evidence first when a
+getter exists (absence → 2000 default; present capacity → enforce,
+including <2000). Precisely specified on PR #229; proven as a
+throwaway diagnostic below (NOT committed to either branch).
+
+Tests added: direct-transport boundaries at capacity 1000
+(1000 fit / 1001 / 1500 / 2000 refusals with zero clicks; verified
+portions sized ≤1000 with exact reassembly incl. exactly-2000 →
+2×1000; consent-without-verification refuses; kwarg capacity
+enforced; astral 🚀 boundaries never halved/truncated;
+per-destination non-borrowing) and a new Z-owned combined file
+`tests/test_z_o_coordinator_capacity.py` driving the actual
+OwnerScopedRelay over the actual transport (fit one-click,
+over-capacity/no-continuation zero clicks, over-capacity/verified
+safety invariant, wrong binding, astral, Stop, stale page,
+uncertain send exactly one click never retried).
+
+Verification at exact heads (O `1ba8885` + Z `1bf2212`, local
+runner, fakes only): O coordinator+orchestrator + Z combined
+capacity 93 passed; O judgment/injection/typing/mouse/uinput 111
+passed (1 shim-only log-handler ordering artifact, passes in
+isolation); Z suites in combined tree 148 passed / 1 skipped;
+standalone Z 156 passed / 1 skipped; Node harness 26/26.
+Diagnostic (throwaway O copy with only the ≤2000 pre-query
+short-circuit removed): Z combined capacity + O orchestrator 45/45
+— verified-continuation portions then process end-to-end at
+≤1000 chars each through the coordinator decision. Real pytest
+re-run at the exact SHAs requested. No merge, no live sends, no
+real Arena/Chrome/account contact; extension still not activated.
