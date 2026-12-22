@@ -82,7 +82,7 @@ def make_fake_owner_judge():
     return mod
 
 
-def make_fake_hands_core():
+def make_fake_hands_core(relay_factory=None):
     mod = types.ModuleType("assistant.hands.core")
     mod.starts = []
 
@@ -114,7 +114,7 @@ def make_fake_hands_core():
 
         @classmethod
         def start(cls, transport, session_id, targets, policy, *, owner_armed, routes=()):
-            relay = cls()
+            relay = relay_factory(policy) if relay_factory is not None else cls()
             mod.starts.append({
                 "transport": transport,
                 "session_id": session_id,
@@ -182,10 +182,13 @@ def tab_desc(tab_id, key, *, window_id=None, window_known=False):
     )
 
 
-def make_daemon(*, settings=None, transport="fake", uid=None):
+def make_daemon(*, settings=None, transport="fake", uid=None, relay_settings=None):
     daemon = Daemon.__new__(Daemon)
     cfg = dict(GOOD_SETTINGS if settings is None else settings)
-    daemon.config = types.SimpleNamespace(judge_section=lambda: dict(cfg))
+    daemon.config = types.SimpleNamespace(
+        judge_section=lambda: dict(cfg),
+        relay_section=lambda: dict(relay_settings or {}),
+    )
     daemon.provider_router = object()
     daemon._ipc_principal = ContextVar("test_ipc_principal", default=None)
     daemon.relay_transport = FakeTransport() if transport == "fake" else transport
@@ -395,3 +398,384 @@ def test_ownership_map_covers_judge_and_daemon_paths():
     for path in ("src/assistant/daemon.py", "src/assistant/config.py",
                  "src/assistant/ipc.py", "OWNERS.yaml"):
         assert path in owners["Z"], path
+
+
+# --------------------------------------------------------------- lifecycle loop
+
+
+class FakeRelay:
+    def __init__(self, policy=None):
+        self.policy = types.SimpleNamespace(auto_add_authorized=False)
+        self.bindings = ()
+        self.active = True
+        self.polls = 0
+        self.syncs = 0
+        self.stopped_with = None
+        self.tick_plan = None  # callable(n)->tick dict/obj or raise
+        self.sync_plan = None  # callable(n)->summary or raise
+
+    def poll_once(self):
+        self.polls += 1
+        if self.tick_plan is not None:
+            return self.tick_plan(self.polls)
+        return types.SimpleNamespace(status="idle", detail="", processed=0)
+
+    def sync_authorized_tabs(self):
+        self.syncs += 1
+        if self.sync_plan is not None:
+            return self.sync_plan(self.syncs)
+        return {"added": [], "skipped": []}
+
+    def stop(self, reason="owner_stop"):
+        self.stopped_with = reason
+        self.active = False
+
+
+async def wait_until(pred, timeout=5.0):
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(0.005)
+    return pred()
+
+
+def test_loop_polls_status_and_stop():
+    relay = FakeRelay()
+    judge_mod = make_fake_owner_judge()
+    hands_mod = make_fake_hands_core(relay_factory=lambda policy: relay)
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(judge_mod, hands_mod):
+            out = await daemon._relay_arm(arm_params())
+            assert out["ok"] is True, out
+            assert await wait_until(lambda: relay.polls >= 3)
+            status = await daemon._relay_status({"session_id": "s1"})
+            assert status["ok"] is True
+            (entry,) = status["sessions"]
+            assert entry["state"] == "running" and entry["loop_running"] is True
+            assert entry["last_tick"]["status"] == "idle"
+            assert entry["poll_interval_seconds"] == 0.01
+            stopped = await daemon._relay_stop({"session_id": "s1"})
+            assert stopped["ok"] is True
+            count = relay.polls
+            await asyncio.sleep(0.06)
+            assert relay.polls == count  # loop really ended
+            status2 = await daemon._relay_status({})
+            assert status2["sessions"] == []
+
+    asyncio.run(main())
+    assert relay.stopped_with == "owner_stop"
+    assert daemon.relay_transport.stopped == ["s1"]
+
+
+def test_loop_paused_tick_ends_loop_without_retry():
+    relay = FakeRelay()
+
+    def plan(n):
+        if n >= 3:
+            return types.SimpleNamespace(status="paused", detail="send_not_confirmed", processed=1)
+        return types.SimpleNamespace(status="idle", detail="", processed=0)
+
+    relay.tick_plan = plan
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(
+                lambda: daemon._relay_sessions["s1"]["state"] == "paused")
+            await asyncio.sleep(0.05)
+            assert relay.polls == 3  # terminal: no further polls/retries
+            status = await daemon._relay_status({"session_id": "s1"})
+            (entry,) = status["sessions"]
+            assert entry["state"] == "paused"
+            assert entry["last_tick"]["detail"] == "send_not_confirmed"
+            assert entry["loop_running"] is False
+
+    asyncio.run(main())
+
+
+def test_loop_poll_exception_recorded_failed():
+    relay = FakeRelay()
+
+    def plan(n):
+        raise RuntimeError("coordinator exploded")
+
+    relay.tick_plan = plan
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(
+                lambda: daemon._relay_sessions["s1"]["state"] == "failed")
+            entry = daemon._relay_sessions["s1"]
+            assert "RuntimeError" in entry["error"]
+
+    asyncio.run(main())
+
+
+def test_loop_sync_only_when_authorized_and_errors_recorded():
+    relay = FakeRelay()
+    relay.policy = types.SimpleNamespace(auto_add_authorized=True)
+    relay.sync_plan = lambda n: (_ for _ in ()).throw(RuntimeError("discovery boom"))
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params(auto_add_authorized=True)))["ok"] is True
+            assert await wait_until(lambda: relay.syncs >= 2)
+            entry = daemon._relay_sessions["s1"]
+            assert "discovery boom" in entry["last_sync_error"]
+            assert entry["state"] == "running"  # transient sync failure: polling continues
+            relay.active = False  # coordinator stopped itself (fail-closed inside)
+            assert await wait_until(lambda: entry["state"] == "stopped")
+
+    asyncio.run(main())
+
+
+def test_arm_forwards_auto_route_limits():
+    judge_mod = make_fake_owner_judge()
+    daemon, _p = make_daemon()
+    with StubModules(judge_mod, make_fake_hands_core()):
+        out = run_arm(daemon, arm_params(
+            auto_add_authorized=True, auto_route_to="conv-b",
+            auto_route_from="conv-a", authorized_profile_id="prof-1"))
+    assert out["ok"] is True, out
+    limits = judge_mod.calls[0]["limits"]
+    assert limits["auto_route_to"] == "conv-b"
+    assert limits["auto_route_from"] == "conv-a"
+    assert limits["auto_add_authorized"] is True
+    assert limits["authorized_profile_id"] == "prof-1"
+
+
+def test_arm_invalid_poll_interval_refused():
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0})
+    with StubModules(make_fake_owner_judge(), make_fake_hands_core()):
+        out = run_arm(daemon, arm_params())
+    assert out["ok"] is False and "poll_interval_seconds" in out["error"]
+
+
+# --------------------------------------------------------------- transport construction
+
+
+class _StubModuleCtx:
+    def __init__(self, modules):
+        self.modules = modules
+        self.saved = {}
+
+    def __enter__(self):
+        for name, mod in self.modules.items():
+            self.saved[name] = sys.modules.get(name)
+            sys.modules[name] = mod
+        return self
+
+    def __exit__(self, *exc):
+        for name, old in self.saved.items():
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+        return False
+
+
+def _browser_link_stubs(*, explode=False):
+    calls = {"argv": None, "clients": 0, "hosts": 0, "transports": 0, "connects": 0}
+
+    class SubprocessLineTransport:
+        def __init__(self, argv, **kw):
+            if explode:
+                raise OSError("spawn failed")
+            calls["argv"] = argv
+
+    class McpClient:
+        def __init__(self, transport, **kw):
+            calls["clients"] += 1
+            self.transport = transport
+
+    class BrowserMcpHost:
+        def __init__(self, client):
+            calls["hosts"] += 1
+            self.client = client
+
+    class ScopedTabTransport:
+        def __init__(self, host):
+            calls["transports"] += 1
+            self.host = host
+
+    class DaemonChannel:
+        def __init__(self, path):
+            calls["path"] = path
+
+        def connect(self):
+            calls["connects"] += 1
+
+    mods = {}
+    for name, attrs in (
+        ("assistant.browser_link.mcp_client",
+         {"McpClient": McpClient, "SubprocessLineTransport": SubprocessLineTransport}),
+        ("assistant.browser_link.browser_mcp_host", {"BrowserMcpHost": BrowserMcpHost}),
+        ("assistant.browser_link.transport", {"ScopedTabTransport": ScopedTabTransport}),
+        ("assistant.browser_link.native_host", {"DaemonChannel": DaemonChannel}),
+    ):
+        mod = types.ModuleType(name)
+        for key, val in attrs.items():
+            setattr(mod, key, val)
+        mods[name] = mod
+    return calls, mods
+
+
+def test_transport_construction_browser_mcp_cached():
+    calls, mods = _browser_link_stubs()
+    daemon, _p = make_daemon(transport=None, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "node server.js --flag"})
+    with _StubModuleCtx(mods):
+        t1 = daemon._get_relay_transport()
+        t2 = daemon._get_relay_transport()
+    assert t1 is t2 and calls["transports"] == 1 and calls["clients"] == 1
+    assert calls["argv"] == ["node", "server.js", "--flag"]
+
+
+def test_transport_construction_extension_connects():
+    calls, mods = _browser_link_stubs()
+    daemon, _p = make_daemon(transport=None, relay_settings={
+        "transport": "extension", "extension_socket": "/tmp/elaria-link.sock"})
+    with _StubModuleCtx(mods):
+        daemon._get_relay_transport()
+    assert calls["path"] == "/tmp/elaria-link.sock" and calls["connects"] == 1
+
+
+def test_transport_construction_refusals():
+    calls, mods = _browser_link_stubs()
+    unconfigured, _p = make_daemon(transport=None, relay_settings={})
+    with _StubModuleCtx(mods), pytest.raises(PermissionError) as exc:
+        unconfigured._get_relay_transport()
+    assert "(judge_unavailable)" in str(exc.value)
+
+    missing_cmd, _p2 = make_daemon(transport=None, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "  "})
+    with _StubModuleCtx(mods), pytest.raises(PermissionError) as exc2:
+        missing_cmd._get_relay_transport()
+    assert "browser_mcp_server" in str(exc2.value)
+
+    calls2, mods2 = _browser_link_stubs(explode=True)
+    exploding, _p3 = make_daemon(transport=None, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "secret-cmd --token abc"})
+    with _StubModuleCtx(mods2), pytest.raises(PermissionError) as exc3:
+        exploding._get_relay_transport()
+    text = str(exc3.value)
+    assert "(judge_unavailable)" in text and "secret-cmd" not in text and "abc" not in text
+
+
+def test_injected_transport_wins_over_config():
+    calls, mods = _browser_link_stubs()
+    injected = FakeTransport()
+    daemon, _p = make_daemon(transport=injected, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "node x.js"})
+    with _StubModuleCtx(mods):
+        assert daemon._get_relay_transport() is injected
+    assert calls["transports"] == 0
+
+
+# --------------------------------------------------------------- real coordinator integration
+
+
+def test_real_coordinator_transport_integration():
+    import inspect as _inspect
+
+    try:
+        from assistant.hands.core import (ConversationTarget, OwnerScopedRelay,
+                                          RelayPolicy)
+        capable = ("routes" in _inspect.signature(OwnerScopedRelay.start).parameters
+                   and hasattr(OwnerScopedRelay, "sync_authorized_tabs")
+                   and hasattr(OwnerScopedRelay, "poll_once"))
+    except Exception:
+        capable = False
+    if not capable:
+        pytest.skip("real coordinator API not present in this tree")
+
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import ARENA, FakeBrowserMcpServer, FakeMcpPage
+
+    # Only the judge-policy function is stubbed (returns a REAL RelayPolicy);
+    # coordinator + transport + host are the real production objects.
+    judge_mod = make_fake_owner_judge()
+
+    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, **limits):
+        judge_mod.calls.append({"routes": routes, "limits": limits})
+        kw = {"ttl_seconds": 600, "default_action": "relay"}
+        kw.update(limits)
+        return RelayPolicy(**kw)
+
+    judge_mod.owner_judgment_policy = real_policy
+
+    def build_world():
+        # NOTE: no pre-designation — the real coordinator's start()
+        # requires an UNBOUND transport session and designates each
+        # target itself.
+        server = FakeBrowserMcpServer()
+        transport = ScopedTabTransport(BrowserMcpHost(server))
+        page_a = FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a")
+        page_b = FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b")
+        tab_a = server.add_tab(page_a)
+        tab_b = server.add_tab(page_b)
+        return server, transport, page_a, page_b, tab_a, tab_b
+
+    def params_for(tab_a, tab_b):
+        return arm_params(
+            ttl_seconds=600,
+            targets=[
+                {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
+                {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
+            ],
+        )
+
+    server, transport, page_a, page_b, tab_a, tab_b = build_world()
+    daemon, _p = make_daemon(
+        transport=transport, relay_settings={"poll_interval_seconds": 0.01})
+    params = params_for(tab_a, tab_b)
+
+    async def main():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            out = await daemon._relay_arm(params)
+            assert out["ok"] is True, out
+            page_a.seed("assistant", "exact relayed text 🚀\nsecond line")
+            assert await wait_until(
+                lambda: any(r["text"] == "exact relayed text 🚀\nsecond line"
+                            for r in page_b.rows), timeout=8.0)
+            assert page_b.clicks == 1
+            await asyncio.sleep(0.15)
+            assert page_b.clicks == 1  # own echo never bounces back
+            status = await daemon._relay_status({"session_id": "s1"})
+            (entry,) = status["sessions"]
+            assert entry["state"] == "running"
+            assert entry["last_tick"]["status"] in ("processed", "idle")
+            stopped = await daemon._relay_stop({"session_id": "s1"})
+            assert stopped["ok"] is True
+
+    asyncio.run(main())
+
+    # Uncertain send: ack lost after the click -> paused, exactly one click.
+    server2, transport2, page_a2, page_b2, tab_a2, tab_b2 = build_world()
+    server2.drop_click = "lose"
+    daemon2, _p2 = make_daemon(
+        transport=transport2, relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main2():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            assert (await daemon2._relay_arm(params_for(tab_a2, tab_b2)))["ok"] is True
+            page_a2.seed("assistant", "uncertain text")
+            assert await wait_until(
+                lambda: daemon2._relay_sessions["s1"]["state"] == "paused",
+                timeout=8.0)
+            await asyncio.sleep(0.1)
+            assert page_b2.clicks == 1  # never auto-retried
+
+    asyncio.run(main2())

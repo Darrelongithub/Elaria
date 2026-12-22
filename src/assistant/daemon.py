@@ -1278,6 +1278,7 @@ class Daemon:
             "phone.revoke": self._phone_revoke,
             "relay.arm": self._relay_arm,
             "relay.stop": self._relay_stop,
+            "relay.status": self._relay_status,
         }
 
     def _require_ipc_owner(self) -> IpcPrincipal:
@@ -1300,6 +1301,79 @@ class Daemon:
     # unjudged relay. Window identity is never invented: window-scoped
     # routes arm only when transport discovery proves both endpoints
     # inside the owner-designated window.
+
+    def _get_relay_transport(self):
+        """The production browser transport, built once from [relay]
+        config and cached on `self.relay_transport` (an embedder- or
+        test-injected transport always wins). Construction spawns
+        processes / connects sockets, so callers from async handlers
+        must run this in a worker thread. Any misconfiguration or
+        construction failure refuses arming — never a silent stub."""
+        injected = getattr(self, "relay_transport", None)
+        if injected is not None:
+            return injected
+        section = {}
+        getter = getattr(getattr(self, "config", None), "relay_section", None)
+        if callable(getter):
+            try:
+                section = getter() or {}
+            except Exception:
+                section = {}
+        kind = section.get("transport")
+        try:
+            if kind == "browser_mcp":
+                import shlex
+
+                from .browser_link.browser_mcp_host import BrowserMcpHost
+                from .browser_link.mcp_client import (McpClient,
+                                                      SubprocessLineTransport)
+                from .browser_link.transport import ScopedTabTransport
+
+                command = section.get("browser_mcp_server")
+                argv = shlex.split(command) if type(command) is str else []
+                if not argv:
+                    raise PermissionError(
+                        "the judge cannot run: relay browser_mcp_server"
+                        " not configured (judge_unavailable)")
+                host = BrowserMcpHost(McpClient(SubprocessLineTransport(argv)))
+            elif kind == "extension":
+                from .browser_link.native_host import DaemonChannel
+                from .browser_link.transport import ScopedTabTransport
+
+                socket_path = section.get("extension_socket")
+                if type(socket_path) is not str or not socket_path:
+                    raise PermissionError(
+                        "the judge cannot run: relay extension_socket"
+                        " not configured (judge_unavailable)")
+                host = DaemonChannel(socket_path)
+                host.connect()
+            else:
+                raise PermissionError(
+                    "the judge cannot run: relay transport not configured"
+                    " (judge_unavailable)")
+            transport = ScopedTabTransport(host)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            raise PermissionError(
+                "the judge cannot run: relay transport construction failed"
+                f" ({type(exc).__name__}) (judge_unavailable)") from None
+        self.relay_transport = transport
+        return transport
+
+    def _relay_poll_interval(self) -> float:
+        raw = None
+        getter = getattr(getattr(self, "config", None), "relay_section", None)
+        if callable(getter):
+            try:
+                raw = (getter() or {}).get("poll_interval_seconds")
+            except Exception:
+                raw = None
+        if raw is None:
+            return 0.5
+        if type(raw) not in (int, float) or not 0 < float(raw) <= 60:
+            raise ValueError("relay poll_interval_seconds invalid")
+        return float(raw)
 
     def _build_owner_judge(self):
         router = getattr(self, "provider_router", None)
@@ -1363,19 +1437,18 @@ class Daemon:
         return tuple(routes)
 
     def _arm_judged_relay_policy(self, params):
-        """(session_id, transport, targets, policy, routes) for a judged
-        arm, or PermissionError/ValueError refusal. No fallback."""
+        """(session_id, transport, targets, policy, routes, interval)
+        for a judged arm, or PermissionError/ValueError refusal.
+        No fallback. Blocking work (transport construction,
+        discovery) — async callers run this via to_thread."""
         if not isinstance(params, dict):
             raise ValueError("relay arm params must be an object")
         session_id = params.get("session_id")
         if type(session_id) is not str or not session_id:
             raise ValueError("session_id is required")
         self._require_ipc_owner()
-        transport = getattr(self, "relay_transport", None)
-        if transport is None:
-            raise PermissionError(
-                "the judge cannot run: relay transport unavailable"
-                " (judge_unavailable)")
+        transport = self._get_relay_transport()
+        interval = self._relay_poll_interval()
         judge = self._build_owner_judge()
         try:
             from .owner_judge import owner_judgment_policy
@@ -1410,7 +1483,7 @@ class Daemon:
         limits = {}
         for key in ("ttl_seconds", "max_messages", "max_per_minute",
                     "authorized_window_id", "authorized_profile_id",
-                    "auto_add_authorized"):
+                    "auto_add_authorized", "auto_route_to", "auto_route_from"):
             if key in params:
                 limits[key] = params[key]
         if params.get("window_id") is not None \
@@ -1434,14 +1507,15 @@ class Daemon:
                 conversation_key=raw_target.get("conversation_key"),
                 **extra,
             ))
-        return session_id, transport, tuple(targets), policy, routes
+        return session_id, transport, tuple(targets), policy, routes, interval
 
     async def _relay_arm(self, params):
         try:
-            session_id, transport, targets, policy, routes = \
-                self._arm_judged_relay_policy(params)
+            armed = await asyncio.to_thread(
+                self._arm_judged_relay_policy, params)
         except (PermissionError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
+        session_id, transport, targets, policy, routes, interval = armed
         sessions = getattr(self, "_relay_sessions", None)
         if sessions is None:
             sessions = self._relay_sessions = {}
@@ -1453,12 +1527,101 @@ class Daemon:
             return {"ok": False,
                     "error": "the judge cannot run: relay unavailable"
                              " (judge_unavailable)"}
-        relay = OwnerScopedRelay.start(
-            transport, session_id, targets, policy,
+        relay = await asyncio.to_thread(
+            OwnerScopedRelay.start, transport, session_id, targets, policy,
             owner_armed=True, routes=routes)
-        sessions[session_id] = relay
+        entry = {
+            "relay": relay,
+            "task": None,
+            "stop_event": asyncio.Event(),
+            "state": "armed",
+            "interval": interval,
+            "last_tick": None,
+            "last_sync": None,
+            "last_sync_error": None,
+            "error": None,
+        }
+        sessions[session_id] = entry
+        task = asyncio.create_task(self._relay_loop(session_id))
+        entry["task"] = task
+        background = getattr(self, "_background_tasks", None)
+        if isinstance(background, set):
+            background.add(task)
+            task.add_done_callback(background.discard)
         return {"ok": True, "session_id": session_id, "state": "armed",
                 "targets": len(targets)}
+
+    async def _relay_loop(self, session_id):
+        """Drive one armed relay: poll (+ authorized-tab sync when the
+        arm-time policy opted in) off the event loop, until the
+        coordinator reports a terminal tick, the owner stops the
+        session, or the daemon shuts down. Terminal ticks
+        (paused/stopped/expired, uncertain sends included) end the
+        loop and are recorded in status — never retried blindly."""
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        entry = sessions.get(session_id)
+        if not isinstance(entry, dict):
+            return
+        relay = entry.get("relay")
+        if relay is None:
+            return
+        stop_event = entry.get("stop_event")
+        if stop_event is None:
+            stop_event = entry["stop_event"] = asyncio.Event()
+        interval = entry.get("interval") or 0.5
+        entry["state"] = "running"
+        while session_id in sessions and not stop_event.is_set():
+            try:
+                tick = await asyncio.to_thread(relay.poll_once)
+            except Exception as exc:  # coordinator blew up: record, stop looping
+                entry["state"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                break
+            if isinstance(tick, dict):
+                t_status, t_detail = tick.get("status"), tick.get("detail", "")
+            else:
+                t_status = getattr(tick, "status", None)
+                t_detail = getattr(tick, "detail", "")
+            entry["last_tick"] = {
+                "status": str(t_status),
+                "detail": str(t_detail)[:200],
+                "at": time.time(),
+            }
+            if t_status not in ("idle", "processed"):
+                entry["state"] = (
+                    t_status if t_status in ("paused", "stopped", "expired")
+                    else "paused")
+                break
+            policy = getattr(relay, "policy", None)
+            if getattr(policy, "auto_add_authorized", False) is True:
+                try:
+                    entry["last_sync"] = await asyncio.to_thread(
+                        relay.sync_authorized_tabs)
+                    entry["last_sync_error"] = None
+                except Exception as exc:
+                    entry["last_sync_error"] = (
+                        f"{type(exc).__name__}: {exc}"[:200])
+                    if getattr(relay, "active", True) is False:
+                        entry["state"] = "stopped"
+                        break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+        if entry.get("state") == "running":
+            entry["state"] = "stopped"
+        entry["task"] = None
+
+    def _shutdown_relay_sessions(self):
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        for entry in list(sessions.values()):
+            if isinstance(entry, dict):
+                event = entry.get("stop_event")
+                if event is not None:
+                    event.set()
+                task = entry.get("task")
+                if task is not None and not task.done():
+                    task.cancel()
 
     async def _relay_stop(self, params):
         self._require_ipc_owner()
@@ -1466,9 +1629,18 @@ class Daemon:
         if type(session_id) is not str or not session_id:
             return {"ok": False, "error": "session_id is required"}
         sessions = getattr(self, "_relay_sessions", None) or {}
-        relay = sessions.pop(session_id, None)
-        if relay is None:
+        entry = sessions.pop(session_id, None)
+        if entry is None:
             return {"ok": False, "error": "unknown relay session"}
+        relay = entry.get("relay") if isinstance(entry, dict) else entry
+        if isinstance(entry, dict):
+            event = entry.get("stop_event")
+            if event is not None:
+                event.set()
+            task = entry.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         stop = getattr(relay, "stop", None)
         if callable(stop):
             try:
@@ -1483,6 +1655,42 @@ class Daemon:
             except Exception:
                 pass  # relay already stopped; transport latch is best-effort
         return {"ok": True, "session_id": session_id, "state": "stopped"}
+
+    async def _relay_status(self, params):
+        self._require_ipc_owner()
+        wanted = params.get("session_id") if isinstance(params, dict) else None
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        out = []
+        for session_id, entry in sessions.items():
+            if wanted is not None and session_id != wanted:
+                continue
+            if isinstance(entry, dict):
+                relay = entry.get("relay")
+                task = entry.get("task")
+                out.append({
+                    "session_id": session_id,
+                    "state": entry.get("state", "armed"),
+                    "targets": len(getattr(relay, "bindings", ()) or ()),
+                    "loop_running": bool(task is not None and not task.done()),
+                    "last_tick": entry.get("last_tick"),
+                    "last_sync": entry.get("last_sync"),
+                    "last_sync_error": entry.get("last_sync_error"),
+                    "error": entry.get("error"),
+                    "poll_interval_seconds": entry.get("interval"),
+                })
+            else:  # legacy bare-relay entry (defensive)
+                out.append({
+                    "session_id": session_id,
+                    "state": "armed",
+                    "targets": len(getattr(entry, "bindings", ()) or ()),
+                    "loop_running": False,
+                    "last_tick": None,
+                    "last_sync": None,
+                    "last_sync_error": None,
+                    "error": None,
+                    "poll_interval_seconds": None,
+                })
+        return {"ok": True, "sessions": out}
 
     async def handle(self, method: str, params: dict, writer=None) -> dict:
         principal_token = method_token = None
@@ -5821,6 +6029,10 @@ class Daemon:
     async def aclose(self, *, extra_tasks=()) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
+        try:
+            self._shutdown_relay_sessions()
+        except Exception:  # noqa: S110 - relay loop stop must never block shutdown
+            pass
         # Event capture first: bounded best-effort finalize (assembles the
         # document, releases the sleep-inhibit lock). A kill that skips this
         # is covered by `event stop` recovery from disk (§5).

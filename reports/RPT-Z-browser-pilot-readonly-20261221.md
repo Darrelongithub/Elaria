@@ -717,3 +717,69 @@ capacity/survey/link/transport/mcp/judge-wiring = 405 passed /
 passes (wiring calls match). Real-pytest re-run at O `cfc923b` +
 C `43504f9` + this Z head requested. Gates unchanged; no live
 sends, installs, or real-site contact.
+
+## 14. Addendum — production transport construction + relay lifecycle (manager round)
+
+Manager real-pytest at O `cfc923b` + Z `297d4a6` + C `43504f9`
+passed (831/1) and flagged: `relay_transport` had no construction
+path, nothing called `poll_once()`/`sync_authorized_tabs()`
+("armed" ≠ running), and the arming whitelist omitted O's
+`auto_route_to`/`auto_route_from`. Fixed in Z-owned
+`config.py`/`daemon.py`:
+
+- **Construction path.** `[relay]` config section
+  (`transport`, `browser_mcp_server`, `extension_socket`,
+  `poll_interval_seconds`; doctor-recognized, no defaults).
+  `Daemon._get_relay_transport()` builds once and caches:
+  `browser_mcp` → `ScopedTabTransport(BrowserMcpHost(McpClient(
+  SubprocessLineTransport(shlex.split(server)))))`;
+  `extension` → `ScopedTabTransport(DaemonChannel(socket))` with
+  `connect()`. An injected `relay_transport` always wins.
+  Missing/invalid config or construction failure refuses arming
+  with coded text (exception type only — command lines and
+  secrets are never echoed). Transport state is in-memory
+  (`DictStorage`): bindings do not survive a daemon restart,
+  same caveat class as before.
+- **Lifecycle.** `relay.arm` now runs the (blocking) arm in a
+  worker thread (`asyncio.to_thread`), starts the real
+  coordinator there too, then spawns `_relay_loop`: each
+  iteration runs `poll_once()` off-loop, records the tick,
+  ends on any terminal status (paused/stopped/expired —
+  uncertain sends land in paused, never retried), and calls
+  `sync_authorized_tabs()` off-loop only when the arm-time
+  policy set `auto_add_authorized` (sync failures are recorded
+  in status; a coordinator that stopped itself ends the loop).
+  Sleep is interruptible via a per-session stop event.
+  `relay.stop` sets the event, cancels and awaits the loop,
+  stops coordinator + transport latch. `relay.status` returns
+  per-session state/last tick/last sync/errors (no content).
+  `aclose()` shuts relay loops down (tasks also registered in
+  `_background_tasks`, gathered by existing shutdown).
+  All handlers remain owner-only via `_require_ipc_owner()`.
+- **Whitelist** gains `auto_route_to`/`auto_route_from` so the
+  designated-window/profile auto-add path is armable. Window
+  identity stays honestly unknown on Browser MCP (sync skips
+  transparently, fail-closed preserved).
+
+Tests: construction (both kinds, caching, injected-wins,
+refusals incl. no-secret-echo), whitelist forwarding, interval
+refusal, loop lifecycle with a fake relay (polls/status/stop,
+paused-terminal without retry, poll-exception recorded,
+sync gating + error recording), and a **real integration test**:
+real `OwnerScopedRelay` (combined tree) + real
+`ScopedTabTransport`/`BrowserMcpHost` over the fake MCP server,
+armed through the daemon handler (only the judge-policy factory
+stubbed, returning a real `RelayPolicy`) — exact relayed text
+arrives with one click and no echo bounce, ack-lost →
+paused with exactly one click. The integration test skips
+cleanly on trees without the real coordinator API. (Two test
+bugs were caught and fixed en route: double `ttl_seconds`, and
+pre-designated tabs — real `start()` requires UNBOUND and
+designates itself.)
+
+Verification: standalone Z 220 passed / 0 failed / 2 skipped.
+Combined isolated tree (O `cfc923b` + C `43504f9` + this Z):
+416 passed / 0 failed / 1 skipped; Node ALL PASS (26); pair-run
+order independence verified (wiring↔orchestrator both orders).
+Real-pytest re-run at O `cfc923b` + C `43504f9` + this Z head
+requested. No live sites/sends; nothing activated or deployed.

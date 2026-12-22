@@ -881,6 +881,21 @@ class Config:
             "timeout_seconds": section.get("timeout_seconds"),
         }
 
+    def relay_section(self) -> dict:
+        """Raw browser-relay transport settings (HR-C-4 lifecycle):
+        `transport` ("browser_mcp" | "extension"), the Browser MCP
+        server command line, the extension native-host socket path,
+        and the poll interval. All optional at parse time; relay
+        arming refuses honestly when the selected transport is not
+        fully configured. Never log the returned values."""
+        section = self.section("relay")
+        return {
+            "transport": section.get("transport"),
+            "browser_mcp_server": section.get("browser_mcp_server"),
+            "extension_socket": section.get("extension_socket"),
+            "poll_interval_seconds": section.get("poll_interval_seconds"),
+        }
+
     def model_for_role(self, role: str) -> str:
         gemini = self.section("gemini")
         if role == "voice":
@@ -1273,20 +1288,23 @@ def validate_config(config: Config) -> dict:
                 "warnings": [], "detail": "INVALID: config root must be a table"}
 
     for sec, sec_val in raw.items():
-        if sec == "judge":
-            # HR-C-4: [judge] has no defaults by design (all four keys are
-            # required when judgment is enabled); JudgeSettings owns value
-            # validation at arm time. Doctor still names a non-table
-            # section and any key outside the four the judge reads.
+        if sec in ("judge", "relay"):
+            # HR-C-4: [judge]/[relay] have no defaults by design —
+            # JudgeSettings owns judge value validation at arm time,
+            # and relay arming refuses when its transport is not fully
+            # configured. Doctor still names a non-table section and
+            # any key outside the set the code reads.
+            known = (("provider", "model", "max_calls_per_day",
+                      "timeout_seconds") if sec == "judge" else
+                     ("transport", "browser_mcp_server", "extension_socket",
+                      "poll_interval_seconds"))
             if not isinstance(sec_val, dict):
-                errors.append(f"section [judge] must be a table, not "
+                errors.append(f"section [{sec}] must be a table, not "
                               f"{type(sec_val).__name__}")
                 continue
             for key in sec_val:
-                if not key.startswith("_") and key not in (
-                        "provider", "model", "max_calls_per_day",
-                        "timeout_seconds"):
-                    warnings.append(f"unknown key [judge] {key}")
+                if not key.startswith("_") and key not in known:
+                    warnings.append(f"unknown key [{sec}] {key}")
             continue
         if sec not in DEFAULTS:
             warnings.append(f"unknown section [{sec}]")
