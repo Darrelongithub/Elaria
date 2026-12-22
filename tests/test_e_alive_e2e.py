@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -116,9 +117,10 @@ def test_crash_before_commit_is_repaired_by_metas_retry_without_double_queue(
     assert post(env) == 200
     assert post(env) == 200  # duplicate
     assert len(graph.calls) == 1
-    # the crash left an earlier envelope behind; the laptop must still queue once
+    # a second copy under another name (older host) must still queue only once
     lconfig, db, queue, state = laptop(tmp_path, backend)
-    assert len(backend.list("inbox")) == 2
+    [name] = backend.list("inbox")
+    backend.put("inbox", name.replace("T090000Z", "T085959Z"), backend.get("inbox", name))
     result = alive_sync.ingest(backend, queue, lconfig, state, now=NOW)
     assert len(result.queued) == 1 and result.skipped_known == 1
     assert len(db.list_cloud_jobs(status="awaiting_approval")) == 1
@@ -419,3 +421,132 @@ def test_end_to_end_processes(tmp_path):
     jobs = db.list_cloud_jobs()
     assert [j["status"] for j in jobs] == ["awaiting_approval"]
     assert "call the plumber" in jobs[0]["payload_json"]
+
+
+# -- one message, one transaction (PR #233 review) -------------------------------
+
+class Killed(BaseException):
+    """Stands in for the process dying: nothing may catch it."""
+
+
+def _die_once(monkeypatch, target, name):
+    real, fired = getattr(target, name), []
+
+    def once(*a, **k):
+        if not fired:
+            fired.append(1)
+            raise Killed
+        return real(*a, **k)
+
+    monkeypatch.setattr(target, name, once)
+
+
+def _spool(config, pattern="*.json"):
+    return sorted((Path(config.state_dir) / "spool").glob(pattern))
+
+
+@pytest.mark.parametrize("where", ["accept", "commit"])
+def test_crash_at_the_cap_boundary_keeps_quota_receipt_and_one_envelope(
+        tmp_path, monkeypatch, where):
+    env = make(tmp_path, owner_messages_per_day=1)
+    config, store, backend, _, graph = env
+    _die_once(monkeypatch, store if where == "accept" else store._conn,
+              "accept" if where == "accept" else "commit_transaction")
+    with pytest.raises(Killed):
+        post(env)
+    assert store.count_today("envelopes", now=NOW) == 0  # quota not spent
+    assert not store.is_seen("wamid.in1") and graph.calls == []
+    assert backend.list("inbox") == []
+    assert post(env) == 200 and post(env) == 200
+    assert [c["text"]["body"][:6] for c in graph.calls] == ["Got it"]
+    assert store.count_today("envelopes", now=NOW) == 1
+    assert store.count_today("not_stored", now=NOW) == 0
+    assert len(backend.list("inbox")) == 1
+    assert len(_spool(config)) == 1 and _spool(config, "*.staged") == []
+
+
+def test_spool_written_but_not_committed_is_discarded_not_pushed(tmp_path, monkeypatch):
+    env = make(tmp_path)
+    config, store, backend, _, _ = env
+    _die_once(monkeypatch, store, "accept")
+    with pytest.raises(Killed):
+        post(env)
+    assert len(_spool(config, "*.staged")) == 1 and _spool(config) == []
+    (_spool(config, "*.staged")[0].parent / "x.json.staged.tmp").write_bytes(b"half")
+    # the worker runs before Meta retries
+    worker.run_once(config=config, store=store, backend=backend, transport=env[3], now=NOW)
+    assert backend.list("inbox") == [] and _spool(config, "*") == []
+
+
+def test_failed_commit_answers_503_and_keeps_nothing(tmp_path, monkeypatch):
+    env = make(tmp_path, owner_messages_per_day=1)
+    _, store, backend, _, graph = env
+
+    def full():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store._conn, "commit_transaction", full)
+    assert post(env) == 503
+    assert store.count_today("envelopes", now=NOW) == 0 and not store.is_seen("wamid.in1")
+    monkeypatch.undo()
+    assert post(env) == 200
+    assert len(backend.list("inbox")) == 1 and len(graph.calls) == 1
+
+
+def test_crash_after_commit_is_published_and_replied_by_the_worker(tmp_path, monkeypatch):
+    env = make(tmp_path, owner_messages_per_day=1)
+    config, store, backend, transport, graph = env
+    _die_once(monkeypatch, webhook, "publish_staged_envelope")
+    with pytest.raises(Killed):
+        post(env)
+    assert backend.list("inbox") == [] and graph.calls == []
+    assert post(env) == 200  # Meta's retry: already accepted
+    worker.run_once(config=config, store=store, backend=backend, transport=transport, now=NOW)
+    assert len(backend.list("inbox")) == 1 and len(graph.calls) == 1
+
+
+def test_stranger_crash_does_not_advance_draft_or_counters(tmp_path, monkeypatch):
+    env = make(tmp_path, stranger_turns_per_day_per_sender=1)
+    config, store, backend, transport, graph = env
+    headers, raw = signed(sender="+254722000333", text="lunch please")
+
+    def send():
+        return webhook.handle_request("POST", headers, raw, config=config, store=store,
+                                      backend=backend, transport=transport, now=NOW)[0]
+
+    sender_hash = hashlib.sha256(f"+254722000333{SALT}".encode()).hexdigest()
+    _die_once(monkeypatch, store, "accept")
+    with pytest.raises(Killed):
+        send()
+    assert store.draft_turns(sender_hash) == []
+    assert store.count_month("service_messages", now=NOW) == 0
+    assert send() == 200
+    assert store.draft_turns(sender_hash) == ["lunch please"]
+    assert store.count_month("service_messages", now=NOW) == 1
+    assert len(backend.list("inbox")) == 1 and len(graph.calls) == 1
+
+
+@pytest.mark.parametrize("separate_connections", [False, True])
+def test_concurrent_duplicates_at_the_cap_accept_exactly_once(tmp_path, separate_connections):
+    config, store, backend, _, graph = make(tmp_path, owner_messages_per_day=1)
+    stores = [AliveStore(config.state_dir) if separate_connections else store
+              for _ in range(8)]
+    headers, raw = signed()
+    barrier, statuses = threading.Barrier(len(stores)), []
+
+    def deliver(own):
+        barrier.wait()
+        statuses.append(webhook.handle_request(
+            "POST", headers, raw, config=config, store=own, backend=backend,
+            transport=WhatsAppCloudTransport(config, store=own, http_client=graph),
+            now=NOW)[0])
+
+    threads = [threading.Thread(target=deliver, args=(s,)) for s in stores]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert statuses == [200] * 8
+    assert store.count_today("envelopes", now=NOW) == 1
+    assert store.count_today("not_stored", now=NOW) == 0
+    assert len(backend.list("inbox")) == 1 and len(graph.calls) == 1

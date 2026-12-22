@@ -15,6 +15,33 @@ deployment or live Meta/Drive call. The host stays S-0 with no acting authority.
 - Unauthenticated POSTs triggered sync-folder pushes.
 - Nothing was purged; spool files and journal were not created owner-only.
 
+## Review correction (PR #233, after `b19ccd7`)
+Quota, sequence, draft and never-list writes committed before acceptance, so a
+crash spent them; at the owner cap the retry was refused and the receipt lost.
+Concurrent copies of one message could each spend quota.
+- Each message is now one SQLite write transaction. Network reads happen before
+  it; envelope push and reply after it.
+- The envelope is fsync'd as `.staged`, renamed only once committed; the next
+  request or worker tick publishes or deletes leftovers. A failed commit is 503.
+- Tests: crash at the cap boundary (before acceptance and before commit), crash
+  after spool write, crash after commit, stranger path, failed commit, eight
+  concurrent copies (shared and separate connections). Process death is
+  simulated in-process; no power-loss test.
+
+## Cloudflare: not delivered
+This PR does **not** provide the selected always-on Cloudflare/serverless
+deployment. `alive.serve` needs a persistent disk and `rclone`; D1 is unwired.
+Proposed path, untested and awaiting agreement:
+1. A Durable Object holds the state: its transactional single-writer SQLite maps
+   onto `AliveStore.transaction()`. D1 has batches but no interactive
+   transaction, so it would need the quota rules rewritten as conditional SQL.
+2. A Python Worker entry point for `/webhook`; a DO alarm or Cron Trigger for
+   `worker.run_once`. Python support for both must be verified first.
+3. Replace the file spool with a table, and `rclone` with an authenticated pull
+   by the laptop or a Drive API client (needs an owner decision and credential).
+The 2026-12-15 serverless assessment favoured Cloud Run + Firestore instead.
+No account, deployment or spending without the owner.
+
 ## Behaviour changes
 - Paid templates default **off** (`paid_templates_enabled`).
 - Free-form replies capped 100/day, 900/month. Over cap: the message is still
@@ -31,7 +58,8 @@ The template estimate in code (52 KES-cents) was **not** re-verified.
 1. Meta business portfolio, app, WABA, dedicated number; webhook on `messages`.
 2. Values in the host `alive.toml` (0600): `owner_e164`, `wa_phone_number_id`,
    `wa_token`, `wa_app_secret`, `verify_token`, `mac_key`, `from_hash_salt`.
-3. A persistent-disk host with HTTPS running `alive.serve`, with auto-restart.
+3. Hosting: agree the Cloudflare path above. Only for a fallback, a
+   persistent-disk HTTPS host running `alive.serve` with auto-restart.
 4. A sync folder and `rclone` remotes on host and laptop. The host entry point
    hard-codes remote `elaria-sync`, folder `elaria-sync`.
 5. Laptop `~/.config/elaria/alive-laptop.toml` (0600) and a way to run `sync`.

@@ -12,7 +12,7 @@ from pathlib import Path
 from . import envelope as envelope_mod
 from . import heartbeat, journal, outbox, reminders
 from .journal import log_event
-from .webhook import push_backlog
+from .webhook import push_backlog, recover_staged
 
 HEARTBEAT_EVERY_SECONDS = 15 * 60
 
@@ -76,6 +76,7 @@ def run_once(*, config, store, backend, transport, now: datetime | None = None) 
     outage, a bad mirror) never stops the others."""
     now = now or datetime.now(UTC)
     steps = (
+        ("staged", lambda: recover_staged(config, store)),
         ("replies", lambda: outbox.flush(config=config, store=store,
                                          transport=transport, now=now)),
         ("inbox_push", lambda: push_backlog(config, backend)),

@@ -5,6 +5,7 @@ Append/update only; nothing here is authority. The database holds:
 * ``template_attempts`` — atomic cross-process reservation table for daily
   paid-template budget (ambiguous failures consume budget cleanly);
 * ``seen`` — wamid dedup (7-day prune);
+* ``staged`` — committed envelopes not yet renamed into the spool;
 * ``fired`` — write-ahead reminder table. A crash between the write-ahead
   row and the send leaves ``status='unknown'``; on restart it is NEVER
   re-sent (honest uncertainty, not a guess);
@@ -45,6 +46,9 @@ CREATE TABLE IF NOT EXISTS outbox (
   next_attempt_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   reason TEXT
+);
+CREATE TABLE IF NOT EXISTS staged (
+  name TEXT PRIMARY KEY              -- committed envelope awaiting its rename
 );
 CREATE TABLE IF NOT EXISTS seen (
   id TEXT PRIMARY KEY,
@@ -112,6 +116,33 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class _Connection(sqlite3.Connection):
+    """While ``held``, the per-method commits below join the outer transaction."""
+
+    held = False
+
+    def commit(self):
+        if not self.held:
+            super().commit()
+
+    def rollback(self):
+        if not self.held:
+            super().rollback()
+
+    def __exit__(self, *exc):
+        if self.held:
+            return False
+        return super().__exit__(*exc)
+
+    def commit_transaction(self):
+        self.held = False
+        super().commit()
+
+    def rollback_transaction(self):
+        self.held = False
+        super().rollback()
+
+
 def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -123,19 +154,54 @@ class AliveStore:
         with contextlib.suppress(OSError):
             self.state_dir.chmod(0o700)
         self.db_path = self.state_dir / "alive.sqlite3"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         # create owner-only BEFORE sqlite opens it: -wal/-shm copy the mode
         os.close(os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600))
         for path in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm"))):
             with contextlib.suppress(OSError):
                 path.chmod(0o600)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False,
+                                     factory=_Connection)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
     def close(self):
         with self._lock:
             self._conn.close()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """All writes inside commit together or not at all.
+
+        Takes SQLite's write lock up front, so a concurrent copy of the same
+        message (another thread or process) waits and then sees it as seen.
+        Do no network I/O inside.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.held = True
+            try:
+                yield
+                self._conn.commit_transaction()
+            except BaseException:
+                self._conn.rollback_transaction()
+                raise
+
+    # -- envelopes staged on disk, not yet published to the spool ---------------
+    def stage_envelope(self, name: str) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR IGNORE INTO staged(name) VALUES (?)", (name,))
+            self._conn.commit()
+
+    def is_staged(self, name: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM staged WHERE name=?", (name,)).fetchone() is not None
+
+    def unstage_envelope(self, name: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM staged WHERE name=?", (name,))
+            self._conn.commit()
 
     def reserve_template(self, template: str, cap: int, now: datetime,
                          month_cap: int | None = None) -> int | None:

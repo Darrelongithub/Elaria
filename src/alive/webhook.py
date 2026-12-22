@@ -19,12 +19,12 @@ Inbound order of operations (design §2.4.1, binding):
    c. T0 → instruction envelope; T1/T2 → S-0 concierge (stranger_turn /
       proposal envelope); media/unsupported → ``unsupported`` envelope,
       never downloaded;
-   d. durable write: SQLite inbox row + spool file, fsync'd — if either
-      fails → 503, no ack, Meta retries, journal row (I1: we never ACK
-      what we did not keep);
+   d. durable write: envelope fsync'd as ``.staged``, then ONE SQLite
+      transaction (quota, draft, dedup, inbox row, queued reply) — if either
+      fails → 503, nothing is kept or counted, Meta retries (I1: we never ACK
+      what we did not keep). Only a committed envelope is renamed and pushed;
    e. 200;
-4. the reply is queued in the SAME transaction that marks the wamid seen,
-   then attempted; only a definitely-unsent reply is retried (``outbox.py``).
+4. the queued reply is attempted after the commit; only a definitely-unsent reply is retried (``outbox.py``).
    A reply failure is never upgraded to a 5xx — an unsent ack is better than
    a double ack.
 """
@@ -42,7 +42,7 @@ from pathlib import Path
 
 from . import envelope as envelope_mod
 from . import outbox
-from .concierge import S0Concierge
+from .concierge import S0Concierge, asks_availability
 from .config import AliveConfig, AliveConfigError, normalise_e164
 from .journal import iso_now, log_event
 from .mirror import busy_days, load_mirror, load_public_card, load_t1_hashes
@@ -125,11 +125,44 @@ def _spool_write(config: AliveConfig, name: str, data: bytes) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     tmp.replace(dest)
+    _fsync_dir(spool)
+
+
+def _fsync_dir(spool: Path) -> None:
     dirfd = os.open(spool, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(dirfd)
     finally:
         os.close(dirfd)
+
+
+def publish_staged_envelope(config, store, name: str) -> bool:
+    """Make one staged envelope pushable if its message committed, else discard it.
+
+    Runs under the write lock, so an in-flight message is never mistaken for a
+    rolled-back one.
+    """
+    spool = Path(config.state_dir) / "spool"
+    with store.transaction():
+        staged = spool / f"{name}.staged"
+        if not store.is_staged(name):
+            staged.unlink(missing_ok=True)
+            return False
+        if staged.exists():
+            staged.replace(spool / name)
+            _fsync_dir(spool)
+        store.unstage_envelope(name)
+    return True
+
+
+def recover_staged(config, store) -> None:
+    """Finish or discard envelopes left behind by an interrupted request."""
+    spool = Path(config.state_dir) / "spool"
+    for path in sorted(spool.glob("*.json.staged")):
+        publish_staged_envelope(config, store, path.name.removesuffix(".staged"))
+    with store.transaction():  # no writer is mid-file while we hold the lock
+        for path in spool.glob("*.tmp"):
+            path.unlink(missing_ok=True)
 
 
 def _push_one(config, backend, name: str, data: bytes) -> bool:
@@ -174,10 +207,13 @@ def push_backlog(config, backend) -> dict:
     return {"pushed": pushed, "failed": failed}
 
 
-def _make_and_store_envelope(*, config, store, backend, kind, id_, sender,
+def _stage_envelope(*, config, store, kind, id_, sender,
                              sent_at, body_text, now, suspected=False,
                              extra=None):
-    """Build, sign, write (SQLite + spool). Returns (envelope, name, data)."""
+    """Build, sign, fsync as ``.staged``. Returns (envelope, name, data).
+
+    Call inside ``store.transaction()``: nothing is pushable until it commits.
+    """
     seq = store.next_seq()
     envelope = envelope_mod.make_envelope(
         kind=kind, id=id_, channel="whatsapp_cloud", from_=sender,
@@ -187,8 +223,8 @@ def _make_and_store_envelope(*, config, store, backend, kind, id_, sender,
         suspected_injection=suspected, extra=extra)
     data = envelope_mod.envelope_bytes(envelope)
     name = envelope_mod.envelope_name(now, seq, data)
-    _spool_write(config, name, data)
-    _push_one(config, backend, name, data)
+    _spool_write(config, f"{name}.staged", data)
+    store.stage_envelope(name)
     return envelope, name, data
 
 
@@ -317,25 +353,41 @@ def _handle_status(*, status_obj: dict, config: AliveConfig, store: AliveStore) 
         )
 
 
-def _accept_and_reply(message_id: str, to: str, text: str | None, *, config, store,
-                      transport, now: datetime, envelope: dict | None = None) -> None:
-    """Commit dedup + inbox + reply together, THEN attempt the reply."""
+class _Commit:
+    """What one message's transaction leaves to be done once it has committed."""
+
+    def __init__(self):
+        self.envelope: tuple[str, bytes] | None = None
+        self.reply = False
+        self.events: list[tuple[str, dict]] = []
+
+    def log(self, event: str, **fields) -> None:
+        self.events.append((event, fields))
+
+
+def _accept(message_id: str, to: str, text: str | None, *, store, now: datetime,
+            commit: _Commit, staged: tuple | None = None) -> None:
+    """Record dedup + inbox row + queued reply in the current transaction."""
+    envelope = None
+    if staged is not None:
+        envelope, name, data = staged
+        commit.envelope = (name, data)
     store.accept(message_id, now=now,
                  kind=envelope["kind"] if envelope else None,
                  seq=envelope["seq"] if envelope else None,
                  reply=(to, text) if text else None)
-    if text:
-        try:
-            outbox.deliver(message_id, config=config, store=store,
-                           transport=transport, now=now)
-        except Exception as exc:  # the row stays queued; the worker recovers it
-            log_event(config.state_dir, "reply_deferred", level="warn", error=str(exc))
+    commit.reply = bool(text)
 
 
 def _handle_message(*, message: dict, config, store, backend, transport,
                     now: datetime) -> dict:
     """One inbound message → one decision. Raises nothing the caller can't
-    turn into a 5xx-or-200 policy outcome."""
+    turn into a 5xx-or-200 policy outcome.
+
+    Every state change (quota, draft, dedup, inbox row, queued reply) is one
+    transaction, so a crash leaves all of it or none of it. Network reads come
+    before it; the envelope push and the reply come after.
+    """
     if not isinstance(message, dict):
         return {"outcome": "ignored_malformed"}
     raw_sender = str(message.get("from", "")).strip()
@@ -352,6 +404,43 @@ def _handle_message(*, message: dict, config, store, backend, transport,
         return {"outcome": "duplicate"}
 
     sender_hash = envelope_mod.from_hash(sender, config.from_hash_salt)
+    t1_hashes = _cached_t1_hashes(config, store, backend, now)
+    tier = config.tier_for(sender, sender_hash=sender_hash, t1_hashes=t1_hashes)
+    extracted_kind, text_body = _extract_inbound_text(message)
+    freebusy = (0, {})
+    if tier != "T0" and extracted_kind == "text" and asks_availability(text_body):
+        freebusy = _freebusy_for(config, store, backend, now)
+
+    commit = _Commit()
+    with store.transaction():
+        if store.is_seen(message_id):  # a concurrent copy won
+            return {"outcome": "duplicate"}
+        result = _decide(
+            message=message, message_id=message_id, sender=sender,
+            sender_hash=sender_hash, tier=tier, freebusy=freebusy,
+            config=config, store=store, now=now, commit=commit)
+
+    # committed: from here nothing may turn into a 5xx; the worker finishes it
+    try:
+        if commit.envelope is not None:
+            name, data = commit.envelope
+            publish_staged_envelope(config, store, name)
+            _push_one(config, backend, name, data)
+        if commit.reply:
+            outbox.deliver(message_id, config=config, store=store,
+                           transport=transport, now=now)
+    except Exception as exc:
+        log_event(config.state_dir, "reply_deferred", level="warn", error=str(exc))
+    for event, fields in commit.events:
+        log_event(config.state_dir, event, **fields)
+    return result
+
+
+def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
+            tier: str, freebusy: tuple[int, dict[int, int]], config, store,
+            now: datetime, commit: _Commit) -> dict:
+    """The policy for one new message. Runs inside ``store.transaction()``:
+    local state only, no network."""
     valid_dt = _valid_inbound_dt(message.get("timestamp"), now)
     if valid_dt is not None:
         store.record_inbound_window(sender_hash, int(valid_dt.timestamp()), now)
@@ -360,12 +449,9 @@ def _handle_message(*, message: dict, config, store, backend, transport,
     msg_type = str(message.get("type") or "unknown")
     extracted_kind, text_body = _extract_inbound_text(message)
 
-    t1_hashes = _cached_t1_hashes(config, store, backend, now)
-    tier = config.tier_for(sender, sender_hash=sender_hash, t1_hashes=t1_hashes)
-
     if extracted_kind is None:
         store.accept(message_id, now=now)
-        log_event(config.state_dir, "reaction_ignored", tier=tier, wamid=message_id)
+        commit.log("reaction_ignored", tier=tier, wamid=message_id)
         return {"outcome": "ignored_reaction", "tier": tier}
 
     # --- owner: instruction path -------------------------------------------
@@ -378,22 +464,22 @@ def _handle_message(*, message: dict, config, store, backend, transport,
                 store.kv_set("inbox_full_acked", now.strftime("%Y-%m-%d"))
                 notice = ("I'm not able to take more right now. "
                           "I'll leave it with her.")
-            _accept_and_reply(message_id, sender, notice, config=config, store=store,
-                              transport=transport, now=now)
-            log_event(config.state_dir, "owner_cap_reached", level="warn")
+            _accept(message_id, sender, notice, store=store, now=now, commit=commit)
+            commit.log("owner_cap_reached", level="warn")
             return {"outcome": "capped", "tier": tier}
         kind = "instruction" if extracted_kind == "text" else "unsupported"
         body_text = text_body if kind == "instruction" else f"unsupported message type: {msg_type}"
-        envelope, _name, _data = _make_and_store_envelope(
-            config=config, store=store, backend=backend, kind=kind,
+        staged = _stage_envelope(
+            config=config, store=store, kind=kind,
             id_=message_id, sender=sender, sent_at=sent_at,
             body_text=body_text, now=now,
             suspected=suspected_injection(text_body) if text_body else False)
+        envelope = staged[0]
         ack = (_ack_text(envelope, config) if kind == "instruction" else
                "I can't take files, voice notes or locations on this line — text only.")
-        _accept_and_reply(message_id, sender, ack, config=config, store=store,
-                          transport=transport, now=now, envelope=envelope)
-        log_event(config.state_dir, "instruction_queued", tier=tier,
+        _accept(message_id, sender, ack, store=store, now=now, commit=commit,
+                staged=staged)
+        commit.log("instruction_queued", tier=tier,
                   seq=envelope["seq"], suspected=envelope.get("suspected_injection"))
         return {"outcome": "queued", "tier": tier, "seq": envelope["seq"]}
 
@@ -402,17 +488,17 @@ def _handle_message(*, message: dict, config, store, backend, transport,
     sender_day = store.increment(f"sender:{sender_hash[:16]}", tier="T2", now=now)
     if sender_day > config.stranger_turns_per_day_per_sender:
         store.increment("not_stored", tier="T2", now=now)
-        _accept_and_reply(message_id, sender, "I'll leave this with her.",
-                          config=config, store=store, transport=transport, now=now)
-        log_event(config.state_dir, "stranger_cap_reached", sender_hash=sender_hash[:16])
+        _accept(message_id, sender, "I'll leave this with her.",
+                store=store, now=now, commit=commit)
+        commit.log("stranger_cap_reached", sender_hash=sender_hash[:16])
         return {"outcome": "capped", "tier": tier}
 
     month = store.increment_month("service_messages", now=now)
     if month > config.stranger_messages_per_month:
-        log_event(config.state_dir, "month_cap_reached", level="warn")
-        _accept_and_reply(message_id, sender,
-                          "I'm not able to take more right now. I'll leave it with her.",
-                          config=config, store=store, transport=transport, now=now)
+        commit.log("month_cap_reached", level="warn")
+        _accept(message_id, sender,
+                "I'm not able to take more right now. I'll leave it with her.",
+                store=store, now=now, commit=commit)
         return {"outcome": "capped", "tier": tier}
 
     concierge = S0Concierge(store, config)
@@ -421,7 +507,7 @@ def _handle_message(*, message: dict, config, store, backend, transport,
         body_text = f"unsupported message type: {msg_type}"
         outcome = None
     else:
-        level, busy = _freebusy_for(config, store, backend, now)
+        level, busy = freebusy
         outcome = concierge.handle(
             sender_e164=sender, sender_hash=sender_hash, text=text_body,
             tier=tier, now=now, freebusy_level=level, busy_days=busy,
@@ -440,16 +526,17 @@ def _handle_message(*, message: dict, config, store, backend, transport,
             extra["proposal"] = outcome.proposal
             extra["principal"] = "stranger"  # fixed by code; no field can set it
 
-    envelope, _name, _data = _make_and_store_envelope(
-        config=config, store=store, backend=backend, kind=kind,
+    staged = _stage_envelope(
+        config=config, store=store, kind=kind,
         id_=message_id, sender=sender, sent_at=sent_at,
         body_text=body_text, now=now, extra=extra)
+    envelope = staged[0]
 
     reply = outcome.reply if outcome is not None else (
         "I can't take files, voice notes or locations on this line — text only.")
-    _accept_and_reply(message_id, sender, reply, config=config, store=store,
-                      transport=transport, now=now, envelope=envelope)
-    log_event(config.state_dir, "stranger_turn", tier=tier, seq=envelope["seq"],
+    _accept(message_id, sender, reply, store=store, now=now, commit=commit,
+            staged=staged)
+    commit.log("stranger_turn", tier=tier, seq=envelope["seq"],
               kind=kind, never_list=extra.get("never_list_category"))
     return {"outcome": kind, "tier": tier, "seq": envelope["seq"]}
 
@@ -499,6 +586,7 @@ def handle_request(method: str, headers: dict, raw_body: bytes, *,
 
     # heal any deferred pushes first — best-effort, never fatal
     try:
+        recover_staged(config, store)
         push_backlog(config, backend)
     except Exception as exc:
         log_event(config.state_dir, "spool_backlog_failed", level="warn",

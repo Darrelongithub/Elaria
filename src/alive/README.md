@@ -70,6 +70,8 @@ holds the owner's keys.
    behind HTTPS (valid CA), and point the Meta webhook at `/webhook`.
    Subscribe to `messages`. SQLite + the local spool do NOT work on
    multi-instance or ephemeral-disk serverless; `d1_inbox.py` is not wired.
+   This runner does **not** provide the always-on Cloudflare/serverless
+   deployment; see `reports/RPT-E-whatsapp-cloud-durability-20261222.md`.
 7. Laptop: copy `alive-laptop.toml.example` to
    `~/.config/elaria/alive-laptop.toml` (chmod 600), then run
    `PYTHONPATH=src python -m assistant.alive_sync sync` (by hand or a user
