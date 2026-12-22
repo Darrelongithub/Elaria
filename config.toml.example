@@ -563,6 +563,8 @@ allow_escalation = false
 enabled = false
 surface_path = "~/Elaria/ui/quickshell/nus"
 reduced_motion = false
+# Marker lifetime in milliseconds (1,000–30,000).
+ttl_ms = 12000
 
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

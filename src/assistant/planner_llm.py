@@ -63,12 +63,21 @@ def _new_correlation() -> str:
 
 def _parse_batch(text: str, allowed: set[str], expected_paths: set[str]) -> list[dict] | None:
     """Strict verifier: any structural sin invalidates the batch."""
-    match = re.search(r"\[.*\]", text, re.DOTALL)
-    if not match:
+    # Decode one complete JSON array from the first array opener. A greedy
+    # bracket regex can swallow ordinary trailing prose (or a later `]`) and
+    # reject an otherwise valid model response. raw_decode understands JSON
+    # strings and nested arrays, so brackets inside quoted text are harmless.
+    if not isinstance(text, str):
+        return None
+    decoder = json.JSONDecoder()
+    start = text.find("[")
+    if start < 0:
         return None
     try:
-        data = json.loads(match.group(0))
-    except (json.JSONDecodeError, TypeError):
+        data, _end = decoder.raw_decode(text, start)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
         return None
     if not isinstance(data, list):
         return None

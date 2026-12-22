@@ -697,7 +697,14 @@ def line_status(backend, config: AliveSyncConfig, *, now: datetime | None = None
     except ValueError:
         return {"awake": False, "reason": "heartbeat timestamp unparseable",
                 "asleep_since": None}
-    age = (now - ts).total_seconds()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=UTC)
+    age = (now.astimezone(UTC) - ts.astimezone(UTC)).total_seconds()
+    # A future heartbeat is not evidence of liveness. Allow a small clock
+    # skew, but fail closed when the signed timestamp is materially ahead.
+    if age < -60:
+        return {"awake": False, "reason": "heartbeat timestamp is in the future",
+                "asleep_since": envelope.get("ts")}
     if age > max_age_seconds:
         return {"awake": False,
                 "reason": f"heartbeat is {int(age // 60)} minutes old",

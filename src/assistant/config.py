@@ -796,6 +796,7 @@ DEFAULTS: dict = {
         "enabled": False,
         "surface_path": "~/Elaria/ui/quickshell/nus",
         "reduced_motion": False,
+        "ttl_ms": 12000,
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
@@ -1239,8 +1240,14 @@ def _number_error(errors: list[str], path: str, value, *,
     """One shape check that never raises on a poisoned value."""
     if value is None:
         return
-    if not _is_number(value) or (integer and int(value) != value):
+    if not _is_number(value):
         errors.append(f"{path}={value!r} must be {'an integer' if integer else 'a number'}")
+        return
+    if not math.isfinite(value):
+        errors.append(f"{path}={value!r} must be finite")
+        return
+    if integer and int(value) != value:
+        errors.append(f"{path}={value!r} must be an integer")
         return
     if minimum is not None and value < minimum:
         errors.append(f"{path}={value!r} must be >= {minimum}")
