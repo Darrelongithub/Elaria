@@ -201,9 +201,17 @@ class FakeScopedTransport:
         if capacity is not None and len(text) <= capacity:
             chunks = (text,)
         else:
-            # Known capacity below 2000 bounds every portion too.
+            # Shared deterministic split (mirrors Z split_portions):
+            # newline-preferring window at min(2000, known capacity).
             cap = min(2000, capacity) if capacity is not None else 2000
-            chunks = tuple(text[i:i + cap] for i in range(0, len(text), cap))
+            parts, rest = [], text
+            while len(rest) > cap:
+                cut = rest[:cap].rfind("\n", cap // 2)
+                cut = cut + 1 if cut >= 0 else cap
+                parts.append(rest[:cut])
+                rest = rest[cut:]
+            parts.append(rest)
+            chunks = tuple(parts)
         if len(chunks) > 1 and not portion_consent:
             return SendOutcome(SendState.REFUSED, "portion_consent_required", attempt_id,
                                len(chunks), 0)
@@ -700,6 +708,33 @@ def test_combined_z_transport_small_capacity_verified_portions_unicode():
     assert [len(chunk) for chunk in chunks] == [1000, 500]
     assert "".join(chunks) == text
     assert page_b.click_count == 2
+
+
+def test_combined_z_transport_multiline_portion_plan_matches():
+    # Manager repro: 2000 chars at capacity 1000 splits newline-aware
+    # into [601, 601, 798], not ceil(2000/1000) == 2.
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    text = ("x" * 600 + "\n") * 3 + "y" * 197
+    assert len(text) == 2000
+    page_a.seed("assistant", text)
+    assert app.poll_once().status == "processed"
+    chunks = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
+    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert "".join(chunks) == text
+    assert page_b.click_count == 3
+
+    # Frequent newlines, opposite direction (B -> A, capacity on A).
+    _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
+    _z_register(transport, app.bindings[0], single_draft_capacity_chars=1000,
+                continuation_verified=True)
+    text = "ab\n" * 800
+    page_b.seed("assistant", text)
+    assert app.poll_once().status == "processed"
+    chunks = [m["text"] for m in page_a.messages if m["speaker"] == "owner"]
+    assert [len(chunk) for chunk in chunks] == [999, 999, 402]
+    assert "".join(chunks) == text
 
 
 def test_combined_z_transport_small_capacity_wrong_binding_blocked():

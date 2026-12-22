@@ -591,6 +591,13 @@ class ScopedRelayTransport(Protocol):
       fields must match when present) and decides one-draft vs
       verified-continuation from that same evidence. Global transport
       attributes/overrides are never read as evidence.
+    - Portion plan (shared deterministic contract): over-capacity text
+      is split by the newline-preferring bounded split — window of
+      ``min(2000, capacity)`` code points, cut at the last newline at
+      or after the window midpoint else a full slice (Z
+      ``split_portions``). The coordinator computes the identical plan
+      pre-dispatch and requires the receipt's part count to match it
+      exactly; ceiling-only counts are not sufficient.
     - Enforcement: ``send`` itself consults the same registered
       evidence and refuses portions without verified continuation.
       Transports without a query method (the shipped Z transport today)
@@ -1246,6 +1253,26 @@ class OwnerScopedRelay:
     # otherwise. Global evidence attributes are never trusted.
     _PORTION_CHARS = 2000
 
+    @staticmethod
+    def _portion_plan_count(text: str, cap: int) -> int:
+        """Deterministic shared split plan (mirrors Z ``split_portions``).
+
+        Repeatedly take a window of ``cap`` code points, preferring the
+        last newline at or after the window midpoint as the cut, else a
+        full code-point slice. Concatenation is exact and astral-safe.
+        The receipt must match THIS plan's count — transports may
+        legitimately produce more parts than the bare ceiling minimum
+        when newline boundaries fall early in a window.
+        """
+        count = 0
+        rest = text
+        while len(rest) > cap:
+            cut = rest[:cap].rfind("\n", cap // 2)
+            cut = cut + 1 if cut >= 0 else cap
+            count += 1
+            rest = rest[cut:]
+        return count + 1
+
     def _long_evidence_decision(self, destination_index: int, text_len: int):
         """Decide the send strategy for one destination binding.
 
@@ -1590,7 +1617,7 @@ class OwnerScopedRelay:
                         self.stop("single_draft_evidence_invalid")
                         return RelayTick("paused", processed, "single_draft_evidence_invalid")
                     portion_cap = min(self._PORTION_CHARS, effective_capacity)
-                    expected_parts = -(-len(relay.text) // portion_cap)
+                    expected_parts = self._portion_plan_count(relay.text, portion_cap)
                     if multi_portion and total != expected_parts and not (
                             total == 1 and not evidence_queried):
                         # Portion evidence mismatch: pieces were not split

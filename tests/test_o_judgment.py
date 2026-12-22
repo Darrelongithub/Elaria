@@ -749,6 +749,67 @@ def test_uncertain_portion_never_retries_over_small_capacity():
     assert len(transport.attempts) == 1
 
 
+def test_multiline_portion_plan_matches_receipt_exactly():
+    # Manager repro: 2000 chars at capacity 1000. The shared
+    # newline-aware split yields [601, 601, 798] (3 pieces), NOT the
+    # bare ceiling count ceil(2000/1000) == 2.
+    transport, app = _cap_world(capacity=1000, continuation=True)
+    text = ("x" * 600 + "\n") * 3 + "y" * 197
+    assert len(text) == 2000
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    chunks = [item[3] for item in transport.sent_portions]
+    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert "".join(chunks) == text
+
+
+def test_frequent_newline_portion_plan_exact():
+    transport, app = _cap_world(capacity=1000, continuation=True)
+    text = "ab\n" * 800  # 2400 chars, newline every 3rd char
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    chunks = [item[3] for item in transport.sent_portions]
+    assert [len(chunk) for chunk in chunks] == [999, 999, 402]
+    assert "".join(chunks) == text
+
+
+def test_capacity_one_portion_plan_exact():
+    transport, app = _cap_world(capacity=1, continuation=True)
+    text = "ab\ncd"
+    transport.append(11, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    chunks = [item[3] for item in transport.sent_portions]
+    assert chunks == ["a", "b", "\n", "c", "d"]
+    assert "".join(chunks) == text
+
+
+def test_multiline_small_capacity_both_directions_and_no_continuation():
+    # B -> A with capacity registered on A (destination index 0).
+    judge = ScriptedJudge(lambda ctx: JudgmentDecision("relay"))
+    _, transport, app, _ = world(
+        engine=judge,
+        policy_kw={"allow_continuations": True,
+                   "continuation_protocol_id": "receiver-v1"})
+    reg = transport.register_long_message_evidence(
+        app.bindings[0], single_draft_capacity_chars=1000,
+        continuation_verified=True)
+    assert reg["ok"] is True
+    text = ("x" * 600 + "\n") * 3 + "y" * 197
+    transport.append(22, role="assistant", text=text)
+    assert app.poll_once().status == "processed"
+    chunks = [item[3] for item in transport.sent_portions]
+    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert "".join(chunks) == text
+    assert transport.pages[11]["messages"][-1]["text"] == chunks[-1]
+
+    # Same shape without verified continuation: zero clicks.
+    transport, app = _cap_world(capacity=1000, continuation=False)
+    transport.append(11, role="assistant", text=("x" * 600 + "\n") * 3 + "y" * 197)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "continuation_unverified")
+    assert not transport.sent_portions and len(transport.attempts) == 0
+
+
 def test_z_transport_judgment_integration():
     policy = RelayPolicy(ttl_seconds=600, default_action="hold",
                          owner_instructions=bundle(BUILD_CLAUSES[:1]),

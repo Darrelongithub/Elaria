@@ -297,3 +297,36 @@ destination isolation (both directions), wrong-binding, Stop before any
 click, and uncertain-portion no-retry — on the O fake and over the actual
 Z `ScopedTabTransport`. The Z-side split-at-capacity enforcement lives on
 #230; combined results at the exact final SHAs are posted on PR #229.
+
+## Review round 5 — deterministic portion plan vs newline-aware split
+
+Z `80bf828` enforces known capacity at every size (split at the verified
+capacity), but O's round-4 receipt check used the bare ceiling count
+`ceil(len / cap)`. Manager repro: 2000 chars at capacity 1000 with
+verified continuation — Z's newline-aware `split_portions` correctly
+confirmed 3 pieces `[601, 601, 798]`, after which O paused
+`portion_evidence_invalid` despite exact ordered delivery. Fixed by
+making the portion plan a single deterministic shared contract: O's
+`_portion_plan_count` replicates Z's bounded split exactly (window =
+`min(2000, capacity)` code points, cut at the last newline at/after the
+midpoint else a full slice), and receipts must match that plan's count
+exactly — no ceiling-only shortcut, no weakened per-part proof, and an
+interrupted/ambiguous batch still stops without retry. Regression
+coverage: the manager's exact multiline case, frequent newlines
+(`[999, 999, 402]`), capacity 1, both directions, astral Unicode, and
+no-continuation zero clicks — on the O fake and over the actual Z
+transport. Note O `85490e8` already queries evidence before any
+2000-char short-circuit (per Z's coordination note re O `1ba8885`);
+absent evidence keeps the 2000 default.
+
+Exact-SHA combined validation (O worktree overlaid with Z `80bf828`
+including `test_z_o_coordinator_capacity.py`): **591 passed,
+1 skipped** (Chrome-presence), zero failures across O + hands + Z
+suites. Final SHAs: O `core.py`
+`78d6d8d9cc4db7b531b24a2d6ea39155abdb65a1de24acffa48470111b8ab2a9`;
+Z `transport.py`
+`9f71883c23281276befc4410dd7360cdcaf0853f616644616637a1d466259d78`;
+Z `contract.py`
+`f2165ddfcde493073ae366edd3df65b44d71dfd21492355ed296ef09f7733106`
+(Z files unmodified). No merge, no live sends; semantic engine/
+authenticated setup and real Arena remain missing.
