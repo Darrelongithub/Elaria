@@ -194,6 +194,9 @@ class RcloneSyncBackend:
     def list(self, prefix: str) -> list[str]:
         _check_name(prefix, "LATEST")
         result = self._run("lsjson_hash", path=f"{self.root_folder}/{prefix}")
+        # rclone exit 3 = directory not found: nothing has been written there yet
+        if result.returncode == 3:
+            return []
         if result.returncode != 0:
             raise SyncRemoteUnreachable(f"rclone lsjson failed ({result.returncode})")
         try:

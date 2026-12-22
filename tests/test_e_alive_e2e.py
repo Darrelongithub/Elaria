@@ -24,7 +24,7 @@ from alive.config import AliveConfig, AliveConfigError, load_config
 from alive.journal import log_event, read_events
 from alive.serve import AliveWSGIApp
 from alive.store import AliveStore
-from alive.sync import FixtureSyncBackend
+from alive.sync import FixtureSyncBackend, RcloneSyncBackend, SyncRemoteUnreachable
 from alive.transport import (
     ReplyCapReached,
     RetryableSendError,
@@ -312,6 +312,16 @@ def test_unreadable_remote_is_deferred_and_expired_items_are_held(tmp_path, monk
     held = alive_sync.AliveSyncState(lconfig.state_dir).held()  # survives restart
     assert held[0]["body"] == "buy milk"
     assert state.dismiss(held[0]["name"]) and state.held() == []
+
+
+def test_a_folder_not_yet_created_lists_empty_but_other_failures_raise():
+    def rclone(code):
+        return RcloneSyncBackend("r", "f", runner=lambda argv, **k: subprocess.CompletedProcess(
+            argv, code, stdout=b"", stderr=b""))
+
+    assert rclone(3).list("inbox") == []
+    with pytest.raises(SyncRemoteUnreachable):
+        rclone(1).list("inbox")
 
 
 # -- webhook edge ---------------------------------------------------------------

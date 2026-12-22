@@ -45,7 +45,11 @@ The template estimate in code (52 KES-cents) was **not** re-verified.
 - Daemon startup wiring and spoken review of held proposals (cluster U).
 - Approving an `alive_inbox` job (`assist queue approve`) records approval only;
   the existing queue does not execute it.
-- Serverless/D1: not wired; issue #217 is still open.
+- Serverless/D1: not wired. Issue #217 is resolved in substance but still shows
+  open: the cause was overlapping retried fixture requests, and the owner
+  reported 8 passed at `28e7a5a` (PR #213, 2026-12-15). The emulator could not
+  be re-run here (Pyodide download blocked). D1 still lacks a fenced worker
+  lease and is no substitute for the SQLite host.
 - `RcloneSyncBackend` delete/list against a real remote is untested.
 - Replies and templates are not reconciled against delivery receipts: an
   `unknown` reply stays unknown. A reminder that fails is not retried.
