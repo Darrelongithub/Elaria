@@ -87,6 +87,14 @@ class TemplateCapReached(TransportError):
 TemplateCapExceeded = TemplateCapReached
 
 
+class RetryableSendError(TransportError):
+    """The message was definitely NOT accepted (rate limit, no connection)."""
+
+
+class ReplyCapReached(TransportError):
+    """Free-form reply budget spent; refused before HTTP."""
+
+
 class PlatformBlocked(TransportError):
     """Meta restricted the account/number (PLATFORM_BLOCKED-class).
 
@@ -98,6 +106,8 @@ class PlatformBlocked(TransportError):
 #: Meta Graph API error codes indicating account/token/policy restriction (terminal).
 PLATFORM_BLOCKED_CODES = frozenset({10, 190, 200, 368, 130497, 131031})
 OUTSIDE_WINDOW_CODE = 131047
+#: Meta rejected the request for rate reasons; safe to try again later.
+RATE_LIMIT_CODES = frozenset({4, 80007, 130429, 131056})
 
 
 def assert_egress_allowed(url: str) -> str:
@@ -166,6 +176,9 @@ def _raise_for_status(status: int, payload) -> None:
         raise OutsideServiceWindow(
             f"Meta refused free-form send (#131047, 24h window closed): {message}{detail_suffix}")
 
+    if status == 429 or code in RATE_LIMIT_CODES:
+        raise RetryableSendError(f"WhatsApp rate limit ({status}, code={code})")
+
     if status in (401, 403) or code in PLATFORM_BLOCKED_CODES or (
         "account" in message.lower() and "restrict" in message.lower()
     ):
@@ -211,6 +224,7 @@ class WhatsAppCloudTransport:
 
     def _default_http(self, method: str, url: str, headers: dict, json_body: dict):
         import json as _json
+        import socket
         import urllib.error
         import urllib.request
 
@@ -234,7 +248,12 @@ class WhatsAppCloudTransport:
                 payload = {}
             return exc.code, payload
         except urllib.error.URLError as exc:
+            # refused / unresolvable: no request left this host
+            if isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)):
+                raise RetryableSendError(f"WhatsApp unreachable: {exc.reason}") from exc
             raise TransportError(f"WhatsApp network error: {exc.reason}") from exc
+        except (OSError, ValueError) as exc:  # timeout / garbled reply: outcome unknown
+            raise TransportError(f"WhatsApp outcome unknown: {type(exc).__name__}") from exc
 
     def _send(self, body: dict) -> dict:
         url = self._base()
@@ -292,6 +311,12 @@ class WhatsAppCloudTransport:
         clean_text = str(text or "").strip()[:4096]
         if not clean_text:
             raise TransportError("refusing to send empty session reply")
+
+        # spend control: every free-form attempt counts, including failed ones
+        if self.store is not None and not self.store.reserve_service_reply(
+                self.config.max_service_replies_per_day,
+                self.config.max_service_replies_per_month, now_utc):
+            raise ReplyCapReached("free-form reply budget spent; nothing sent")
 
         body = {
             "messaging_product": "whatsapp",
@@ -353,6 +378,11 @@ class WhatsAppCloudTransport:
         if self.store is not None and self.store.platform_blocked():
             raise PlatformBlocked("line is blocked; owner action required")
 
+        if not self.config.paid_templates_enabled:
+            log_event(self.config.state_dir, "paid_templates_disabled", level="warn",
+                      template=spec.name)
+            raise TemplateCapReached("paid templates are switched off")
+
         attempt: int | None = None
         if self.store is not None:
             # Honour either atomic template_attempts OR legacy counters("templates")
@@ -369,7 +399,8 @@ class WhatsAppCloudTransport:
                 raise TemplateCapReached(
                     f"paid template cap reached ({sent_counter}/{self.config.max_templates_per_day} today)")
             attempt = self.store.reserve_template(
-                spec.name, self.config.max_templates_per_day, now_utc)
+                spec.name, self.config.max_templates_per_day, now_utc,
+                month_cap=self.config.max_templates_per_month)
             if attempt is None:
                 log_event(
                     self.config.state_dir,
@@ -378,7 +409,7 @@ class WhatsAppCloudTransport:
                     template=spec.name,
                     cap=self.config.max_templates_per_day,
                 )
-                raise TemplateCapReached("daily template attempt cap reached")
+                raise TemplateCapReached("daily or monthly template attempt cap reached")
 
         log_event(
             self.config.state_dir,
@@ -476,6 +507,11 @@ class FakeTransport:
                 now=now_utc,
                 inbound_at=inbound_at,
             )
+        if (self.store is not None and self.config is not None
+                and not self.store.reserve_service_reply(
+                    self.config.max_service_replies_per_day,
+                    self.config.max_service_replies_per_month, now_utc)):
+            raise ReplyCapReached("free-form reply budget spent; nothing sent")
         self._maybe_fail()
         self.sent.append({
             "kind": "service_reply",
@@ -503,6 +539,8 @@ class FakeTransport:
             validated = spec.graph_send_payload(canonical_to, params)
         except _BaseTemplateSpecError as exc:
             raise TemplateSpecError(str(exc)) from exc
+        if self.config is not None and not self.config.paid_templates_enabled:
+            raise TemplateCapReached("paid templates are switched off")
         if self.store is not None and self.config is not None:
             sent_today = self.store.count_today("templates", tier="T0", now=now_utc)
             if sent_today >= self.config.max_templates_per_day:
@@ -528,6 +566,8 @@ __all__ = [
     "FakeTransport",
     "OutsideServiceWindow",
     "PlatformBlocked",
+    "ReplyCapReached",
+    "RetryableSendError",
     "TemplateCapExceeded",
     "TemplateCapReached",
     "TemplateSpecError",

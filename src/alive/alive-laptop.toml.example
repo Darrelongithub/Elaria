@@ -1,0 +1,12 @@
+# Laptop side of the alive line. Copy to ~/.config/elaria/alive-laptop.toml and
+# chmod 600 (the sync refuses looser permissions). No Meta token or app secret
+# ever belongs here: the laptop never calls Meta.
+#   PYTHONPATH=src python -m assistant.alive_sync sync
+[alive_laptop]
+mac_key = "REPLACE_ME"            # same value as on the alive host
+from_hash_salt = "REPLACE_ME"     # same value as on the alive host
+owner_e164 = "+254700000000"
+rclone_remote = "elaria-sync"     # an rclone remote you configure yourself
+rclone_folder = "elaria-sync"
+# fixture_remote = "/tmp/elaria-fixture"   # local test only, instead of rclone
+# db_path = ""                    # default: the assistant's own database
