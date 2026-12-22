@@ -496,8 +496,15 @@ def ensure_provider_ledger(store) -> dict:
 
 
 def _require_provider_columns(store) -> None:
+    """Callers must not hold `store._lock`: it is not re-entrant, and this takes it.
+
+    The connection is shared and sqlite3 caches statements by their text, so two threads running
+    this PRAGMA unlocked can step one statement between them. On Python 3.12 and later each may
+    then see only some of the columns, and a good call is refused as "columns missing".
+    """
     try:
-        columns = {row[1] for row in store._conn.execute("PRAGMA table_info(llm_calls)")}
+        with store._lock:
+            columns = {row[1] for row in store._conn.execute("PRAGMA table_info(llm_calls)")}
     except Exception as exc:
         raise LedgerWriteError(f"provider ledger unreadable: {exc}") from exc
     missing = set(PROVIDER_LEDGER_COLUMNS) - columns
