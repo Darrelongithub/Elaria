@@ -23,6 +23,7 @@ this file in ``assistant/alive_sync.py`` — the two share only
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -162,7 +163,9 @@ class RcloneSyncBackend:
     def put(self, prefix: str, name: str, data: bytes) -> None:
         _check_name(prefix, name)
         src = Path(self.root_tmp() / name)
-        src.write_bytes(data)
+        fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:  # message bodies: owner-only
+            fh.write(data)
         try:
             result = self._run("copyto_upload", src=str(src),
                                dst=f"{self.root_folder}/{prefix}/{name}")
@@ -178,7 +181,7 @@ class RcloneSyncBackend:
 
     def root_tmp(self) -> Path:
         path = Path.home() / ".alive-spool"
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
         return path
 
     def get(self, prefix: str, name: str) -> bytes:
@@ -191,6 +194,9 @@ class RcloneSyncBackend:
     def list(self, prefix: str) -> list[str]:
         _check_name(prefix, "LATEST")
         result = self._run("lsjson_hash", path=f"{self.root_folder}/{prefix}")
+        # rclone exit 3 = directory not found: nothing has been written there yet
+        if result.returncode == 3:
+            return []
         if result.returncode != 0:
             raise SyncRemoteUnreachable(f"rclone lsjson failed ({result.returncode})")
         try:

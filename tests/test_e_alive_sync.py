@@ -313,6 +313,7 @@ def _AliveHostShim(sync_config):
     return AliveConfig(mac_key=sync_config.mac_key,
                        from_hash_salt=sync_config.from_hash_salt,
                        owner_e164=sync_config.owner_e164,
+                       paid_templates_enabled=True,
                        state_dir=sync_config.state_dir)
 
 

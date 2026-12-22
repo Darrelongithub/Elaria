@@ -26,6 +26,7 @@ Rules (design §2.4.4 + BUILD-10, binding):
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from . import envelope as envelope_mod
 from .config import (
@@ -167,9 +168,24 @@ def send_reminder(*, backend, config: AliveConfig, store: AliveStore,
     try:
         backend.put(config.reminder_log_prefix, name, data)
     except Exception as exc:
+        defer_reminder_log(config, name, data)
         log_event(config.state_dir, "reminder_log_write_failed", level="error",
                   commitment_id=commitment_id, error=str(exc))
     return "sent"
+
+
+def defer_reminder_log(config, name: str, data: bytes) -> None:
+    """Keep an unpushed reminder_log so the worker can push it later."""
+    pending = Path(config.state_dir) / "spool-log"
+    try:
+        pending.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = pending / f"{name}.tmp"
+        tmp.touch(mode=0o600)
+        tmp.write_bytes(data)
+        tmp.replace(pending / name)
+    except OSError as exc:
+        log_event(config.state_dir, "reminder_log_spool_failed", level="error",
+                  error=str(exc))
 
 
 def tick(*, backend, config: AliveConfig, store: AliveStore,

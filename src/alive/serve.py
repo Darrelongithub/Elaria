@@ -1,18 +1,17 @@
-"""Dev/owner-host runner: WSGI app + reminder tick loop.
+"""Single-host runner: WSGI webhook + one worker thread.
 
-Production shape (owner's laptop step, NOT sandbox): a free serverless
-route binding ``webhook.handle_request`` to POST /webhook and GET /webhook,
-with the cron/timer calling ``reminders.tick`` + ``heartbeat.write_heartbeat``
-every 60 s / 15 min. This file is the reference wiring, runnable anywhere
-with ``python -m alive.serve`` for local verification — it is not how the
-line is deployed, and it is never part of the laptop.
+``python -m alive.serve alive.toml`` serves GET/POST ``/webhook`` and runs
+``worker.run_once`` every 60 s (retries, recovery, reminders, heartbeat,
+retention). It binds loopback by default; putting HTTPS in front of it is the
+owner's deployment step. It is never part of the laptop.
 """
 
 from __future__ import annotations
 
+import threading
 from urllib.parse import parse_qs
 
-from . import heartbeat
+from . import worker
 from .config import load_config
 from .journal import log_event
 from .store import AliveStore
@@ -27,12 +26,29 @@ class AliveWSGIApp:
         self.store = store
         self.backend = backend
         self.transport = transport
+        # requests and the worker share one SQLite state: one at a time
+        self.lock = threading.Lock()
+
+    def tick(self) -> dict:
+        with self.lock:
+            return worker.run_once(config=self.config, store=self.store,
+                                   backend=self.backend, transport=self.transport)
 
     def __call__(self, environ, start_response):
         method = environ.get("REQUEST_METHOD", "GET")
         path = environ.get("PATH_INFO", "/")
         query = {k: v[0] for k, v in parse_qs(environ.get("QUERY_STRING", "")).items()}
-        length = int(environ.get("CONTENT_LENGTH") or 0)
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            length = -1
+        # refuse before reading: an unauthenticated caller controls this number
+        if length < 0:
+            start_response("400 Bad Request", [("Content-Type", "text/plain")])
+            return [b"bad request"]
+        if length > self.config.max_body_bytes:
+            start_response("413 Payload Too Large", [("Content-Type", "text/plain")])
+            return [b"payload too large"]
         raw = environ["wsgi.input"].read(length) if length else b""
         headers = {k[5:].replace("_", "-"): v
                    for k, v in environ.items() if k.startswith("HTTP_")}
@@ -41,10 +57,11 @@ class AliveWSGIApp:
             start_response("404 Not Found", [("Content-Type", "text/plain")])
             return [b"not found"]
 
-        status, body = handle_request(
-            method, headers, raw,
-            config=self.config, store=self.store, backend=self.backend,
-            transport=self.transport, query=query)
+        with self.lock:
+            status, body = handle_request(
+                method, headers, raw,
+                config=self.config, store=self.store, backend=self.backend,
+                transport=self.transport, query=query)
         start_response(f"{status} OK" if status < 400 else f"{status} Error",
                        [("Content-Type", "text/plain")])
         return [body]
@@ -63,6 +80,7 @@ def main(argv=None) -> int:
                              "(labelled fixture; the real host uses rclone)")
     parser.add_argument("--fake-transport", action="store_true",
                         help="record sends instead of calling Meta (sandbox/dev)")
+    parser.add_argument("--tick-seconds", type=float, default=60.0)
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -81,10 +99,22 @@ def main(argv=None) -> int:
     app = AliveWSGIApp(config, store, backend, transport)
     log_event(config.state_dir, "serve_started", host=args.host, port=args.port,
               fixture=bool(args.fixture_remote), fake_transport=args.fake_transport)
-    # One tick at startup + on each minute is the deploy target's cron's job;
-    # the dev runner does a single heartbeat so the file exists.
-    heartbeat.write_heartbeat(backend=backend, config=config, store=store)
-    wsgiref.simple_server.make_server(args.host, args.port, app).serve_forever()
+    def loop() -> None:
+        stop = threading.Event()
+        while True:
+            try:
+                app.tick()
+            except Exception as exc:
+                log_event(config.state_dir, "worker_failed", level="error", error=str(exc))
+            stop.wait(args.tick_seconds)
+
+    threading.Thread(target=loop, name="alive-worker", daemon=True).start()
+    class QuietHandler(wsgiref.simple_server.WSGIRequestHandler):
+        def log_message(self, *a):  # default logs the query string, i.e. verify_token
+            pass
+
+    wsgiref.simple_server.make_server(
+        args.host, args.port, app, handler_class=QuietHandler).serve_forever()
     return 0
 
 

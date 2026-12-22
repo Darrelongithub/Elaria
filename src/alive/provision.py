@@ -51,11 +51,14 @@ def cmd_init() -> int:
           'state_dir = "./alive-state"\n'
           'freebusy_level = 0              # 0 none / 1 day-level (recommended) / 2 T1 slots\n'
           'responder_mode = "S-0"          # S-1 chatty mode stays OFF on WhatsApp\n'
+          'paid_templates_enabled = false  # paid reminders stay off until you say so\n'
           "\n[alive.caps]\n"
           f"max_templates_per_day = {DEFAULT_MAX_TEMPLATES_PER_DAY}       # paid S-0 templates (~52 KES-cents each)\n"
           "owner_messages_per_day = 200\n"
           "stranger_turns_per_day_per_sender = 20\n"
-          "stranger_messages_per_month = 800\n")
+          "stranger_messages_per_month = 800\n"
+          "max_service_replies_per_day = 100\n"
+          "max_service_replies_per_month = 900   # Meta's free tier is 1,000\n")
     return 0
 
 
@@ -113,6 +116,16 @@ def cmd_doctor(config_path: str) -> int:
         problems.append("fast_lane is set — this build refuses it")
     else:
         print("ok   fast lane OFF (manager binding)")
+
+    print(f"ok   free-form reply caps: {cfg.max_service_replies_per_day}/day, "
+          f"{cfg.max_service_replies_per_month}/month")
+    print("ok   paid templates " + (
+        f"ON (max {cfg.max_templates_per_month}/month)" if cfg.paid_templates_enabled else "OFF"))
+    print(f"ok   retention: content {cfg.content_retention_hours}h, "
+          f"metadata {cfg.metadata_retention_days}d")
+    for name in ("wa_phone_number_id", "wa_token", "wa_app_secret", "verify_token"):
+        if not getattr(cfg, name):
+            print(f"TODO owner: {name} is empty — the live line will not work without it")
 
     if problems:
         for p in problems:

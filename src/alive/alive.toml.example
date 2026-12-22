@@ -33,7 +33,16 @@ heartbeat_prefix = "heartbeat"
 
 responder_mode = "S-0"                 # S-1 chatty mode stays OFF (Meta grey zone)
 
+# Spending: paid reminder templates are OFF until you set this to true.
+paid_templates_enabled = false
+
 [alive.caps]
+max_templates_per_month = 30           # ceiling 100
+# Free-form replies: Meta charges after 1,000/month/number (since 2026-10-01).
+max_service_replies_per_day = 100
+max_service_replies_per_month = 900    # hard ceiling 1000
+content_retention_hours = 72           # host copies of bodies/drafts (max 168)
+metadata_retention_days = 30           # ids, hashes, receipts, journal
 max_templates_per_day = 3              # all paid S-0 template attempts, UTC day (~52 KES-cents each in KE; ceiling 10)
 owner_messages_per_day = 200
 stranger_turns_per_day_per_sender = 20

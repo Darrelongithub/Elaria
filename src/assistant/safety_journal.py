@@ -393,10 +393,17 @@ class JournalLog:
         unknown_action = 0
         duplicate_observation = 0
         bad_outcome = 0
+        duplicate_action_ids = 0
         seen: set[str] = set()
+        action_ids_seen: set[str] = set()
         for record in self.records():
             if record["kind"] == "action":
-                actions[record["id"]] = 0
+                action_id = record.get("id")
+                if action_id in action_ids_seen:
+                    duplicate_action_ids += 1
+                else:
+                    action_ids_seen.add(action_id)
+                    actions[action_id] = 0
             else:
                 observations += 1
                 action_id = record.get("action_id")
@@ -411,7 +418,8 @@ class JournalLog:
                     bad_outcome += 1
         unpaired = sum(1 for count in actions.values() if count == 0)
         multi_observed = sum(1 for count in actions.values() if count > 1)
-        violations = unknown_action + duplicate_observation + bad_outcome + unpaired
+        violations = (unknown_action + duplicate_observation + bad_outcome
+                      + unpaired + duplicate_action_ids)
         return {
             "ok": violations == 0,
             "path": str(self.path),
@@ -422,5 +430,6 @@ class JournalLog:
             "actions_with_multiple_observations": multi_observed,
             "observations_unknown_action": unknown_action,
             "duplicate_observations": duplicate_observation,
+            "duplicate_action_ids": duplicate_action_ids,
             "unknown_outcomes": bad_outcome,
         }

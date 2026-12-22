@@ -5,6 +5,7 @@ Append/update only; nothing here is authority. The database holds:
 * ``template_attempts`` — atomic cross-process reservation table for daily
   paid-template budget (ambiguous failures consume budget cleanly);
 * ``seen`` — wamid dedup (7-day prune);
+* ``staged`` — committed envelopes not yet renamed into the spool;
 * ``fired`` — write-ahead reminder table. A crash between the write-ahead
   row and the send leaves ``status='unknown'``; on restart it is NEVER
   re-sent (honest uncertainty, not a guess);
@@ -20,7 +21,9 @@ One writer, single file, WAL, mode 0600. This file is never in Drive.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -30,6 +33,22 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS template_attempts (
   id INTEGER PRIMARY KEY, day TEXT NOT NULL, template TEXT NOT NULL,
   status TEXT NOT NULL, wamid TEXT
+);
+CREATE TABLE IF NOT EXISTS reply_attempts (
+  id INTEGER PRIMARY KEY, day TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  message_id TEXT PRIMARY KEY,       -- inbound id: at most ONE reply per message
+  recipient TEXT NOT NULL,           -- raw number, blanked once terminal
+  body TEXT NOT NULL,                -- reply text, blanked once terminal
+  state TEXT NOT NULL,               -- pending | sending | sent | unknown | dead
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  reason TEXT
+);
+CREATE TABLE IF NOT EXISTS staged (
+  name TEXT PRIMARY KEY              -- committed envelope awaiting its rename
 );
 CREATE TABLE IF NOT EXISTS seen (
   id TEXT PRIMARY KEY,
@@ -97,6 +116,33 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class _Connection(sqlite3.Connection):
+    """While ``held``, the per-method commits below join the outer transaction."""
+
+    held = False
+
+    def commit(self):
+        if not self.held:
+            super().commit()
+
+    def rollback(self):
+        if not self.held:
+            super().rollback()
+
+    def __exit__(self, *exc):
+        if self.held:
+            return False
+        return super().__exit__(*exc)
+
+    def commit_transaction(self):
+        self.held = False
+        super().commit()
+
+    def rollback_transaction(self):
+        self.held = False
+        super().rollback()
+
+
 def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -104,23 +150,61 @@ def iso(dt: datetime) -> str:
 class AliveStore:
     def __init__(self, state_dir: Path):
         self.state_dir = Path(state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            self.state_dir.chmod(0o700)
         self.db_path = self.state_dir / "alive.sqlite3"
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        # create owner-only BEFORE sqlite opens it: -wal/-shm copy the mode
+        os.close(os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600))
+        for path in (self.db_path, *(Path(f"{self.db_path}{s}") for s in ("-wal", "-shm"))):
+            with contextlib.suppress(OSError):
+                path.chmod(0o600)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False,
+                                     factory=_Connection)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
-        try:
-            self.db_path.chmod(0o600)
-        except OSError:
-            pass  # filesystems without chmod: still owner-only by umask in production
-
     def close(self):
         with self._lock:
             self._conn.close()
 
-    def reserve_template(self, template: str, cap: int, now: datetime) -> int | None:
+    @contextlib.contextmanager
+    def transaction(self):
+        """All writes inside commit together or not at all.
+
+        Takes SQLite's write lock up front, so a concurrent copy of the same
+        message (another thread or process) waits and then sees it as seen.
+        Do no network I/O inside.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.held = True
+            try:
+                yield
+                self._conn.commit_transaction()
+            except BaseException:
+                self._conn.rollback_transaction()
+                raise
+
+    # -- envelopes staged on disk, not yet published to the spool ---------------
+    def stage_envelope(self, name: str) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR IGNORE INTO staged(name) VALUES (?)", (name,))
+            self._conn.commit()
+
+    def is_staged(self, name: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM staged WHERE name=?", (name,)).fetchone() is not None
+
+    def unstage_envelope(self, name: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM staged WHERE name=?", (name,))
+            self._conn.commit()
+
+    def reserve_template(self, template: str, cap: int, now: datetime,
+                         month_cap: int | None = None) -> int | None:
         """Reserve atomically across processes; ambiguous failures consume budget."""
         with self._lock:
             try:
@@ -128,7 +212,10 @@ class AliveStore:
                 count = self._conn.execute(
                     "SELECT COUNT(*) FROM template_attempts WHERE day=?", (self._day(now),)
                 ).fetchone()[0]
-                if count >= cap:
+                month_count = self._conn.execute(
+                    "SELECT COUNT(*) FROM template_attempts WHERE substr(day,1,7)=?",
+                    (self._day(now)[:7],)).fetchone()[0]
+                if count >= cap or (month_cap is not None and month_count >= month_cap):
                     self._conn.rollback()
                     return None
                 cur = self._conn.execute(
@@ -154,6 +241,127 @@ class AliveStore:
                 (self._day(now),)).fetchone()
             return int(row["n"]) if row else 0
 
+    def reserve_service_reply(self, day_cap: int, month_cap: int, now: datetime) -> bool:
+        """Atomically spend one free-form reply from the budget, before HTTP."""
+        day = self._day(now)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                today, month = self._conn.execute(
+                    "SELECT COALESCE(SUM(day=?),0), COUNT(*) FROM reply_attempts "
+                    "WHERE substr(day,1,7)=?", (day, day[:7])).fetchone()
+                if today >= day_cap or month >= month_cap:
+                    self._conn.rollback()
+                    return False
+                self._conn.execute("INSERT INTO reply_attempts(day) VALUES (?)", (day,))
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    # -- acceptance + reply outbox --------------------------------------------
+    def is_seen(self, message_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM seen WHERE id=?", (message_id,)).fetchone() is not None
+
+    def accept(self, message_id: str, *, now: datetime, kind: str | None = None,
+               seq: int | None = None, reply: tuple[str, str] | None = None) -> None:
+        """ONE transaction: dedup mark + inbox row + queued reply.
+
+        Nothing is marked seen before this commits, so a crash earlier in the
+        request is repaired by Meta's retry instead of swallowed by dedup.
+        """
+        stamp = iso(now)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO seen(id, seen_at) VALUES (?, ?)", (message_id, stamp))
+            if kind is not None:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO inbox(id, kind, seq, written_at) VALUES (?,?,?,?)",
+                    (message_id, kind, int(seq), stamp))
+            if reply is not None:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO outbox(message_id, recipient, body, state, "
+                    "next_attempt_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+                    (message_id, reply[0], reply[1], stamp, stamp))
+
+    def due_replies(self, now: datetime, limit: int = 50) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM outbox WHERE state='pending' AND next_attempt_at<=? "
+                "ORDER BY next_attempt_at, rowid LIMIT ?", (iso(now), limit)).fetchall()
+            return [r["message_id"] for r in rows]
+
+    def claim_reply(self, message_id: str, now: datetime) -> dict | None:
+        """pending -> sending, atomically. Only the winner may send."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE outbox SET state='sending', attempts=attempts+1, updated_at=? "
+                "WHERE message_id=? AND state='pending' AND next_attempt_at<=?",
+                (iso(now), message_id, iso(now)))
+            if cur.rowcount != 1:
+                return None
+            return dict(self._conn.execute(
+                "SELECT * FROM outbox WHERE message_id=?", (message_id,)).fetchone())
+
+    def finish_reply(self, message_id: str, state: str, now: datetime, *,
+                     reason: str | None = None, retry_at: datetime | None = None) -> None:
+        with self._lock, self._conn:
+            if state == "pending":
+                self._conn.execute(
+                    "UPDATE outbox SET state='pending', next_attempt_at=?, updated_at=?, "
+                    "reason=? WHERE message_id=?",
+                    (iso(retry_at or now), iso(now), reason, message_id))
+            else:
+                self._conn.execute(
+                    "UPDATE outbox SET state=?, recipient='', body='', updated_at=?, reason=? "
+                    "WHERE message_id=?", (state, iso(now), reason, message_id))
+
+    def recover_stale_replies(self, now: datetime, *, older_than_s: int = 120) -> int:
+        """A send interrupted by a crash may or may not have left: never resend."""
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE outbox SET state='unknown', recipient='', body='', updated_at=?, "
+                "reason='interrupted' WHERE state='sending' AND updated_at<=?",
+                (iso(now), iso(now - timedelta(seconds=older_than_s)))).rowcount
+
+    def reply_row(self, message_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM outbox WHERE message_id=?", (message_id,)).fetchone()
+            return dict(row) if row else None
+
+    def outbox_counts(self) -> dict[str, int]:
+        with self._lock:
+            return {r[0]: r[1] for r in self._conn.execute(
+                "SELECT state, COUNT(*) FROM outbox GROUP BY state")}
+
+    # -- retention -------------------------------------------------------------
+    def purge(self, now: datetime, *, content_hours: int, metadata_days: int) -> None:
+        """Delete expired content and metadata. ``fired`` (never re-send a
+        reminder) and this month's spend ledgers are kept."""
+        content = iso(now - timedelta(hours=content_hours))
+        meta = iso(now - timedelta(days=metadata_days))
+        month = self._day(now)[:7]
+        with self._lock, self._conn:
+            run = self._conn.execute
+            run("DELETE FROM drafts WHERE started_at < ?", (content,))
+            run("UPDATE outbox SET state='dead', recipient='', body='', reason='expired' "
+                "WHERE state='pending' AND updated_at < ?", (content,))
+            run("DELETE FROM outbox WHERE state NOT IN ('pending','sending') "
+                "AND updated_at < ?", (meta,))
+            run("DELETE FROM service_windows WHERE last_inbound_at < ?",
+                (iso(now - timedelta(hours=48)),))
+            run("DELETE FROM seen WHERE seen_at < ?", (meta,))
+            run("DELETE FROM inbox WHERE written_at < ?", (meta,))
+            run("DELETE FROM delivery_statuses WHERE ts < ?", (meta,))
+            run("DELETE FROM never_list_hits WHERE hit_at < ?", (meta,))
+            run("DELETE FROM counters WHERE day < ?", (meta[:10],))
+            run("DELETE FROM reply_attempts WHERE substr(day,1,7) < ?", (month,))
+            run("DELETE FROM template_attempts WHERE substr(day,1,7) < ?", (month,))
+
     # -- seq -----------------------------------------------------------------
     def next_seq(self) -> int:
         with self._lock:
@@ -166,19 +374,6 @@ class AliveStore:
             return seq
 
     # -- dedup -----------------------------------------------------------------
-    def first_time_seen(self, message_id: str, *, now: datetime | None = None) -> bool:
-        now = now or _utcnow()
-        with self._lock:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO seen(id, seen_at) VALUES (?, ?)", (message_id, iso(now)))
-            self._conn.commit()
-            inserted = cur.rowcount == 1
-        cutoff = iso(now - timedelta(days=7))
-        with self._lock:
-            self._conn.execute("DELETE FROM seen WHERE seen_at < ?", (cutoff,))
-            self._conn.commit()
-        return inserted
-
     # -- daily / monthly counters ----------------------------------------------
     def _day(self, now: datetime) -> str:
         return now.astimezone(UTC).strftime("%Y-%m-%d")
@@ -304,23 +499,7 @@ class AliveStore:
                 (int(commitment_id), remind_at, status, wamid, iso(now)))
             self._conn.commit()
 
-    def unsee(self, message_id: str) -> None:
-        """Roll back a dedup insert after a durable-write failure, so the
-        Meta retry is re-processed instead of dropped as a 'duplicate'."""
-        with self._lock:
-            self._conn.execute("DELETE FROM seen WHERE id=?", (str(message_id),))
-            self._conn.commit()
-
     # -- inbox durability (write-ahead of every inbound envelope) ---------------
-    def record_inbox(self, envelope_id: str, kind: str, seq: int,
-                     *, now: datetime | None = None) -> None:
-        now = now or _utcnow()
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO inbox(id, kind, seq, written_at) VALUES (?, ?, ?, ?)",
-                (str(envelope_id), kind, int(seq), iso(now)))
-            self._conn.commit()
-
     # -- 24h customer service window tracking ----------------------------------
     def record_inbound_window(
         self,

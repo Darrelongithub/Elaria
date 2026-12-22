@@ -32,9 +32,11 @@ the owner's laptop-side step, and are NOT claimed here.
 | `mirror.py` | verified reader for the laptop's commitments snapshot |
 | `reminders.py` | write-ahead, capped reminder firing (`tick()`) |
 | `webhook.py` | serverless-shaped receiver: signature → tier → envelope |
+| `outbox.py` | durable reply outbox: retry only definitely-unsent; ambiguous is never resent |
+| `worker.py` | periodic pass: recovery, retries, sync backlog, reminders, heartbeat, retention |
 | `sync.py` | sync backends: `FixtureSyncBackend` (labelled fixture) and `RcloneSyncBackend` (pinned minimal surface) |
 | `heartbeat.py` | the one mutable object, mac'd |
-| `serve.py` | dev runner; production = any free serverless route |
+| `serve.py` | single-host runner (webhook + worker thread); needs a persistent disk |
 | `provision.py` | key generation + the self-check |
 
 ## What the host may hold (closed list)
@@ -64,15 +66,17 @@ holds the owner's keys.
    `python -m alive.provision doctor alive.toml` → **B16 acceptance
    test**: grep the host for `voxceleb`, `assistant.db`, `voiceprint`,
    `GEMINI`, the owner's Google token — all must be absent.
-6. Bind `webhook.handle_request` to a free serverless route
-   (Cloudflare Workers-class) as `POST /webhook` + `GET /webhook`, with
-   cron/timer calling `reminders.tick()` every 60 s and
-   `heartbeat.write_heartbeat()` every 15 min. Point the Meta webhook
-   at it (HTTPS :443, valid CA). Subscribe to `messages`.
-7. Laptop: copy `src/assistant/alive_sync.py` into the daemon deployment;
-   cluster U wires the startup hook (ingest on online transition +
-   "line asleep since" line + knock "already sent" variant) — one
-   `create_task` and one conditional, per the design's ownership map.
+6. Run `python -m alive.serve alive.toml` on a host with a persistent disk,
+   behind HTTPS (valid CA), and point the Meta webhook at `/webhook`.
+   Subscribe to `messages`. SQLite + the local spool do NOT work on
+   multi-instance or ephemeral-disk serverless; `d1_inbox.py` is not wired.
+   This runner does **not** provide the always-on Cloudflare/serverless
+   deployment; see `reports/RPT-E-whatsapp-cloud-durability-20261222.md`.
+7. Laptop: copy `alive-laptop.toml.example` to
+   `~/.config/elaria/alive-laptop.toml` (chmod 600), then run
+   `PYTHONPATH=src python -m assistant.alive_sync sync` (by hand or a user
+   timer). Instructions land `awaiting_approval`; `held` lists expired items
+   and proposals. Daemon startup wiring is still cluster U's.
 8. Laptop exports: `export_commitments` on session end + on commitment
    change; `export_public_card` if the owner wants the front door;
    `export_t1_hashes` for approved contacts.
@@ -95,11 +99,27 @@ action happens on the laptop, after her spoken yes. A stranger who talks
 her into something gets a proposal envelope labelled `stranger`, read
 aloud by full Elaria, and nothing else.
 
+## Delivery, privacy and spending rules
+
+* Dedup mark, inbox row and reply are one transaction. A reply is retried only
+  when Meta definitely did not take it; anything ambiguous stays `unknown`.
+* Free-form replies are capped (default 100/day, 900/month; hard ceiling 1000).
+  Since 2026-10-01 Meta charges service messages beyond 1,000 per number per
+  month, so older notes calling every in-window reply free are out of date.
+* Paid templates are **off** unless `paid_templates_enabled = true`, then
+  capped per day and per month.
+* Host files are owner-only; numbers are redacted from journal error text;
+  bodies are purged after `content_retention_hours`, metadata after
+  `metadata_retention_days`. An envelope not yet pushed is never purged.
+* The laptop prunes ingested inbox files, old receipts and superseded mirror
+  snapshots from the sync folder. The host never deletes from it.
+
 ## Tests
 
 ```
-PYTHONPATH=src pytest tests/test_e_alive_layer.py tests/test_e_alive_sync.py
+pytest tests/test_e_*.py tests/test_phone_link*.py tests/test_drafts.py
 ```
 
-Sandbox only: fake payloads, fake transport, fixture remote. Nothing here
-touches a network.
+`test_e_alive_e2e.py` runs the server and the laptop sync as real processes
+over loopback HTTP. Fake transport, directory as the sync folder: no Meta,
+Drive or rclone is exercised.

@@ -221,7 +221,12 @@ def test_raw_candidates_cover_the_known_stdin_contracts():
 
 # ------------------------------------------------------- SpeechService
 class _VoiceClient:
-    """Fake cloud voice: streams 3 slices through on_chunk, returns full pcm."""
+    """Fake cloud voice: 3 slices worth of PCM plus the render transcription.
+
+    FIX-HW9: a real render returns the Live model's own output transcription
+    with its PCM; this fake's transcription is the text it was asked to read,
+    so the fidelity gate passes and the post-gate streaming path runs.
+    """
 
     def __init__(self):
         self.calls = []
@@ -242,12 +247,14 @@ class _VoiceClient:
             for i in range(0, len(pcm), SLICE):
                 on_chunk(pcm[i:i + SLICE])
         return {"pcm": pcm, "sample_rate": RATE, "voice_name": "Flare",
-                "usage": {}}
+                "usage": {}, "transcription": text,
+                "transcription_finished": True}
 
 
 class _StrictVoiceClient(_VoiceClient):
     """Old-style fake: generate_voice has NO on_chunk parameter — proves the
-    kwarg rides only when streaming is active (old fakes stay valid)."""
+    speech service never passes a playback sink to the transport (old fakes
+    stay valid, and no unverified slice can reach the ear)."""
 
     def generate_voice(self, text, *, correlation_id="-"):
         return super().generate_voice(text, correlation_id=correlation_id)
@@ -268,8 +275,16 @@ def _gemini_voice_config(config):
     config.raw["gemini"]["gemini_voice_model"] = "gemini-3.8-live"
 
 
-def test_speak_streams_and_first_slice_is_first_audible(config, monkeypatch,
-                                                        tmp_path):
+def test_speak_streams_only_after_the_fidelity_gate(config, monkeypatch,
+                                                    tmp_path):
+    """FIX-HW9: the streamed slice is VERIFIED audio.
+
+    The transport never receives a playback sink (`on_chunk` stays None while
+    the gate is pending), the whole render is verified first, and only then
+    does the verified PCM stream to the slice queue — so the synth (verified)
+    mark precedes the first slice, and the ear still hears the first slice
+    rather than waiting for a whole-wav replay.
+    """
     _gemini_voice_config(config)
     config.raw["tts"]["cache_dir"] = str(tmp_path / "cache")
     procs = []
@@ -288,12 +303,13 @@ def test_speak_streams_and_first_slice_is_first_audible(config, monkeypatch,
     assert result.first_slice_mark is not None
     assert result.play_mark == result.first_slice_mark, \
         "audible rides the first slice (first-audible-at-slice)"
-    assert result.synth_mark >= result.first_slice_mark, \
-        "synthesis completes AFTER the ear already has the first slice"
+    assert result.synth_mark <= result.first_slice_mark, \
+        "verification completes BEFORE the first verified slice is audible"
+    assert client.calls[0]["on_chunk"] is None, \
+        "the transport must never hold the playback sink before verification"
     assert procs and len(procs[0].stdin.written) == SLICE * 3
     # the wav is still written (cache + evidence), and no file replay ran
     assert result.audio_path and result.cached is False
-    assert client.calls[0]["on_chunk"] is not None
 
 
 def test_cache_hit_falls_back_to_whole_wav_playback(config, monkeypatch,

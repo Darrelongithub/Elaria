@@ -22,7 +22,7 @@ def setup(tmp_path):
     config = AliveConfig(mac_key="x" * 32, from_hash_salt="y" * 16,
                          owner_e164=OWNER, wa_phone_number_id="123456", wa_token="test",
                          wa_app_secret="secret", state_dir=tmp_path / "state",
-                         max_templates_per_day=2)
+                         max_templates_per_day=2, paid_templates_enabled=True)
     store = AliveStore(config.state_dir)
     sends = []
     def http(method, url, headers, body):

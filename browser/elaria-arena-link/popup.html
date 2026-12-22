@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Elaria Arena Link</title>
+    <style>
+      body { font-family: sans-serif; min-width: 280px; padding: 10px; }
+      button { margin: 4px 2px; }
+      #status { white-space: pre-wrap; font-size: 12px; margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <h3>Elaria Arena Link</h3>
+    <label>
+      Session
+      <input id="session" type="text" value="default" size="18" />
+    </label>
+    <br />
+    <button id="survey">Survey this tab (read-only)</button>
+    <button id="download" disabled>Download survey JSON</button>
+    <br />
+    <button id="designate">Designate this tab</button>
+    <button id="stop">STOP session</button>
+    <button id="refresh">Refresh status</button>
+    <div id="status">…</div>
+    <script src="popup.js"></script>
+  </body>
+</html>

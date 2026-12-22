@@ -272,6 +272,11 @@ class Daemon:
             f"elaria_ipc_principal_{id(self)}", default=None)
         self._ipc_method: ContextVar[str | None] = ContextVar(
             f"elaria_ipc_method_{id(self)}", default=None)
+        # Judged relay sessions (HR-C-4): the transport is injected by
+        # whoever constructs browser-link objects; None means relay
+        # arming refuses fail-closed (never unjudged).
+        self.relay_transport = None
+        self._relay_sessions: dict = {}
         config.ensure_dirs()
         self.store = Store(config.db_path)
         from .provider_router import create_provider_router
@@ -1271,6 +1276,9 @@ class Daemon:
             "phone.approve": self._phone_approve,
             "phone.reject": self._phone_reject,
             "phone.revoke": self._phone_revoke,
+            "relay.arm": self._relay_arm,
+            "relay.stop": self._relay_stop,
+            "relay.status": self._relay_status,
         }
 
     def _require_ipc_owner(self) -> IpcPrincipal:
@@ -1280,6 +1288,551 @@ class Daemon:
             raise PermissionError(
                 "state-changing IPC requires the daemon's authenticated local owner")
         return principal
+
+    # -- judged relay arming (HR-C-4) -----------------------------------------
+    #
+    # The judge is built once from the daemon's own provider router so
+    # quota/ledger counting stays single-sourced. Arming always goes
+    # through owner_judgment_policy with the socket's SO_PEERCRED
+    # principal; instruction text/clauses come from the (owner-only)
+    # request, never from tab/message content. Any refusal — no router,
+    # no/invalid settings, judge module unavailable, unproven routes —
+    # is returned to the owner as text; judgment NEVER falls back to
+    # unjudged relay. Window identity is never invented: window-scoped
+    # routes arm only when transport discovery proves both endpoints
+    # inside the owner-designated window.
+
+    def _get_relay_transport(self):
+        """The production browser transport, built once from [relay]
+        config and cached on `self.relay_transport` (an embedder- or
+        test-injected transport always wins). Construction spawns
+        processes / connects sockets, so callers from async handlers
+        must run this in a worker thread. Any misconfiguration or
+        construction failure refuses arming — never a silent stub."""
+        injected = getattr(self, "relay_transport", None)
+        if injected is not None:
+            return injected
+        section = {}
+        getter = getattr(getattr(self, "config", None), "relay_section", None)
+        if callable(getter):
+            try:
+                section = getter() or {}
+            except Exception:
+                section = {}
+        kind = section.get("transport")
+        try:
+            if kind == "browser_mcp":
+                import shlex
+
+                from .browser_link.browser_mcp_host import BrowserMcpHost
+                from .browser_link.mcp_client import (McpClient,
+                                                      SubprocessLineTransport)
+                from .browser_link.transport import ScopedTabTransport
+
+                command = section.get("browser_mcp_server")
+                argv = shlex.split(command) if type(command) is str else []
+                if not argv:
+                    raise PermissionError(
+                        "the judge cannot run: relay browser_mcp_server"
+                        " not configured (judge_unavailable)")
+                host = BrowserMcpHost(McpClient(SubprocessLineTransport(argv)))
+            elif kind == "extension":
+                from .browser_link.native_host import DaemonChannel
+                from .browser_link.transport import ScopedTabTransport
+
+                socket_path = section.get("extension_socket")
+                if type(socket_path) is not str or not socket_path:
+                    raise PermissionError(
+                        "the judge cannot run: relay extension_socket"
+                        " not configured (judge_unavailable)")
+                host = DaemonChannel(socket_path)
+                host.connect()
+            else:
+                raise PermissionError(
+                    "the judge cannot run: relay transport not configured"
+                    " (judge_unavailable)")
+            transport = ScopedTabTransport(host)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            raise PermissionError(
+                "the judge cannot run: relay transport construction failed"
+                f" ({type(exc).__name__}) (judge_unavailable)") from None
+        self.relay_transport = transport
+        return transport
+
+    def _relay_poll_interval(self) -> float:
+        raw = None
+        getter = getattr(getattr(self, "config", None), "relay_section", None)
+        if callable(getter):
+            try:
+                raw = (getter() or {}).get("poll_interval_seconds")
+            except Exception:
+                raw = None
+        if raw is None:
+            return 0.5
+        if type(raw) not in (int, float) or not 0 < float(raw) <= 60:
+            raise ValueError("relay poll_interval_seconds invalid")
+        return float(raw)
+
+    def _build_owner_judge(self):
+        router = getattr(self, "provider_router", None)
+        if router is None:
+            raise PermissionError(
+                "the judge cannot run: daemon has no provider router"
+                " (judge_no_router)")
+        try:
+            from .owner_judge import JudgeSettings, OwnerJudge
+        except Exception:
+            raise PermissionError(
+                "the judge cannot run: judge module unavailable"
+                " (judge_unavailable)") from None
+        try:
+            settings = JudgeSettings(**self.config.judge_section())
+        except (TypeError, ValueError) as exc:
+            raise PermissionError(
+                f"the judge cannot run: {exc} (judge_settings)") from None
+        try:
+            return OwnerJudge(router, settings)
+        except TypeError:
+            raise PermissionError(
+                "the judge cannot run: daemon has no provider router"
+                " (judge_no_router)") from None
+
+    def _judge_routes(self, params, transport) -> tuple:
+        raw = params.get("routes")
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise PermissionError(
+                "the judge cannot run: no directed routes designated"
+                " (judge_route)")
+        routes = []
+        for pair in raw:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or type(pair[0]) is not str or not pair[0]
+                    or type(pair[1]) is not str or not pair[1]):
+                raise PermissionError(
+                    "the judge cannot run: malformed directed route"
+                    " (judge_route)")
+            routes.append((pair[0], pair[1]))
+        window_id = params.get("window_id")
+        if window_id is not None:
+            try:
+                tabs = transport.list_tabs(params["session_id"])
+            except Exception:
+                raise PermissionError(
+                    "the judge cannot run: designated-window tabs cannot"
+                    " be proven (judge_route)") from None
+            proven = set()
+            for tab in tabs or ():
+                if (getattr(tab, "window_known", False) is True
+                        and getattr(tab, "window_id", None) is not None
+                        and str(tab.window_id) == str(window_id)
+                        and getattr(tab, "conversation_key", None)):
+                    proven.add(tab.conversation_key)
+            for src, dst in routes:
+                if src not in proven or dst not in proven:
+                    raise PermissionError(
+                        "the judge cannot run: route endpoint not proven"
+                        " in the designated window (judge_route)")
+        return tuple(routes)
+
+    def _arm_judged_relay_policy(self, params):
+        """(session_id, transport, targets, policy, routes, interval)
+        for a judged arm, or PermissionError/ValueError refusal.
+        No fallback. Blocking work (transport construction,
+        discovery) — async callers run this via to_thread."""
+        if not isinstance(params, dict):
+            raise ValueError("relay arm params must be an object")
+        session_id = params.get("session_id")
+        if type(session_id) is not str or not session_id:
+            raise ValueError("session_id is required")
+        self._require_ipc_owner()
+        transport = self._get_relay_transport()
+        interval = self._relay_poll_interval()
+        judge = self._build_owner_judge()
+        try:
+            from .owner_judge import owner_judgment_policy
+            from .hands.core import (ConversationTarget, InstructionClause,
+                                     OwnerInstructions)
+        except Exception:
+            raise PermissionError(
+                "the judge cannot run: judge module unavailable"
+                " (judge_unavailable)") from None
+        raw_instructions = params.get("instructions")
+        if not isinstance(raw_instructions, dict):
+            raise ValueError("instructions are required")
+        clauses = []
+        for clause in raw_instructions.get("clauses") or ():
+            if not isinstance(clause, dict):
+                raise ValueError("malformed instruction clause")
+            clauses.append(InstructionClause(
+                source_conversation_key=clause.get("source_conversation_key"),
+                condition=clause.get("condition"),
+                action=clause.get("action"),
+                terms=tuple(clause.get("terms") or ()),
+            ))
+        instructions = OwnerInstructions(
+            instruction_id=raw_instructions.get("instruction_id"),
+            text=raw_instructions.get("text"),
+            clauses=tuple(clauses),
+        )
+        routes = self._judge_routes(params, transport)
+        allow_new = params.get("allow_new_routes", False)
+        if type(allow_new) is not bool:
+            raise ValueError("allow_new_routes must be a boolean")
+        # Owner accepts part-by-part judgment for over-one-call
+        # messages at arm time (C `allow_multipart`); default off
+        # holds such messages as judge_multipart. Never widened
+        # per-message after arming.
+        allow_multipart = params.get("allow_multipart", False)
+        if type(allow_multipart) is not bool:
+            raise ValueError("allow_multipart must be a boolean")
+        limits = {}
+        for key in ("ttl_seconds", "max_messages", "max_per_minute",
+                    "authorized_window_id", "authorized_profile_id",
+                    "auto_add_authorized", "auto_route_to", "auto_route_from"):
+            if key in params:
+                limits[key] = params[key]
+        if params.get("window_id") is not None \
+                and "authorized_window_id" not in limits:
+            limits["authorized_window_id"] = params["window_id"]
+        # Pass `allow_multipart` explicitly only when this judge
+        # build supports it (C 45dee9d+); older factories would leak
+        # it through **limits into RelayPolicy and fail every arm.
+        # An owner request for multipart against an older judge is
+        # an honest refusal, never a silent downgrade.
+        try:
+            import inspect as _inspect
+
+            supports_multipart = (
+                "allow_multipart"
+                in _inspect.signature(owner_judgment_policy).parameters)
+        except (TypeError, ValueError):
+            supports_multipart = True
+        if allow_multipart and not supports_multipart:
+            raise PermissionError(
+                "the judge cannot run: multipart judgment is"
+                " unsupported by this judge (judge_unavailable)")
+        multipart_kw = (
+            {"allow_multipart": allow_multipart} if supports_multipart else {})
+        policy = owner_judgment_policy(
+            judge, instructions, self._require_ipc_owner(), routes,
+            allow_new_routes=allow_new, **multipart_kw, **limits)
+        targets = []
+        for raw_target in params.get("targets") or ():
+            if not isinstance(raw_target, dict):
+                raise ValueError("malformed relay target")
+            extra = {}
+            if raw_target.get("window_id") is not None:
+                extra["window_id"] = raw_target["window_id"]
+            if raw_target.get("profile_id") is not None:
+                extra["profile_id"] = raw_target["profile_id"]
+            targets.append(ConversationTarget(
+                tab_id=raw_target.get("tab_id"),
+                origin=raw_target.get("origin"),
+                conversation_key=raw_target.get("conversation_key"),
+                **extra,
+            ))
+        return session_id, transport, tuple(targets), policy, routes, interval
+
+    async def _relay_arm(self, params):
+        try:
+            armed = await asyncio.to_thread(
+                self._arm_judged_relay_policy, params)
+        except (PermissionError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        session_id, transport, targets, policy, routes, interval = armed
+        sessions = getattr(self, "_relay_sessions", None)
+        if sessions is None:
+            sessions = self._relay_sessions = {}
+        if session_id in sessions:
+            return {"ok": False, "error": "relay session already armed"}
+        try:
+            from .hands.core import OwnerScopedRelay
+        except Exception:
+            return {"ok": False,
+                    "error": "the judge cannot run: relay unavailable"
+                             " (judge_unavailable)"}
+        relay = await asyncio.to_thread(
+            OwnerScopedRelay.start, transport, session_id, targets, policy,
+            owner_armed=True, routes=routes)
+        entry = {
+            "relay": relay,
+            "transport": transport,
+            "session_id": session_id,
+            "task": None,
+            "stop_event": asyncio.Event(),
+            "state": "armed",
+            "interval": interval,
+            "last_tick": None,
+            "last_sync": None,
+            "last_sync_error": None,
+            "last_deferred": None,
+            "latch_error": None,
+            "allow_multipart": params.get("allow_multipart") is True,
+            "error": None,
+        }
+        sessions[session_id] = entry
+        task = asyncio.create_task(self._relay_loop(session_id))
+        entry["task"] = task
+        background = getattr(self, "_background_tasks", None)
+        if isinstance(background, set):
+            background.add(task)
+            task.add_done_callback(background.discard)
+        return {"ok": True, "session_id": session_id, "state": "armed",
+                "targets": len(targets)}
+
+    async def _relay_loop(self, session_id):
+        """Drive one armed relay: poll (+ authorized-tab sync when the
+        arm-time policy opted in) off the event loop, until the
+        coordinator reports a terminal tick, the owner stops the
+        session, or the daemon shuts down. Terminal ticks
+        (paused/stopped/expired, uncertain sends included) end the
+        loop and are recorded in status — never retried blindly."""
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        entry = sessions.get(session_id)
+        if not isinstance(entry, dict):
+            return
+        relay = entry.get("relay")
+        if relay is None:
+            return
+        stop_event = entry.get("stop_event")
+        if stop_event is None:
+            stop_event = entry["stop_event"] = asyncio.Event()
+        interval = entry.get("interval") or 0.5
+        entry["state"] = "running"
+        while session_id in sessions and not stop_event.is_set():
+            try:
+                tick = await asyncio.to_thread(relay.poll_once)
+            except Exception as exc:  # coordinator blew up: record, stop looping
+                if stop_event.is_set():
+                    break
+                entry["state"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"[:200]
+                break
+            if stop_event.is_set():
+                # Stopped while this poll was in flight (the worker
+                # thread cannot be cancelled): discard the tick. A
+                # click already dispatched is uncertain by definition
+                # and must never be recorded here as a success.
+                break
+            if isinstance(tick, dict):
+                t_status, t_detail = tick.get("status"), tick.get("detail", "")
+            else:
+                t_status = getattr(tick, "status", None)
+                t_detail = getattr(tick, "detail", "")
+            entry["last_tick"] = {
+                "status": str(t_status),
+                "detail": str(t_detail)[:200],
+                "at": time.time(),
+            }
+            # A judge budget/time deferral (`judge_deferred`) is
+            # NONTERMINAL only while the coordinator itself is still
+            # active: the same message is re-presented on a later
+            # poll and the judge resumes its remembered parts. If
+            # the coordinator already stopped/advanced past it
+            # (active False), fail closed as paused — never invent
+            # a resume the coordinator cannot honor.
+            deferred_resumable = (
+                t_detail == "judge_deferred"
+                and t_status in ("waiting", "paused")
+                and getattr(relay, "active", False) is True)
+            if t_detail == "judge_deferred":
+                entry["last_deferred"] = {
+                    "status": str(t_status),
+                    "resumable": deferred_resumable,
+                    "at": time.time(),
+                }
+            # "waiting" (source still streaming) is NONTERMINAL: the
+            # coordinator dispatches nothing for that tick and the
+            # message completes on a later poll. Terminal statuses
+            # (paused/stopped/expired, uncertain sends included) end
+            # the loop; anything unknown fails safe as paused.
+            if t_status not in ("idle", "processed", "waiting") \
+                    and not deferred_resumable:
+                entry["state"] = (
+                    t_status if t_status in ("paused", "stopped", "expired")
+                    else "paused")
+                break
+            policy = getattr(relay, "policy", None)
+            if getattr(policy, "auto_add_authorized", False) is True:
+                try:
+                    entry["last_sync"] = await asyncio.to_thread(
+                        relay.sync_authorized_tabs)
+                    entry["last_sync_error"] = None
+                except Exception as exc:
+                    entry["last_sync_error"] = (
+                        f"{type(exc).__name__}: {exc}"[:200])
+                    if getattr(relay, "active", True) is False:
+                        entry["state"] = "stopped"
+                        break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+        if entry.get("state") == "running":
+            entry["state"] = "stopped"
+        entry["task"] = None
+
+    async def _stop_relay_entry(self, entry, reason="owner_stop", *,
+                                drain_timeout=5.0):
+        """Latch immediately, notify off-loop bounded, then drain.
+
+        Order matters because thread-cancellation cannot stop a
+        worker inside `poll_once` (asyncio.to_thread):
+
+        1. IMMEDIATE local latches on the event loop (nonblocking):
+           entry state + stop event, and the transport's in-memory
+           `latch_stop` when available — every thread fails closed
+           at its next gate from this instant.
+        2. Coordinator stop + transport durable/host stop in a
+           worker thread (`asyncio.to_thread`), awaited with a
+           bounded wait. These calls can block (the fallback
+           DaemonChannel stop waits on the same lock as an
+           in-flight socket request, up to its timeout); they must
+           never block the event loop. A timeout leaves the local
+           latches engaged while the thread finishes.
+        3. Cancel the loop task and drain it bounded; a worker
+           that outlives the drain is already latched out, and its
+           tick is discarded by the loop — never a success.
+        """
+        relay = entry.get("relay") if isinstance(entry, dict) else entry
+        transport = None
+        session_id = None
+        if isinstance(entry, dict):
+            entry["state"] = "stopping"
+            event = entry.get("stop_event")
+            if event is not None:
+                event.set()
+            transport = entry.get("transport")
+            session_id = entry.get("session_id")
+        if transport is None:
+            transport = getattr(self, "relay_transport", None)
+        latch = getattr(transport, "latch_stop", None)
+        if callable(latch) and session_id:
+            try:
+                latch(session_id, reason)
+            except Exception:
+                pass  # off-loop durable stop below still engages it
+
+        def _stop_sync():
+            stop = getattr(relay, "stop", None)
+            if callable(stop):
+                try:
+                    stop(reason)
+                except TypeError:
+                    try:
+                        stop()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            transport_stop = getattr(transport, "stop", None)
+            if callable(transport_stop) and session_id:
+                try:
+                    transport_stop(session_id)
+                except Exception:
+                    pass  # local latches already engaged; best-effort
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(_stop_sync), timeout=drain_timeout)
+        except TimeoutError:
+            if isinstance(entry, dict):
+                entry["latch_error"] = "stop_latch_timeout"
+        except Exception:
+            pass  # local latches already engaged; drain proceeds
+        if isinstance(entry, dict):
+            event = entry.get("stop_event")
+            if event is not None:
+                event.set()
+            task = entry.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(task, return_exceptions=True),
+                        timeout=drain_timeout,
+                    )
+                except TimeoutError:
+                    pass  # latched worker may outlive the drain bound
+            entry["state"] = "stopped"
+            entry["task"] = None
+
+    async def _close_relay_transport(self):
+        transport = getattr(self, "relay_transport", None)
+        if transport is None:
+            return
+        host = getattr(transport, "_host", None)
+        close = getattr(host, "close", None) or getattr(transport, "close", None)
+        if callable(close):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(close), timeout=5.0)
+            except Exception:
+                pass
+
+    async def _shutdown_relay_sessions(self, *, drain_timeout=5.0):
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        for entry in list(sessions.values()):
+            await self._stop_relay_entry(
+                entry, reason="shutdown", drain_timeout=drain_timeout)
+        await self._close_relay_transport()
+
+    async def _relay_stop(self, params):
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        if type(session_id) is not str or not session_id:
+            return {"ok": False, "error": "session_id is required"}
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        entry = sessions.pop(session_id, None)
+        if entry is None:
+            return {"ok": False, "error": "unknown relay session"}
+        if isinstance(entry, dict) and not entry.get("session_id"):
+            entry["session_id"] = session_id
+        await self._stop_relay_entry(entry, reason="owner_stop")
+        return {"ok": True, "session_id": session_id, "state": "stopped"}
+
+    async def _relay_status(self, params):
+        self._require_ipc_owner()
+        wanted = params.get("session_id") if isinstance(params, dict) else None
+        sessions = getattr(self, "_relay_sessions", None) or {}
+        out = []
+        for session_id, entry in sessions.items():
+            if wanted is not None and session_id != wanted:
+                continue
+            if isinstance(entry, dict):
+                relay = entry.get("relay")
+                task = entry.get("task")
+                out.append({
+                    "session_id": session_id,
+                    "state": entry.get("state", "armed"),
+                    "targets": len(getattr(relay, "bindings", ()) or ()),
+                    "loop_running": bool(task is not None and not task.done()),
+                    "last_tick": entry.get("last_tick"),
+                    "last_sync": entry.get("last_sync"),
+                    "last_sync_error": entry.get("last_sync_error"),
+                    "last_deferred": entry.get("last_deferred"),
+                    "latch_error": entry.get("latch_error"),
+                    "allow_multipart": entry.get("allow_multipart") is True,
+                    "error": entry.get("error"),
+                    "poll_interval_seconds": entry.get("interval"),
+                })
+            else:  # legacy bare-relay entry (defensive)
+                out.append({
+                    "session_id": session_id,
+                    "state": "armed",
+                    "targets": len(getattr(entry, "bindings", ()) or ()),
+                    "loop_running": False,
+                    "last_tick": None,
+                    "last_sync": None,
+                    "last_sync_error": None,
+                    "last_deferred": None,
+                    "latch_error": None,
+                    "allow_multipart": False,
+                    "error": None,
+                    "poll_interval_seconds": None,
+                })
+        return {"ok": True, "sessions": out}
 
     async def handle(self, method: str, params: dict, writer=None) -> dict:
         principal_token = method_token = None
@@ -5618,6 +6171,10 @@ class Daemon:
     async def aclose(self, *, extra_tasks=()) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
+        try:
+            await self._shutdown_relay_sessions()
+        except Exception:  # noqa: S110 - relay loop stop must never block shutdown
+            pass
         # Event capture first: bounded best-effort finalize (assembles the
         # document, releases the sleep-inhibit lock). A kill that skips this
         # is covered by `event stop` recovery from disk (§5).

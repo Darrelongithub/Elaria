@@ -13,6 +13,7 @@ shape. Audio bills at 25 tokens/second (§7).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -361,8 +362,9 @@ def _positive_cap(value, label: str, errors: list[str]) -> int | None:
     """Zero, absent, negative, 'unlimited' and bool are NOT positive caps."""
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        errors.append(f"{label}={value!r} must be a positive number or absent; "
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(float(value)) or value <= 0):
+        errors.append(f"{label}={value!r} must be a positive number (finite) or absent; "
                       "0 is unavailable, not unlimited")
         return None
     return int(value) if float(value).is_integer() else float(value)
