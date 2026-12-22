@@ -330,3 +330,32 @@ Z `contract.py`
 `f2165ddfcde493073ae366edd3df65b44d71dfd21492355ed296ef09f7733106`
 (Z files unmodified). No merge, no live sends; semantic engine/
 authenticated setup and real Arena remain missing.
+
+## Review round 6 — canonical fixed-size portion_plan (both sides converged)
+
+Manager pinned Z head `52e945c` as the canonical final contract after
+both lanes changed the split in opposite directions simultaneously
+(O round 5 mirrored Z's old newline-aware split in the same round Z
+replaced it with fixed-size slices, re-desyncing receipts). O now
+aligns to `assistant.browser_link.contract.portion_plan`: where
+importable, `_portion_plan_count` derives the expected receipt count
+from that very function (same source — cannot diverge); otherwise it
+uses the exactly-equivalent fixed-size count
+`ceil(len / min(2000, capacity))`. The O fake splitter is fixed-size
+again, and expectations are updated ([1000, 1000] for the manager
+multiline case, [1000, 1000, 400] for frequent newlines). A new
+equivalence test asserts O's count == `len(portion_plan(...))` and
+exact reassembly across capacities None/1/1000/2000/8000 incl. astral
+text. No-continuation zero-click, wrong-binding, Stop, and
+uncertain-stop-without-retry coverage unchanged and green.
+
+Exact-SHA combined validation (O worktree overlaid with Z `52e945c`,
+incl. `test_z_o_coordinator_capacity.py`): **598 passed, 1 skipped**
+(Chrome-presence), zero failures across O + hands + Z suites. Final
+SHAs: O `core.py`
+`351683415b394ddac479002e4a821c347a2cf6e18ea635e8b3760a23309093de`; Z `transport.py`
+`66d40deb54a0443ea1b1448225cb38e0e60b63bc0dd312f7fd9e41278e681f12`;
+Z `contract.py`
+`b9fdc5973deb430ccbed0a3a76931b018afdc54ddd6048317cf2fdd2cb78c897`
+(Z files unmodified). No merge, no live sends; semantic engine/
+authenticated setup and real Arena remain missing.

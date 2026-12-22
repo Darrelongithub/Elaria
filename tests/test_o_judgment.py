@@ -750,16 +750,15 @@ def test_uncertain_portion_never_retries_over_small_capacity():
 
 
 def test_multiline_portion_plan_matches_receipt_exactly():
-    # Manager repro: 2000 chars at capacity 1000. The shared
-    # newline-aware split yields [601, 601, 798] (3 pieces), NOT the
-    # bare ceiling count ceil(2000/1000) == 2.
+    # Manager repro: 2000 chars at capacity 1000. The canonical
+    # fixed-size portion_plan yields [1000, 1000] (2 pieces).
     transport, app = _cap_world(capacity=1000, continuation=True)
     text = ("x" * 600 + "\n") * 3 + "y" * 197
     assert len(text) == 2000
     transport.append(11, role="assistant", text=text)
     assert app.poll_once().status == "processed"
     chunks = [item[3] for item in transport.sent_portions]
-    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert [len(chunk) for chunk in chunks] == [1000, 1000]
     assert "".join(chunks) == text
 
 
@@ -769,7 +768,7 @@ def test_frequent_newline_portion_plan_exact():
     transport.append(11, role="assistant", text=text)
     assert app.poll_once().status == "processed"
     chunks = [item[3] for item in transport.sent_portions]
-    assert [len(chunk) for chunk in chunks] == [999, 999, 402]
+    assert [len(chunk) for chunk in chunks] == [1000, 1000, 400]
     assert "".join(chunks) == text
 
 
@@ -798,7 +797,7 @@ def test_multiline_small_capacity_both_directions_and_no_continuation():
     transport.append(22, role="assistant", text=text)
     assert app.poll_once().status == "processed"
     chunks = [item[3] for item in transport.sent_portions]
-    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert [len(chunk) for chunk in chunks] == [1000, 1000]
     assert "".join(chunks) == text
     assert transport.pages[11]["messages"][-1]["text"] == chunks[-1]
 

@@ -201,17 +201,10 @@ class FakeScopedTransport:
         if capacity is not None and len(text) <= capacity:
             chunks = (text,)
         else:
-            # Shared deterministic split (mirrors Z split_portions):
-            # newline-preferring window at min(2000, known capacity).
+            # Canonical fixed-size split (Z contract.portion_plan):
+            # ordered code-point slices at min(2000, known capacity).
             cap = min(2000, capacity) if capacity is not None else 2000
-            parts, rest = [], text
-            while len(rest) > cap:
-                cut = rest[:cap].rfind("\n", cap // 2)
-                cut = cut + 1 if cut >= 0 else cap
-                parts.append(rest[:cut])
-                rest = rest[cut:]
-            parts.append(rest)
-            chunks = tuple(parts)
+            chunks = tuple(text[i:i + cap] for i in range(0, len(text), cap))
         if len(chunks) > 1 and not portion_consent:
             return SendOutcome(SendState.REFUSED, "portion_consent_required", attempt_id,
                                len(chunks), 0)
@@ -711,8 +704,8 @@ def test_combined_z_transport_small_capacity_verified_portions_unicode():
 
 
 def test_combined_z_transport_multiline_portion_plan_matches():
-    # Manager repro: 2000 chars at capacity 1000 splits newline-aware
-    # into [601, 601, 798], not ceil(2000/1000) == 2.
+    # Manager repro: 2000 chars at capacity 1000 plans fixed-size
+    # [1000, 1000] under the canonical portion_plan contract.
     _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
     _z_register(transport, app.bindings[1], single_draft_capacity_chars=1000,
                 continuation_verified=True)
@@ -721,9 +714,9 @@ def test_combined_z_transport_multiline_portion_plan_matches():
     page_a.seed("assistant", text)
     assert app.poll_once().status == "processed"
     chunks = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
-    assert [len(chunk) for chunk in chunks] == [601, 601, 798]
+    assert [len(chunk) for chunk in chunks] == [1000, 1000]
     assert "".join(chunks) == text
-    assert page_b.click_count == 3
+    assert page_b.click_count == 2
 
     # Frequent newlines, opposite direction (B -> A, capacity on A).
     _, _, page_a, page_b, transport, app = z_world(_z_long_policy())
@@ -733,8 +726,34 @@ def test_combined_z_transport_multiline_portion_plan_matches():
     page_b.seed("assistant", text)
     assert app.poll_once().status == "processed"
     chunks = [m["text"] for m in page_a.messages if m["speaker"] == "owner"]
-    assert [len(chunk) for chunk in chunks] == [999, 999, 402]
+    assert [len(chunk) for chunk in chunks] == [1000, 1000, 400]
     assert "".join(chunks) == text
+
+
+def test_o_portion_count_matches_canonical_z_portion_plan():
+    # Same-source contract: O's expected count must equal
+    # len(contract.portion_plan(...)) at the pinned Z head, and the
+    # fake's fixed-size chunks must equal the plan itself.
+    try:
+        from assistant.browser_link.contract import portion_plan
+    except Exception:
+        pytest.skip("canonical portion_plan not in this tree")
+    from assistant.hands.core import OwnerScopedRelay
+    cases = [
+        ("x" * 2000, 1000), (("x" * 600 + "\n") * 3 + "y" * 197, 1000),
+        ("ab\n" * 800, 1000), ("ab\ncd", 1), ("x" * 1500, 1000),
+        ("x" * 999, 1000), ("\U0001F680" * 600 + "x" * 900, 1000),
+        ("x" * 4001, 2000), ("x" * 4001, 8000), ("x" * 2500, None),
+    ]
+    for text, capacity in cases:
+        plan = portion_plan(text, capacity)
+        effective = capacity if capacity is not None else 2000
+        assert OwnerScopedRelay._portion_plan_count(text, effective) == len(plan)
+        assert "".join(plan) == text
+        if capacity is not None and len(text) <= capacity:
+            assert plan == [text]  # one verified draft, capacity-bound
+        else:
+            assert all(len(piece) <= min(2000, effective) for piece in plan)
 
 
 def test_combined_z_transport_small_capacity_wrong_binding_blocked():

@@ -232,7 +232,9 @@ binding after a relay decision. A known destination capacity is enforced
 at every size — including below 2,000 chars: whole text over the verified
 capacity goes only to ordered portions no larger than
 `min(2000, capacity)` with owner consent + verified continuation, or
-refuses pre-send; receipts must prove the exact expected part count.
+refuses pre-send; receipts must prove the exact expected part count
+derived from the canonical Z `contract.portion_plan` (fixed-size
+portions; one draft when a known capacity covers the text).
 Long-message evidence follows the shared
 interface in `ScopedRelayTransport`'s docstring: per-binding registration
 (Z `register_long_message_evidence`, fingerprint-bound, dies with

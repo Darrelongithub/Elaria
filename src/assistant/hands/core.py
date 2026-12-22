@@ -591,13 +591,13 @@ class ScopedRelayTransport(Protocol):
       fields must match when present) and decides one-draft vs
       verified-continuation from that same evidence. Global transport
       attributes/overrides are never read as evidence.
-    - Portion plan (shared deterministic contract): over-capacity text
-      is split by the newline-preferring bounded split — window of
-      ``min(2000, capacity)`` code points, cut at the last newline at
-      or after the window midpoint else a full slice (Z
-      ``split_portions``). The coordinator computes the identical plan
-      pre-dispatch and requires the receipt's part count to match it
-      exactly; ceiling-only counts are not sufficient.
+    - Portion plan (canonical shared contract): Z
+      ``contract.portion_plan`` — one draft when a known capacity
+      covers the text, else ordered fixed-size code-point portions at
+      ``min(capacity, 2000)`` (unknown capacity -> 2000). The
+      coordinator derives its expected receipt count from that same
+      function where importable, else the exactly-equivalent
+      fixed-size count, and requires an exact match.
     - Enforcement: ``send`` itself consults the same registered
       evidence and refuses portions without verified continuation.
       Transports without a query method (the shipped Z transport today)
@@ -1254,24 +1254,30 @@ class OwnerScopedRelay:
     _PORTION_CHARS = 2000
 
     @staticmethod
-    def _portion_plan_count(text: str, cap: int) -> int:
-        """Deterministic shared split plan (mirrors Z ``split_portions``).
+    def _portion_plan_count(text: str, capacity) -> int:
+        """Expected receipt part count from THE canonical portion plan.
 
-        Repeatedly take a window of ``cap`` code points, preferring the
-        last newline at or after the window midpoint as the cut, else a
-        full code-point slice. Concatenation is exact and astral-safe.
-        The receipt must match THIS plan's count — transports may
-        legitimately produce more parts than the bare ceiling minimum
-        when newline boundaries fall early in a window.
+        Canonical contract (Z PR #230 head, pinned by manager):
+        ``assistant.browser_link.contract.portion_plan`` — one draft
+        when a known capacity covers the text, else ordered fixed-size
+        code-point portions at ``min(capacity, 2000)`` whose count is
+        exactly ``ceil(len / portion_size)``. Where that function is
+        importable O derives the count from it directly (same source,
+        cannot diverge); otherwise the exactly-equivalent fixed-size
+        formula is used. No newline-preferring split exists in this
+        contract anymore.
         """
-        count = 0
-        rest = text
-        while len(rest) > cap:
-            cut = rest[:cap].rfind("\n", cap // 2)
-            cut = cut + 1 if cut >= 0 else cap
-            count += 1
-            rest = rest[cut:]
-        return count + 1
+        plan = None
+        try:
+            from assistant.browser_link.contract import portion_plan
+            plan = portion_plan(text, capacity)
+        except Exception:
+            plan = None
+        if plan is not None:
+            return len(plan)
+        size = min(OwnerScopedRelay._PORTION_CHARS, capacity) \
+            if type(capacity) is int and capacity >= 1 else OwnerScopedRelay._PORTION_CHARS
+        return -(-len(text) // size) if text else 1
 
     def _long_evidence_decision(self, destination_index: int, text_len: int):
         """Decide the send strategy for one destination binding.
@@ -1616,8 +1622,7 @@ class OwnerScopedRelay:
                         self.core.fail_claim(relay)
                         self.stop("single_draft_evidence_invalid")
                         return RelayTick("paused", processed, "single_draft_evidence_invalid")
-                    portion_cap = min(self._PORTION_CHARS, effective_capacity)
-                    expected_parts = self._portion_plan_count(relay.text, portion_cap)
+                    expected_parts = self._portion_plan_count(relay.text, effective_capacity)
                     if multi_portion and total != expected_parts and not (
                             total == 1 and not evidence_queried):
                         # Portion evidence mismatch: pieces were not split
