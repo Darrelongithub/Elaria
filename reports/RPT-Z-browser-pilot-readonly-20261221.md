@@ -530,3 +530,105 @@ behavior, Web Store/source equivalence, real Arena selectors,
 completion/composer/continuation semantics, reconnect behavior
 through this host, and window-identity derivation. No install
 on the owner's laptop, no live sends, no merge.
+
+## 12. Addendum — upstream engine framing + O interface (manager review round)
+
+Manager combined review at O `d613d14` + Z `5b85048` + C
+`d02630b` (real pytest 794 passed / 1 skip) found the Browser MCP
+adapter NOT interoperable with the pinned upstream engine: real
+output frames every call as `✓ <echo>[ — <notes>]`, printed
+lines, optional `Page: <url> — "<title>"` trailer (only on
+failure or tab/url/title change), optional `⏸` paused-debugger
+notice; failures arrive as tool-error text `✗ step N: <echo> —
+<message>` + `Step(s) X–Y not run`. `_eval` previously fed the
+whole text to `json.loads` (the unit fake returned bare JSON,
+masking this); `tab new` additionally prints nothing — the new
+tab id rides in the ✓ line's first note (`— tab 123[ in
+Label]`). Fixed structurally, no fixed-character stripping and
+no error masking:
+
+- `BrowserMcpHost._step_lines` splits one engine response into
+  (echo line, printed lines): pops trailing `⏸ `/`Page: `
+  trailers, requires exactly one leading `✓ ` line (a leading
+  `✗` maps through the existing reason mapper; any other shape,
+  or a stray second status line, is `mcp_eval_unparseable`).
+  `_eval` JSON-parses only the printed payload (single-line
+  compact JSON from the engine, so page text can never forge
+  framing — JSON string escaping keeps embedded newlines inert;
+  tested hostile). Cap markers (both `output.ts` `cap()` and the
+  engine response-cap forms share `… cut at N of M characters`)
+  still fail closed as `mcp_output_truncated` before parsing.
+  `list_tabs`/`list_browsers` consume printed lines only.
+  `open_tab` parses the tab id solely from the ✓ note slot
+  (`— tab <id>[ in <label>]`), never from the echoed command
+  URL, then reads the exact URL via framed `eval`.
+- The test fake now emits engine-shaped framing byte-for-byte
+  after `engine.ts` (echo truncated at 300 chars, notes on the
+  ✓ line, trailer iff failed/changed, `✗ step N` + not-run
+  lines inside tool-error text, eval cap hint `return less`),
+  and canned byte-exact fixtures cover the manager's reproduced
+  bytes verbatim.
+
+O interface expectations (O `d613d14` code inspected read-only;
+all additive, Z-owned paths only):
+
+- `transport.list_tabs(session_id)` / `discover_tabs(session_id)`:
+  content-free enumeration (TabInfo objects; O reads
+  tab_id/origin/conversation_key when present). Stopped sessions
+  refuse `session_stopped`. Discovery never designates.
+- `transport.release_binding(binding)`: drops exactly that
+  binding from transport state after exact trusted-binding
+  match (unknown id → `binding_unknown`, mismatch →
+  `binding_mismatch`, state untouched); tab stays open.
+  `transport.close_tab(binding)`: host capability first
+  (Browser MCP engine closes only session-opened tabs; refusal
+  leaves state untouched), then releases the binding.
+  Legacy hosts fail closed `tab_management_unavailable`.
+- `status()` binding rows now carry `binding_id` and
+  `page_instance_id` (durable identity; O revalidates when
+  present) plus `window_id`/`profile_id` keys. Window/profile
+  values remain `None`: Browser MCP tab descriptors expose no
+  window identity and no per-tab profile — surfaced honestly
+  as unknown, never invented; owner-designated-window targets
+  therefore still fail closed on this host. (Profile of a new
+  tab is known at open time via `open_tab(browser=)` /
+  `list_browsers` for future wiring.)
+- Tab counts: no cap exists on the Z side (host, transport, or
+  contract; regression lists 40 tabs). The 2–16 limits the
+  manager flagged live in O-owned `src/assistant/hands/core.py`
+  (`SessionRules` tabs, target count) — Z cannot edit those;
+  coordination note posted on PR #229. Explicit per-target
+  designation remains the Z binding safety model (identity is
+  proven per binding at designate time); discovery/opening is
+  unrestricted, designation is the owner's explicit act.
+- C judge wiring (HR-C-4): Z surfaces the data the route set
+  must be derived from — `transport.designated_window` plus
+  `list_tabs(session_id)` `TabInfo`s (`window_known`, `yours`
+  marks coordinator-opened tabs) — and changes nothing in C/O
+  wiring. Portions remain splits of the full judge-seen text
+  only (`portion_plan`); a partial receipt is never a completed
+  send (existing receipt gates unchanged).
+
+New regressions (13): manager byte-exact eval frame (with and
+without trailer/notes/⏸ notice); error-frame reason mapping
+(paused/tab-closed) incl. defensive ✗-as-text; missing status
+line / bare JSON / garbage payload fail closed; hostile payload
+with forged framing lines parses intact; cap-marker frame →
+truncated; open-tab note parsing vs hostile echoed URL; fake
+emits upstream frames (no trailer when unchanged, trailer +
+note on tab new); status-row durable identity; session-scoped
+discovery + stop gate; release_binding exact-match semantics;
+close_tab opened-only + state consistency; no Z tab-count cap.
+
+Verification: standalone Z suites 193 passed / 0 failed /
+1 skipped. Combined isolated tree (O `d613d14` archive + C
+`d02630b` judge sources + this Z overlay): O
+coordinator/orchestrator/judgment/injection/typing + Z
+combined-capacity/survey/link/transport/mcp = 388 passed /
+0 failed / 1 skipped; Node harness ALL PASS (26 checks). C's
+judge suite is shim-incompatible locally (88 shim-only
+failures; manager real-pytest at these heads already passed
+794/1). Real-pytest re-run at O `d613d14` + C `d02630b` + this
+Z head requested. Uncertain-send, Stop, and draft gates
+unchanged; still no live sends, installs, or real-site contact;
+selectors/completion remain UNVERIFIED.

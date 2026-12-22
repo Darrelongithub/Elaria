@@ -286,15 +286,54 @@ class FakeBrowserMcpServer:
 
     # -- tool entrypoint -------------------------------------------------------
 
+    # -- upstream engine framing (byte-shaped after engine.ts) -------------
+    # ✓ <echo>[ — <notes>], printed lines, optional Page trailer when the
+    # call failed or tab/url/title changed; failures surface as tool
+    # errors carrying `✗ step N: <echo> — <message>` + not-run lines.
+
+    @staticmethod
+    def _echo_of(source: str) -> str:
+        return source[:299] + "…" if len(source) > 300 else source
+
+    def _mark(self):
+        if self.current is None or self.current not in self.tabs:
+            return None
+        page = self.tabs[self.current]
+        return (self.current, page.url, page.title)
+
+    def _trailer(self, start, *, failed: bool) -> list[str]:
+        end = self._mark()
+        if end is None:
+            return []
+        if failed or start is None or start != end:
+            title = end[2]
+            if len(title) > 200:
+                title = title[:199] + "…"
+            return [f"Page: {end[1]} — {json.dumps(title, ensure_ascii=False)}"]
+        return []
+
     def call_browser(self, commands: str, *, timeout: float | None = None) -> str:
+        raw_lines = [ln.strip() for ln in commands.split("\n") if ln.strip()]
         out: list[str] = []
-        for line in commands.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
+        start = self._mark()
+        for idx, line in enumerate(raw_lines):
             if self.paused:
                 raise McpToolError(PAUSED_MESSAGE)
-            out.extend(self._run_line(tokenize(line)))
+            echo = self._echo_of(line)
+            try:
+                printed, notes = self._run_line(tokenize(line))
+            except McpToolError as exc:
+                lines = [f"✗ step {idx + 1}: {echo} — {exc.message}"]
+                remaining = len(raw_lines) - (idx + 1)
+                if remaining == 1:
+                    lines.append(f"Step {idx + 2} not run")
+                elif remaining > 1:
+                    lines.append(f"Steps {idx + 2}–{len(raw_lines)} not run")
+                lines += self._trailer(start, failed=True)
+                raise McpToolError("\n".join(lines)) from exc
+            out.append(f"✓ {echo}" + (f" — {'; '.join(notes)}" if notes else ""))
+            out.extend(printed)
+        out += self._trailer(start, failed=False)
         return "\n".join(out)
 
     def _page(self) -> FakeMcpPage:
@@ -302,33 +341,34 @@ class FakeBrowserMcpServer:
             raise McpToolError("There's no tab yet: use `goto <url>`, or `tab list`")
         return self.tabs[self.current]
 
-    def _run_line(self, tokens: list[str]) -> list[str]:
+    def _run_line(self, tokens: list[str]) -> tuple[list[str], list[str]]:
+        """Returns (printed lines, notes for the ✓ line), engine-shaped."""
         if not tokens:
-            return []
+            return [], []
         cmd = tokens[0]
         if cmd == "tab":
             return self._tab(tokens)
         if cmd == "browser":
             return self._browser(tokens)
         if cmd == "eval":
-            return [self._eval(tokens[1])]
+            return [self._eval(tokens[1])], []
         if cmd == "click":
-            return self._click(tokens)
+            return self._click(tokens), []
         if cmd == "fill":
             page = self._page()
             page.composer_value = tokens[2] if len(tokens) > 2 else ""
-            return [f"✓ filled {tokens[1] if len(tokens) > 1 else ''}"]
+            return [], []
         if cmd == "get":
-            return [self._get(tokens)]
+            return self._get(tokens).split("\n"), []
         if cmd == "wait":
-            return ["✓ waited"]
+            return [], []
         raise McpToolError(f"Unknown command: {cmd}")
 
-    def _tab(self, tokens: list[str]) -> list[str]:
+    def _tab(self, tokens: list[str]) -> tuple[list[str], list[str]]:
         sub = tokens[1] if len(tokens) > 1 else ""
         if sub == "list":
             if not self.tabs:
-                return ["(no tabs)"]
+                return ["(no tabs)"], []
             lines = []
             several = len(self.browsers) > 1
             for tab_id, page in self.tabs.items():
@@ -343,13 +383,13 @@ class FakeBrowserMcpServer:
                 lines.append(
                     f"{star} {tab_id}{label} {json.dumps(page.title[:80])} — {page.url[:120]}{mark_txt}"
                 )
-            return lines
+            return lines, []
         if sub == "select":
             tab_id = int(tokens[2])
             if tab_id not in self.tabs:
                 raise McpToolError(f"There's no tab {tab_id}. Run `tab list`")
             self.current = tab_id
-            return []
+            return [], []
         if sub == "new":
             url = tokens[2] if len(tokens) > 2 and not tokens[2].startswith("--") else None
             browser = self.target_browser
@@ -370,9 +410,12 @@ class FakeBrowserMcpServer:
             page = FakeMcpPage(path=path, conversation_key=key, window_id=1)
             tab_id = self.add_tab(page, browser=browser, opened=True)
             self.current = tab_id
-            label = self.browsers[browser]["label"]
-            note = f"✓ tab {tab_id} in {label}" if len(self.browsers) > 1 else f"✓ tab {tab_id}"
-            return [note]
+            # Real engine: printed nothing; id rides in the ✓ note.
+            if len(self.browsers) > 1:
+                notes = [f"tab {tab_id} in {self.browsers[browser]['label']}"]
+            else:
+                notes = [f"tab {tab_id}"]
+            return [], notes
         if sub == "close":
             tab_id = int(tokens[2]) if len(tokens) > 2 else self.current
             if tab_id not in self.opened:
@@ -381,14 +424,14 @@ class FakeBrowserMcpServer:
             self.opened.discard(tab_id)
             if self.current == tab_id:
                 self.current = next(iter(self.tabs), None)
-            return [f"✓ closed tab {tab_id}"]
+            return [], []
         raise McpToolError("tab takes list, new, select or close")
 
-    def _browser(self, tokens: list[str]) -> list[str]:
+    def _browser(self, tokens: list[str]) -> tuple[list[str], list[str]]:
         sub = tokens[1] if len(tokens) > 1 else ""
         if sub == "list":
             if not self.browsers:
-                return ["(no browsers)"]
+                return ["(no browsers)"], []
             lines = []
             for b in self.browsers.values():
                 if not b["connected"]:
@@ -400,14 +443,14 @@ class FakeBrowserMcpServer:
                     status = f"{n} tab{'s' if n != 1 else ''}{', paused' if b['paused'] else ''}"
                 star = "*" if b["id"] == self.target_browser else " "
                 lines.append(f"{star} {b['id']} {json.dumps(b['label'])} — {status}")
-            return lines
+            return lines, []
         if sub == "use":
             name = tokens[2]
             match = [b for b in self.browsers.values() if b["label"] == name or b["id"] == name]
             if not match:
                 raise McpToolError(f"There's no browser {json.dumps(name)}. Run `browser list`")
             self.target_browser = match[0]["id"]
-            return [f"✓ new tabs open in {match[0]['label']}"]
+            return [], [f"new tabs open in {match[0]['label']}"]
         raise McpToolError("browser takes list or use")
 
     def _eval(self, js: str) -> str:
@@ -430,9 +473,10 @@ class FakeBrowserMcpServer:
         elif op == "row_slice":
             result = page.row_slice(job["index"], job["cpStart"], job["cpEnd"])
             if self.truncate_slices:
-                text = json.dumps(result, separators=(",", ":"))
+                # engine cap() at --max 75000 with hint "return less"
+                text = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
                 cut = max(10, len(text) // 2)
-                return text[:cut] + f"\n… cut at {cut} of {len(text)} characters: --max all reads the first 75000, or narrow it with `find \"<text>\"`"
+                return text[:cut] + f"\n… cut at {cut} of {len(text)} characters: return less"
         elif op == "stage_draft":
             result = page.stage_draft(job["text"])
         elif op == "verify_staged":
@@ -451,7 +495,7 @@ class FakeBrowserMcpServer:
         page.deliver_click()
         if self.drop_click == "deliver":
             raise McpTransportError("connection_closed")
-        return ["✓ clicked"]
+        return []  # real click prints nothing; ✓ echo only
 
     def _get(self, tokens: list[str]) -> str:
         page = self._page()
@@ -924,3 +968,246 @@ def test_compose_pre_click_failures_are_predispatch_not_uncertain():
     with pytest.raises(AckLost):
         host.compose_and_send(tab3, "hi", "a3", identity)
     assert page3.clicks == 1
+
+
+# --------------------------------------------------------------- upstream framing
+
+
+class StubClient:
+    """Returns canned engine output (or raises) regardless of commands."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.calls = []
+
+    def call_browser(self, commands, *, timeout=None):
+        self.calls.append(commands)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        if callable(self.reply):
+            return self.reply(commands)
+        return self.reply
+
+
+def test_eval_parses_manager_upstream_frame_byte_exact():
+    # Manager's reproduced real-engine bytes: status echo, payload,
+    # Page trailer. Host must extract {"answer": 42}, not json.loads
+    # the whole text.
+    frame = (
+        '✓ eval "() => ({answer: 42})" --max 75000\n'
+        '{"answer":42}\n'
+        'Page: http://127.0.0.1:9010/a — "A"'
+    )
+    host = BrowserMcpHost(StubClient(frame))
+    assert host._eval({"op": "probe"}) == {"answer": 42}
+
+
+def test_eval_frame_notes_and_paused_trailer_variants():
+    with_notes = (
+        '✓ eval "() => 7" --max 75000 — 2 new console errors: boom\n'
+        "7\n"
+        'Page: http://127.0.0.1:9010/a — "A"\n'
+        "⏸ The debugger is paused in tab 5; the page is frozen until `cdp Debugger.resume`"
+    )
+    host = BrowserMcpHost(StubClient(with_notes))
+    assert host._eval({"op": "probe"}) == 7
+    bare = '✓ eval "() => null" --max 75000\nnull'
+    assert BrowserMcpHost(StubClient(bare))._eval({"op": "probe"}) is None
+    quoted = '✓ eval "() => location.href" --max 75000\n"https://arena.example/chat/x"'
+    assert (
+        BrowserMcpHost(StubClient(quoted))._eval({"op": "probe"})
+        == "https://arena.example/chat/x"
+    )
+
+
+def test_eval_error_frame_maps_reason_not_unparseable():
+    err = McpToolError(
+        '✗ step 1: eval "() => 1" --max 75000 — The user paused Browser MCP. '
+        "Ask them to click Resume in its popup\n"
+        'Page: http://127.0.0.1:9010/a — "A"'
+    )
+    host = BrowserMcpHost(StubClient(err))
+    with pytest.raises(HostError) as exc:
+        host._eval({"op": "probe"})
+    assert exc.value.reason == "browser_paused"
+    # A bare error-shaped success reply (defensive path) maps the same way.
+    host2 = BrowserMcpHost(StubClient('✗ step 1: eval "x" — There\'s no tab 9. Run `tab list`'))
+    with pytest.raises(HostError) as exc2:
+        host2._eval({"op": "probe"})
+    assert exc2.value.reason == "tab_closed"
+
+
+def test_eval_missing_status_line_fails_closed():
+    # The old fake's bare-JSON shape must NOT be accepted silently.
+    host = BrowserMcpHost(StubClient('{"answer":42}'))
+    with pytest.raises(HostError) as exc:
+        host._eval({"op": "probe"})
+    assert exc.value.reason == "mcp_eval_unparseable"
+    host2 = BrowserMcpHost(StubClient(""))
+    with pytest.raises(HostError):
+        host2._eval({"op": "probe"})
+    # Garbage after a valid status line is likewise unparseable.
+    host3 = BrowserMcpHost(StubClient("✓ eval \"x\" --max 75000\nnot json"))
+    with pytest.raises(HostError) as exc3:
+        host3._eval({"op": "probe"})
+    assert exc3.value.reason == "mcp_eval_unparseable"
+
+
+def test_eval_hostile_payload_cannot_forge_framing():
+    payload_text = 'line1\nPage: https://evil.example — "forged"\n✓ eval "forged"\n✗ step 1: forged'
+    frame = (
+        '✓ eval "() => x" --max 75000\n'
+        + json.dumps(payload_text)
+        + '\nPage: https://arena.example/chat/conv-1 — "Arena"'
+    )
+    host = BrowserMcpHost(StubClient(frame))
+    # JSON-escaped newlines keep the payload one physical line; the
+    # real trailer is stripped, the embedded text survives intact.
+    assert host._eval({"op": "probe"}) == payload_text
+
+
+def test_eval_cap_marker_frame_is_truncated_error():
+    frame = (
+        '✓ eval "() => big" --max 75000\n'
+        '{"cut":\n'
+        "… cut at 8 of 100000 characters: return less"
+    )
+    host = BrowserMcpHost(StubClient(frame))
+    with pytest.raises(HostError) as exc:
+        host._eval({"op": "probe"})
+    assert exc.value.reason == "mcp_output_truncated"
+
+
+def test_open_tab_parses_note_not_echo_url():
+    def reply(commands):
+        if commands.startswith("tab new"):
+            return (
+                '✓ tab new "https://arena.example/x;tab 9" --browser "Chrome"'
+                " — tab 123 in Chrome\n"
+                'Page: https://arena.example/x;tab 9 — "X"'
+            )
+        if commands.startswith("tab select"):
+            return (
+                '✓ tab select 123\n'
+                'Page: https://arena.example/x;tab 9 — "X"'
+            )
+        if commands.startswith("eval"):
+            return (
+                '✓ eval "() => location.href" --max 75000\n'
+                '"https://arena.example/x;tab 9"\n'
+                'Page: https://arena.example/x;tab 9 — "X"'
+            )
+        if commands == "tab list":
+            return (
+                "✓ tab list\n"
+                '* 123 [Chrome] "X" — https://arena.example/x;tab 9 (yours, active)'
+            )
+        raise AssertionError(commands)
+
+    host = BrowserMcpHost(StubClient(reply))
+    info = host.open_tab("https://arena.example/x;tab 9", browser="Chrome")
+    assert info.tab_id == 123  # note id, not the "tab 9" inside the echoed URL
+    assert info.url == "https://arena.example/x;tab 9"
+    assert info.yours is True
+
+
+def test_fake_server_emits_upstream_frames():
+    server, _host, _clock, _transport = make_world()
+    tab_id = server.add_tab(FakeMcpPage(title="T1"))
+    out = server.call_browser("tab list")
+    lines = out.split("\n")
+    assert lines[0] == "✓ tab list"
+    assert any(str(tab_id) in ln for ln in lines[1:])
+    assert not any(ln.startswith("Page:") for ln in lines)  # unchanged: no trailer
+    out2 = server.call_browser(f"tab select {tab_id}")
+    assert out2.split("\n")[0].startswith("✓ tab select ")
+    # Select same tab: start==end, no trailer. New tab: trailer appears.
+    out3 = server.call_browser('tab new "https://arena.example/chat/c9"')
+    assert " — tab " in out3.split("\n")[0]
+    assert any(ln.startswith("Page: https://arena.example/chat/c9") for ln in out3.split("\n"))
+
+
+# --------------------------------------------------------------- transport discovery/release
+
+
+def test_transport_status_rows_carry_durable_identity():
+    server, _host, _clock, transport = make_world()
+    tab_a = server.add_tab(FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a"))
+    bind_a = designate(transport, tab_a, key="conv-a")
+    rows = {r["tab_id"]: r for r in transport.status("s1")["bindings"]}
+    assert rows[tab_a]["binding_id"] == bind_a.binding_id
+    assert rows[tab_a]["page_instance_id"] == bind_a.page_instance_id
+    assert rows[tab_a]["origin"] == ARENA
+    assert rows[tab_a]["conversation_key"] == "conv-a"
+    # Unknown on every current host: present-but-None, never invented.
+    assert rows[tab_a]["window_id"] is None
+    assert rows[tab_a]["profile_id"] is None
+
+
+def test_transport_discovery_session_scoped_and_stop_gated():
+    server, _host, _clock, transport = make_world()
+    tab_a = server.add_tab(FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a"))
+    tab_b = server.add_tab(FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b"))
+    found = transport.list_tabs("s1")
+    assert {t.tab_id for t in found} == {tab_a, tab_b}
+    assert {t.tab_id for t in transport.discover_tabs("s1")} == {tab_a, tab_b}
+    assert {t.tab_id for t in transport.list_tabs()} == {tab_a, tab_b}
+    transport.stop("s1")
+    with pytest.raises(HostError) as exc:
+        transport.list_tabs("s1")
+    assert exc.value.reason == "session_stopped"
+
+
+def test_transport_release_binding_drops_only_that_binding():
+    server, _host, _clock, transport = make_world()
+    tab_a = server.add_tab(FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a"))
+    tab_b = server.add_tab(FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b"))
+    bind_a = designate(transport, tab_a, key="conv-a")
+    bind_b = designate(transport, tab_b, key="conv-b")
+    transport.release_binding(bind_b)
+    remaining = transport.status("s1")["bindings"]
+    assert [r["binding_id"] for r in remaining] == [bind_a.binding_id]
+    assert tab_b in server.tabs  # release does not close the tab
+    with pytest.raises(HostError) as exc:
+        transport.release_binding(bind_b)
+    assert exc.value.reason == "binding_unknown"
+    # A forged binding (right id, wrong tab) refuses and changes nothing.
+    forged = type(bind_a)(
+        binding_id=bind_a.binding_id, session_id="s1", tab_id=999,
+        origin=ARENA, conversation_key="conv-a",
+        page_instance_id=bind_a.page_instance_id, expires_at=bind_a.expires_at,
+    )
+    with pytest.raises(HostError) as exc2:
+        transport.release_binding(forged)
+    assert exc2.value.reason == "binding_mismatch"
+    assert [r["binding_id"] for r in transport.status("s1")["bindings"]] == [
+        bind_a.binding_id
+    ]
+
+
+def test_transport_close_tab_opened_only_and_state_consistent():
+    server, _host, _clock, transport = make_world()
+    tab_a = server.add_tab(FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a"))
+    bind_a = designate(transport, tab_a, key="conv-a")
+    # Pre-existing tab: engine refuses (not ours to close); state intact.
+    with pytest.raises(HostError):
+        transport.close_tab(bind_a)
+    assert [r["binding_id"] for r in transport.status("s1")["bindings"]] == [
+        bind_a.binding_id
+    ]
+    assert tab_a in server.tabs
+    # Session-opened tab: closes, binding dropped.
+    info = transport.open_tab("https://arena.example/chat/conv-new")
+    bind_new = designate(transport, info.tab_id, key="conv-new")
+    transport.close_tab(bind_new)
+    assert info.tab_id not in server.tabs
+    remaining = {r["binding_id"] for r in transport.status("s1")["bindings"]}
+    assert bind_new.binding_id not in remaining
+    assert bind_a.binding_id in remaining
+
+
+def test_no_tab_count_cap_on_z_side():
+    server, host, _clock, transport = make_world()
+    ids = {server.add_tab(FakeMcpPage(path=f"/chat/c{i}", conversation_key=f"c{i}")) for i in range(40)}
+    assert {t.tab_id for t in transport.list_tabs("s1")} == ids
+    assert len(host.list_tabs()) == 40

@@ -188,13 +188,53 @@ class BrowserMcpHost:
 
     # -- eval plumbing -------------------------------------------------------
 
+    # -- upstream engine framing ---------------------------------------------
+    #
+    # The pinned Browser MCP engine frames every call's text output as:
+    #   ✓ <echo>[ — <notes>]          one status line per step
+    #   <printed lines...>            the step's own output
+    #   Page: <url> — "<title>"       trailer, only when the call failed
+    #                                 or the tab/url/title changed
+    #   ⏸ The debugger is paused...  optional trailing notice
+    # Failures arrive as tool errors (isError) whose text carries
+    # `✗ step N: <echo> — <message>` plus `Step(s) X–Y not run` lines.
+    # Parsing is structural (status line first, trailers last), never
+    # fixed-character stripping: a payload can never masquerade as
+    # framing because eval payloads are single-line compact JSON.
+
+    def _step_lines(self, out: str) -> tuple[str, list[str]]:
+        """Split one engine response into (echo line, printed lines).
+
+        Raises HostError on any shape that is not exactly one leading
+        ✓ status line plus optional Page/⏸ trailers — fail closed
+        rather than guessing where the payload starts.
+        """
+        lines = out.split("\n")
+        if lines and lines[-1].startswith("⏸ "):
+            lines.pop()
+        if lines and lines[-1].startswith("Page: "):
+            lines.pop()
+        if not lines:
+            raise HostError("mcp_eval_unparseable")
+        first = lines[0]
+        if first.startswith("✗"):
+            raise HostError(self._map_reason(out))
+        if not first.startswith("✓ "):
+            raise HostError("mcp_eval_unparseable")
+        printed = lines[1:]
+        for line in printed:
+            if line.startswith("✓ ") or line.startswith("✗ "):
+                raise HostError("mcp_eval_unparseable")
+        return first, printed
+
     def _eval(self, job: dict) -> object:
         js = self._build_js(job)
         out = self._call(f"eval {_quote(js)} --max 75000")
         if _CAP_MARKER.search(out):
             raise HostError("mcp_output_truncated")
+        _echo, printed = self._step_lines(out)
         try:
-            return json.loads(out)
+            return json.loads("\n".join(printed))
         except ValueError as exc:
             raise HostError("mcp_eval_unparseable") from exc
 
@@ -599,8 +639,9 @@ class BrowserMcpHost:
 
     def list_tabs(self) -> list[TabInfo]:
         out = self._call("tab list")
+        _echo, printed = self._step_lines(out)
         tabs: list[TabInfo] = []
-        for line in out.splitlines():
+        for line in printed:
             info = self._parse_tab_line(line)
             if info is not None:
                 tabs.append(info)
@@ -653,8 +694,9 @@ class BrowserMcpHost:
 
     def list_browsers(self) -> list[BrowserInfo]:
         out = self._call("browser list")
+        _echo, printed = self._step_lines(out)
         infos: list[BrowserInfo] = []
-        for line in out.splitlines():
+        for line in printed:
             m = re.match(r"^([* ]) (\S+) ", line)
             if not m:
                 continue
@@ -693,7 +735,13 @@ class BrowserMcpHost:
         if browser is not None:
             commands += f" --browser {_quote(browser)}"
         out = self._call(commands)
-        m = re.search(r"\btab (\d+)\b", out)
+        # Real engine: `tab new` prints nothing; the new id rides in the
+        # ✓ line's first note (`— tab 123` / `— tab 123 in Chrome`),
+        # followed by a Page trailer (the current tab changed). Parse
+        # only that note slot — never the echoed command, whose URL
+        # could itself contain the words "tab <n>".
+        echo, _printed = self._step_lines(out)
+        m = re.search(r"— tab (\d+)(?: in [^;]*)?(?:;|$)", echo)
         if not m:
             raise HostError("tab_open_unparseable")
         tab_id = int(m.group(1))
@@ -719,3 +767,11 @@ class BrowserMcpHost:
 
     def select_tab(self, tab_id: int) -> None:
         self._select(tab_id)
+
+    def close_tab(self, tab_id: int) -> None:
+        """Close a tab this session opened (engine-enforced: tabs the
+        session did not open stay open and the call errors)."""
+        self._check_tab_id(tab_id)
+        self._call(f"tab close {tab_id}")
+        self._tab_windows.pop(tab_id, None)
+        self._tab_sessions.pop(tab_id, None)

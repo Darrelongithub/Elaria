@@ -349,6 +349,16 @@ class ScopedTabTransport:
                     "tab_id": b["tab_id"],
                     "origin": b["origin"],
                     "conversation_key": b["conversation_key"],
+                    # Durable identity (tab_id alone is only a lookup
+                    # hint): coordinators revalidate these against the
+                    # trusted binding when present. Window/profile are
+                    # surfaced as None while no host can establish them
+                    # (Browser MCP tab descriptors carry no window id);
+                    # the keys keep the row schema forward-compatible.
+                    "binding_id": b.get("binding_id"),
+                    "page_instance_id": b.get("page_instance_id"),
+                    "window_id": b.get("window_id"),
+                    "profile_id": b.get("profile_id"),
                 }
                 for b in owned
             ],
@@ -394,8 +404,61 @@ class ScopedTabTransport:
             raise HostError("tab_management_unavailable")
         return fn
 
-    def list_tabs(self):
+    def list_tabs(self, session_id: str | None = None):
+        """Content-free enumeration of accessible tabs (no message
+        content; discovery never designates). With a session_id, a
+        stopped session refuses; O's coordinator treats any refusal
+        as clean unavailability and keeps its session untouched."""
+        if session_id is not None:
+            if type(session_id) is not str or not session_id:
+                raise HostError("invalid_session")
+            if session_id in self._load()["stopped"]:
+                raise HostError("session_stopped")
         return self._tab_capability("list_tabs")()
+
+    def discover_tabs(self, session_id: str | None = None):
+        return self.list_tabs(session_id)
+
+    def release_binding(self, binding: TabBinding) -> None:
+        """Drop one binding from transport state (tab itself stays
+        open). Owner-explicit participant removal only: the binding
+        must match the trusted stored binding exactly."""
+        self._release_stored(binding)
+
+    def close_tab(self, binding: TabBinding) -> None:
+        """Close the binding's tab via the host (engine-enforced:
+        only session-opened tabs close), then drop the binding.
+        Capability or host refusal leaves transport state untouched."""
+        close = self._tab_capability("close_tab")
+        tab_id = getattr(binding, "tab_id", None)
+        if type(tab_id) is not int or tab_id < 0:
+            raise HostError("invalid_binding")
+        close(tab_id)
+        self._release_stored(binding)
+
+    def _release_stored(self, binding: TabBinding) -> None:
+        binding_id = getattr(binding, "binding_id", None)
+        if type(binding_id) is not str or not binding_id:
+            raise HostError("invalid_binding")
+        state = self._load()
+        stored = state["bindings"].get(binding_id)
+        if stored is None:
+            raise HostError("binding_unknown")
+        if (
+            stored["tab_id"] != getattr(binding, "tab_id", None)
+            or stored["session_id"] != getattr(binding, "session_id", None)
+            or stored["conversation_key"]
+            != getattr(binding, "conversation_key", None)
+        ):
+            raise HostError("binding_mismatch")
+        del state["bindings"][binding_id]
+        self._audit(
+            state,
+            "release_binding",
+            session_id=stored["session_id"],
+            tab_id=stored["tab_id"],
+        )
+        self._save(state)
 
     def list_browsers(self):
         return self._tab_capability("list_browsers")()

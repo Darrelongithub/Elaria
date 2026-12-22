@@ -457,5 +457,9 @@ class TabManagingHost(Protocol):
     def select_tab(self, tab_id: int) -> None:
         ...
 
+    def close_tab(self, tab_id: int) -> None:
+        """Close a session-opened tab; hosts may refuse others."""
+        ...
+
     def designate_window(self, window_id: int | None) -> None:
         ...
