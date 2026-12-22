@@ -156,7 +156,30 @@ defaults to True, evidence via kwarg or the per-binding registry —
 set it ONLY after observing the receiving AI actually wait for
 later portions. O's coordinator passes no kwargs, so pilot setup
 registers evidence per destination binding; without it, O's
-long-message relays pause with zero sends. Any uncertainty
+long-message relays pause with zero sends.
+
+Evidence contract with O's coordinator (exact): the transport
+exposes `long_message_evidence(binding)` — a read-only
+per-destination query returning that binding's registered
+capacity/continuation evidence (fail-closed when absent,
+fingerprint-mismatched, expired, or session-stopped) — plus the
+aggregate attributes O reads pre-send: `single_draft_max_chars`
+(unset + no live evidence = 2000; invalid override = 0; otherwise
+the minimum live registered capacity) and `continuation_verified`
+(literal `True` only; unset + no live evidence = `False`). Both
+derive from the live per-binding registry; `send()` re-checks
+evidence for the actual destination binding, so another
+destination's evidence can never mint a send here.
+
+Scan honesty: a post-send readback scan is tainted
+(incomplete ⇒ UNCERTAIN, never CONFIRMED) by ANY uninspectable
+relevant row — a truncated own-side/unknown-side row, or a
+hash-matching row with unknown speaker, unstable identity
+(e.g. `messageId=None`), unknown/streaming completion, or
+unverified metadata. Only a fully verified own-side row
+(identity-stable, complete, metadata-verified) counts as the
+candidate; a verified assistant row with identical text is the
+only dismissable duplicate. Any uncertainty
 mid-batch (lost ack, ambiguous readback, STOP, navigation) lands
 the attempt UNCERTAIN, stops the session, and is never retried;
 reconciliation is read-only.

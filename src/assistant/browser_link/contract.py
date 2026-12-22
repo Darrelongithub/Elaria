@@ -301,6 +301,18 @@ class BrowserHost(Protocol):
     the extension popup on the active tab, before any binding can
     exist, and is never forwarded over the native port. The daemon
     therefore cannot trigger a survey of an unattended tab.
+
+    Long-message evidence contract with O's coordinator (exact):
+    ``ScopedTabTransport.long_message_evidence(binding)`` is the
+    per-destination query — registered pilot evidence for that one
+    binding or fail-closed defaults (absent/mismatched/expired/
+    stopped). The aggregate attributes ``single_draft_max_chars``
+    (absent-evidence default PORTION_CHARS=2000; invalid override
+    0) and ``continuation_verified`` (literal True only) are what
+    O's coordinator reads pre-send; both derive from the live
+    per-binding registry. Dispatch re-checks evidence for the
+    actual destination binding, and a one-draft receipt requires
+    ``parts_total == 1``.
     """
 
     def probe(self, tab_id: int) -> dict:

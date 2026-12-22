@@ -20,6 +20,7 @@ from .contract import (
     AUDIT_RING,
     MAX_DEADLINE_SECONDS,
     MAX_MESSAGE_CHARS,
+    MAX_TOTAL_CHARS,
     PORTION_CHARS,
     MAX_READ_BATCH,
     READBACK_MAX_UTF16_UNITS,
@@ -84,6 +85,13 @@ class ScopedTabTransport:
         self._host = host
         self._clock = clock or RealClock()
         self._storage = storage or DictStorage()
+        # Transport-level evidence declarations for O's attribute read
+        # (see `single_draft_max_chars` / `continuation_verified`
+        # properties). None/False = unset; per-binding registry
+        # evidence (register_long_message_evidence) is the primary
+        # production source and dispatch re-checks it per destination.
+        self._single_draft_capacity_override: object = None
+        self._continuation_verified_override: object = False
 
     # -- storage ---------------------------------------------------------------
 
@@ -168,6 +176,114 @@ class ScopedTabTransport:
         if entry.get("fingerprint") != self._binding_fingerprint(binding):
             return {}
         return entry
+
+    def _live_evidence_entry(self, state: dict, binding_id: str) -> dict | None:
+        """Registry entry iff its binding is stored, fingerprint-exact,
+        unexpired, and its session is not stopped. Else None."""
+        entry = state.get("long_evidence", {}).get(binding_id)
+        stored = state.get("bindings", {}).get(binding_id)
+        if not isinstance(entry, dict) or not isinstance(stored, dict):
+            return None
+        try:
+            probe_binding = TabBinding(
+                binding_id=binding_id,
+                session_id=stored["session_id"],
+                tab_id=stored["tab_id"],
+                origin=stored["origin"],
+                conversation_key=stored["conversation_key"],
+                page_instance_id=stored["page_instance_id"],
+                expires_at=stored["expires_at"],
+            )
+        except (KeyError, TypeError):
+            return None
+        if entry.get("fingerprint") != self._binding_fingerprint(probe_binding):
+            return None
+        if stored["session_id"] in state.get("stopped", {}):
+            return None
+        if self._clock.now() > stored["expires_at"]:
+            return None
+        return entry
+
+    def long_message_evidence(self, binding: TabBinding) -> dict:
+        """Explicit per-destination evidence query (the O/Z contract).
+
+        Read-only and side-effect free: returns the registered
+        pilot-measured evidence for THIS binding only — never another
+        destination's — or fail-closed defaults when evidence is
+        absent, fingerprint-mismatched, expired, or session-stopped.
+        Dispatch (`send`) re-checks the same registry per destination,
+        so a coordinator-side aggregate can never mint evidence for
+        the wrong tab.
+        """
+        state = self._load()
+        stopped = binding.session_id in state.get("stopped", {})
+        entry = None if stopped else self._live_evidence_entry(state, binding.binding_id)
+        # Fingerprint must also match the PRESENTED binding, not just
+        # the stored one (a forged/extended copy gets nothing).
+        if entry is not None and entry.get("fingerprint") != self._binding_fingerprint(binding):
+            entry = None
+        capacity = entry.get("single_draft_capacity_chars") if entry else None
+        return {
+            "binding_id": binding.binding_id,
+            "single_draft_max_chars": capacity
+            if type(capacity) is int and 1 <= capacity <= MAX_TOTAL_CHARS
+            else None,
+            "continuation_verified": bool(
+                entry is not None and entry.get("continuation_verified") is True
+            ),
+            "expires_at": binding.expires_at,
+            "session_stopped": stopped,
+        }
+
+    @property
+    def single_draft_max_chars(self) -> int:
+        """Aggregate capacity attribute O's coordinator reads.
+
+        Unset override + no live registered evidence -> PORTION_CHARS
+        (2000, O's absent-attribute default). A set-but-invalid
+        override trusts nothing (0). Otherwise the MINIMUM capacity
+        across live per-binding evidence — conservative for either
+        relay direction; dispatch still enforces per-destination.
+        """
+        if self._single_draft_capacity_override is not None:
+            value = self._single_draft_capacity_override
+            if type(value) is int and 1 <= value <= MAX_TOTAL_CHARS:
+                return value
+            return 0
+        state = self._load()
+        caps = []
+        for binding_id in state.get("long_evidence", {}):
+            entry = self._live_evidence_entry(state, binding_id)
+            if entry is not None and type(entry.get("single_draft_capacity_chars")) is int:
+                caps.append(entry["single_draft_capacity_chars"])
+        return min(caps) if caps else PORTION_CHARS
+
+    @single_draft_max_chars.setter
+    def single_draft_max_chars(self, value) -> None:
+        self._single_draft_capacity_override = value
+
+    @property
+    def continuation_verified(self) -> bool:
+        """Aggregate continuation attribute O reads (literal True only).
+
+        True iff explicitly declared on this transport OR any live
+        per-binding evidence verifies continuation. Dispatch always
+        re-checks verified continuation for the actual destination
+        binding, so this aggregate can only open O's pre-send gate —
+        never mint evidence for the wrong tab.
+        """
+        if self._continuation_verified_override is True:
+            return True
+        state = self._load()
+        for binding_id in state.get("long_evidence", {}):
+            entry = self._live_evidence_entry(state, binding_id)
+            if entry is not None and entry.get("continuation_verified") is True:
+                return True
+        return False
+
+    @continuation_verified.setter
+    def continuation_verified(self, value) -> None:
+        self._continuation_verified_override = value
 
     def _save(self, state: dict) -> None:
         # Monotonic stop latch: a stale snapshot must never drop a stop.
@@ -578,17 +694,40 @@ class ScopedTabTransport:
             if not outcome.ok:
                 return found, False, outcome.reason
             for row in outcome.messages:
-                # Truncated rows are never confirmation evidence: their
-                # visible text is a prefix/clipped shape, and a hash
-                # match against clipped text proves nothing.
-                if row["truncated"]:
+                # Uninspectable relevant rows TAINT the whole scan
+                # (incomplete, never skipped): a truncated own-side or
+                # unknown-side row might BE the dispatch or a duplicate
+                # of it — clipped text can neither confirm nor clear.
+                own_side = row["relay_echo"] or row["speaker"] in ("owner", "user")
+                unknown_side = row["speaker"] is None and not row["relay_echo"]
+                if row["truncated"] and (own_side or unknown_side):
+                    return found, False, "scan_truncated_row"
+                if _hash(row["text"]) != text_hash:
                     continue
-                # Own-side messages only: our relayed sends and messages
-                # the owner typed by hand in the tab.
-                if (row["relay_echo"] or row["speaker"] in ("owner", "user")) and (
-                    _hash(row["text"]) == text_hash
+                # A hash-matching row must be FULLY inspectable to count
+                # as our candidate or be dismissed as the other side's.
+                # Unknown role, unstable identity, unknown/streaming
+                # completion, or unverified metadata on a matching row
+                # makes the scan incomplete (poll sees it again; at the
+                # deadline the attempt lands UNCERTAIN, never CONFIRMED).
+                verified_assistant = (
+                    row["speaker"] == "assistant"
+                    and row["metadata_verified"]
+                    and row["identity_stable"]
+                    and row["completion_state"] == "complete"
+                    and not row["truncated"]
+                )
+                if verified_assistant:
+                    continue
+                if (
+                    own_side
+                    and row["identity_stable"]
+                    and row["completion_state"] == "complete"
+                    and row["metadata_verified"]
                 ):
                     found.append(row["node_id"])
+                    continue
+                return found, False, "scan_unverified_candidate"
             if not outcome.messages or outcome.next_cursor == cursor:
                 return found, True, "ok"
             cursor = outcome.next_cursor
@@ -702,12 +841,22 @@ class ScopedTabTransport:
         bad_text = validate_text(text)
         if bad_text is not None:
             return SendOutcome(SendState.REFUSED, bad_text, attempt_id)
-        # Stored pilot evidence (registered per binding) fills in when
-        # the caller — e.g. O's coordinator — passes no kwargs.
+        # Evidence resolution for dispatch (per destination binding):
+        # explicit kwarg > per-binding registry > transport-level
+        # declaration attributes (the properties O reads; set only by
+        # pilot setup / reviewed fixtures). The aggregate property
+        # values themselves are NEVER used here — another binding's
+        # evidence cannot mint a send to this destination.
         stored = self._stored_long_evidence(self._load(), binding)
         if capacity is None and type(stored.get("single_draft_capacity_chars")) is int:
             capacity = stored["single_draft_capacity_chars"]
+        if capacity is None and type(self._single_draft_capacity_override) is int and (
+            1 <= self._single_draft_capacity_override <= MAX_TOTAL_CHARS
+        ):
+            capacity = self._single_draft_capacity_override
         if stored.get("continuation_verified") is True:
+            continuation_verified = True
+        if self._continuation_verified_override is True:
             continuation_verified = True
         if capacity is not None and utf16_units(text) > READBACK_MAX_UTF16_UNITS:
             return SendOutcome(

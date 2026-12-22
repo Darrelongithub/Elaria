@@ -88,16 +88,17 @@ class FakePage:
         self.click_count = 0
         self.drop_send = False
         self.truncated_echo = False
+        self.echo_mode = None
         self.composer_value = ""
         self.composer_kind = "textarea"
         self._next = 0
 
-    def seed(self, speaker, text, *, complete_state="complete", truncated=False):
+    def seed(self, speaker, text, *, complete_state="complete", truncated=False, message_id="auto"):
         self._next += 1
         self.messages.append(
             {
                 "nodeId": self._next,
-                "messageId": f"m-{self._next}",
+                "messageId": f"m-{self._next}" if message_id == "auto" else message_id,
                 "speaker": speaker,
                 "text": text,
                 "complete_state": complete_state,
@@ -175,6 +176,12 @@ class FakePage:
         self.click_count += 1
         if self.drop_send and self.truncated_echo:
             self.seed("owner", text, truncated=True)
+        elif self.drop_send and self.echo_mode == "identity_none":
+            self.seed("owner", text, message_id=None)
+        elif self.drop_send and self.echo_mode == "unknown_completion":
+            self.seed("owner", text, complete_state="unknown")
+        elif self.drop_send and self.echo_mode == "unknown_speaker":
+            self.seed(None, text)
         if not self.drop_send:
             self._next += 1
             self.messages.append(
@@ -1034,3 +1041,144 @@ def test_o_relay_registered_capacity_one_click_and_default_blocked():
     assert page_b.click_count == 1
     own = [m["text"] for m in page_b.messages if m["speaker"] == "owner"]
     assert own == [long_text]
+
+
+# ---------------------------------------------- review round 2: scan honesty + O evidence
+
+
+def _send_echo_case(mode):
+    _clock, host, page, transport = make_world()
+    page.drop_send = True
+    page.echo_mode = mode
+    binding = designate(transport)
+    out = transport.send(
+        binding, "uninspectable candidate target", attempt_id=f"echo-{mode}",
+        deadline_seconds=1,
+    )
+    assert out.state is SendState.UNCERTAIN, (mode, out)
+    assert page.click_count == 1
+    again = transport.send(
+        binding, "uninspectable candidate target", attempt_id=f"echo-{mode}",
+        deadline_seconds=1,
+    )
+    assert again.state is SendState.REFUSED  # post-click: never retried
+    assert page.click_count == 1
+
+
+def test_scan_matching_identity_none_never_confirms():
+    _send_echo_case("identity_none")
+
+
+def test_scan_matching_unknown_completion_never_confirms():
+    _send_echo_case("unknown_completion")
+
+
+def test_scan_matching_unknown_speaker_never_confirms():
+    _send_echo_case("unknown_speaker")
+
+
+def test_scan_good_candidate_plus_truncated_duplicate_never_confirms():
+    _clock, host, page, transport = make_world()
+    binding = designate(transport)
+    text = "good plus truncated twin"
+
+    def seed_twin():
+        page.seed("owner", text, truncated=True)
+
+    host.on_compose = seed_twin
+    out = transport.send(binding, text, attempt_id="twin-1", deadline_seconds=1)
+    assert out.state is SendState.UNCERTAIN, out
+    assert page.click_count == 1
+
+
+def test_scan_verified_assistant_duplicate_still_confirms_once():
+    _clock, host, page, transport = make_world()
+    binding = designate(transport)
+    text = "inspectable assistant identical text"
+
+    def seed_assistant_copy():
+        page.seed("assistant", text)
+
+    host.on_compose = seed_assistant_copy
+    out = transport.send(binding, text, attempt_id="assist-1", deadline_seconds=2)
+    assert out.state is SendState.CONFIRMED, out
+    assert page.click_count == 1
+
+
+def test_evidence_query_per_destination_and_aggregate_attributes():
+    clock, host, page, transport = make_world()
+    page_b = FakePage(conversation="conv-b")
+    host.pages[202] = page_b
+    bind_a = designate(transport, tab_id=101, session="s1", key="conv-main")
+    bind_b = designate(transport, tab_id=202, session="s1", key="conv-b")
+
+    # Fresh transport: O aggregate defaults, per-binding query empty.
+    assert transport.continuation_verified is not True
+    assert transport.single_draft_max_chars == 2000
+    q = transport.long_message_evidence(bind_b)
+    assert q["single_draft_max_chars"] is None
+    assert q["continuation_verified"] is False
+
+    reg = transport.register_long_message_evidence(
+        bind_b, single_draft_capacity_chars=8000, continuation_verified=True
+    )
+    assert reg["ok"] is True
+    # Aggregate reflects live registered evidence...
+    assert transport.single_draft_max_chars == 8000
+    assert transport.continuation_verified is True
+    # ...but the query is per-destination: source binding has none.
+    qa = transport.long_message_evidence(bind_a)
+    assert qa["single_draft_max_chars"] is None
+    assert qa["continuation_verified"] is False
+    qb = transport.long_message_evidence(bind_b)
+    assert qb["single_draft_max_chars"] == 8000
+    assert qb["continuation_verified"] is True
+
+    # Stop kills evidence everywhere (query + aggregates fail closed).
+    transport.stop("s1")
+    assert transport.continuation_verified is not True
+    assert transport.single_draft_max_chars == 2000
+    assert transport.long_message_evidence(bind_b)["session_stopped"] is True
+    assert transport.long_message_evidence(bind_b)["single_draft_max_chars"] is None
+
+
+def test_evidence_expires_with_binding():
+    clock, _host, _page, transport = make_world()
+    binding = designate(transport, ttl=10)
+    assert transport.register_long_message_evidence(
+        binding, single_draft_capacity_chars=8000, continuation_verified=True
+    )["ok"] is True
+    assert transport.single_draft_max_chars == 8000
+    clock.sleep(11)  # past expiry (FakeClock.now used by transport)
+    assert transport.single_draft_max_chars == 2000
+    assert transport.continuation_verified is not True
+    q = transport.long_message_evidence(binding)
+    assert q["single_draft_max_chars"] is None
+    assert q["continuation_verified"] is False
+
+
+def test_transport_level_evidence_attributes_dispatch():
+    # O-coordinator wiring style: declared transport attributes are
+    # honored at dispatch when no per-binding registry entry exists.
+    _clock, _host, page, transport = make_world()
+    binding = designate(transport)
+    transport.continuation_verified = True
+    out = transport.send(
+        binding, "y" * 3000, attempt_id="attr-portions", portion_consent=True
+    )
+    assert out.state is SendState.CONFIRMED, out
+    assert out.parts_total == 2
+    assert page.click_count == 2
+
+    _c2, _h2, page2, transport2 = make_world()
+    binding2 = designate(transport2)
+    transport2.single_draft_max_chars = 8000
+    assert transport2.single_draft_max_chars == 8000
+    out2 = transport2.send(binding2, "z" * 4500, attempt_id="attr-single")
+    assert out2.state is SendState.CONFIRMED, out2
+    assert out2.parts_total == 1
+    assert page2.click_count == 1
+
+    # Invalid declared capacity trusts nothing at the aggregate read.
+    transport2.single_draft_max_chars = "8000"
+    assert transport2.single_draft_max_chars == 0

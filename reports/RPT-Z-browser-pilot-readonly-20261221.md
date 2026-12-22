@@ -197,3 +197,50 @@ local shim (no pytest in sandbox): survey 32 passed, link 32
 O coordinator 48, O orchestrator 33/1 — the single failure is the
 intended-break O test in item 3 (expected `processed`, now paused
 fail-closed with zero sends). Real pytest re-run still requested.
+
+## 7. Addendum — final review round (PR #230, second owner review)
+
+Two blockers addressed; no live survey/sends, extension still not
+activated, nothing has run against real Arena/Chrome/an account.
+
+1. **Single explicit O/Z evidence contract.** The transport now
+   exposes (a) `long_message_evidence(binding)` — a read-only,
+   per-destination query returning that binding's registered
+   pilot evidence (capacity / continuation_verified / expiry /
+   session_stopped), fail-closed when absent, fingerprint-
+   mismatched, expired, or stopped, with the fingerprint checked
+   against both the stored and the presented binding; and (b) the
+   aggregate attributes O's coordinator reads pre-send —
+   `single_draft_max_chars` (unset + no live evidence = 2000,
+   matching O's absent-attribute default; set-but-invalid = 0,
+   trust nothing; otherwise the minimum live registered capacity)
+   and `continuation_verified` (literal `True` only) — both
+   derived from the live per-binding registry (expiry- and
+   stop-aware) with optional transport-level declarations honored
+   at dispatch. Dispatch re-checks evidence for the actual
+   destination binding, so the aggregate can never mint evidence
+   for the wrong tab; one-draft receipts still require
+   `parts_total == 1`. Contract documented in `contract.py`
+   (`ScopedTabTransport` docstring) and the extension README.
+2. **Readback scan taints instead of skipping.** `_scan_candidates`
+   no longer drops truncated rows silently and treats the scan as
+   complete. A truncated own-side/unknown-side row taints the scan
+   (`scan_truncated_row`); a hash-matching row that is not a fully
+   verified own-side candidate (identity-stable, completion
+   `complete`, metadata-verified) and not a fully verified
+   assistant duplicate taints it too (`scan_unverified_candidate`)
+   — covering `messageId=None`, `complete_state="unknown"`,
+   streaming, unknown speaker, and unverified metadata. Tainted
+   scans poll to the deadline and land UNCERTAIN (never retried
+   after the click); page-cap exhaustion was already incomplete.
+
+Verification (local, fakes only): Z suites 40 survey + 32 link +
+69 transport passed / 1 skipped; Node harness 26/26. Combined
+tree (O branch `origin/arena/22413494-elaria` + this branch's
+transport/contract/__init__/pilot/survey/extension overlaid):
+O coordinator 48, orchestrator 35, judgment 46, injection/typing/
+uinput/mouse green — including the combined long-message tests
+that failed in the reviewer's run (`..._registered_capacity...`,
+`..._with_owner_continuation`, `..._without_verified_continuation`)
+— plus Z suites green (one shim-only log-handler ordering artifact
+in a uinput test that passes in isolation; real pytest requested).
