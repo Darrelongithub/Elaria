@@ -593,7 +593,16 @@ def test_doctor_reports_phase8_surfaces(config):
 
 class FakeVoiceClient:
     """Stands in for GeminiClient's native-audio path. PCM is a real shape,
-    so the WAV writer, cache keys and routing are all genuinely exercised."""
+    so the WAV writer, cache keys and routing are all genuinely exercised.
+
+    FIX-HW9: a real render returns the Live model's own output transcription
+    with its PCM, and the speech service's fidelity gate refuses any render
+    without one. This fake therefore echoes the requested text back as its
+    ``transcription`` (exactly like the updated fakes in
+    ``test_voice_bughunt``/``test_stream_tts``), so these routing/cache tests
+    exercise the verified path instead of tripping the gate for a stale shape.
+    The gate itself is pinned by ``test_a_hw9_speech_fidelity`` — nothing here
+    loosens it."""
 
     def __init__(self, *, can=True, fail=None, rate=24000, mode="live"):
         self.mode = mode
@@ -607,7 +616,7 @@ class FakeVoiceClient:
         return self._can
 
     def voice_request(self, text, *, voice=None):
-        return {"model": "gemini-2.5-flash-preview-tts", "voice_name": voice or "Flare",
+        return {"model": "gemini-3.8-live", "voice_name": voice or "Flare",
                 "response_modalities": ["AUDIO"], "text": text}
 
     def generate_voice(self, text, *, voice=None, correlation_id="-"):
@@ -615,7 +624,8 @@ class FakeVoiceClient:
         if self._fail:
             raise RuntimeError(self._fail)
         return {"pcm": self.pcm, "sample_rate": self.rate, "voice_name": "Flare",
-                "usage": {"tokens_in": 9, "tokens_out": 40}}
+                "usage": {"tokens_in": 9, "tokens_out": 40},
+                "transcription": text, "transcription_finished": True}
 
 
 def _voice_config(tmp_path):
