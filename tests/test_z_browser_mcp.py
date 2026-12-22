@@ -16,6 +16,8 @@ import base64
 import hashlib
 import json
 import re
+import threading
+import time
 
 import pytest
 
@@ -30,6 +32,7 @@ from assistant.browser_link import (
     SendState,
 )
 from assistant.browser_link.browser_mcp_host import _quote
+from assistant.browser_link.contract import DictStorage
 from assistant.browser_link.mcp_client import McpClient
 
 ARENA = "https://arena.example"
@@ -1259,3 +1262,122 @@ def test_transport_list_tabs_signature_takes_session():
         and p.name != "self"
     ]
     assert [p.name for p in required] == ["session_id"]
+
+
+# ------------------------------------------- stop-latch race regressions (manager round)
+
+
+class _PausingStorage(DictStorage):
+    """Pauses the first armed get('state') until released: simulates
+    a worker held inside `_save` after reading its snapshot."""
+
+    def __init__(self):
+        super().__init__()
+        self.pause_armed = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def get(self, key):
+        value = super().get(key)
+        if self.pause_armed and key == "state":
+            self.pause_armed = False
+            self.entered.set()
+            self.release.wait(10)
+        return value
+
+
+def _race_ledger(attempt_id, state):
+    return {
+        "attempt_id": attempt_id,
+        "session_id": "s1",
+        "binding_id": "bind-1",
+        "text_hash": "0" * 64,
+        "state": state,
+        "reason": "test",
+        "node_id": None,
+        "pre_cursor": 0,
+        "page_instance_id": "page-1",
+        "external_own_at_dispatch": 0,
+        "dispatch_evidence": "dispatching",
+    }
+
+
+def _race_batch(attempt_id, state, parts_confirmed=0):
+    return {
+        "attempt_id": attempt_id,
+        "session_id": "s1",
+        "binding_id": "bind-1",
+        "text_hash": "0" * 64,
+        "state": state,
+        "parts_total": 1,
+        "parts_confirmed": parts_confirmed,
+        "part_attempt_ids": [attempt_id],
+    }
+
+
+def test_browser_mcp_stop_latch_survives_blocked_stale_save():
+    server = FakeBrowserMcpServer()
+    host = BrowserMcpHost(server)
+    page = FakeMcpPage()
+    tab_id = server.add_tab(page)
+    storage = _PausingStorage()
+    transport = ScopedTabTransport(host, clock=FakeClock(), storage=storage)
+    designate(transport, tab_id)
+    assert transport.status("s1")["state"] == "ARMED"
+    stale = transport._load()
+    transport._audit(stale, "worker", session_id="s1")
+    storage.pause_armed = True
+    worker = threading.Thread(
+        target=transport._save, args=(stale,), daemon=True)
+    worker.start()
+    assert storage.entered.wait(5)  # worker held inside _save's read
+    stopper = threading.Thread(target=transport.stop, args=("s1",), daemon=True)
+    stopper.start()
+    time.sleep(0.1)
+    # Local latch is visible immediately, before the durable write:
+    assert transport.status("s1")["state"] == "STOPPED"
+    storage.release.set()
+    worker.join(5)
+    stopper.join(5)
+    assert not worker.is_alive() and not stopper.is_alive()
+    state = transport._load()
+    assert state["stopped"]["s1"] == "owner_stop"
+    assert transport.status("s1")["state"] == "STOPPED"  # never ARMED again
+    events = [row["event"] for row in state["audit"]]
+    assert "worker" in events and "stop" in events
+
+
+def test_browser_mcp_concurrent_ledger_batch_merges_preserve_durable():
+    transport = ScopedTabTransport(
+        BrowserMcpHost(FakeBrowserMcpServer()), clock=FakeClock(),
+        storage=DictStorage())
+    snap_a = transport._load()
+    snap_b = transport._load()
+    snap_a["ledger"]["a1"] = _race_ledger("a1", "dispatched")
+    snap_a["batches"]["b1"] = _race_batch("b1", "active")
+    transport._audit(snap_a, "evt_a", session_id="s1")
+    snap_b["ledger"]["a2"] = _race_ledger("a2", "uncertain")
+    snap_b["batches"]["b2"] = _race_batch("b2", "uncertain")
+    transport._audit(snap_b, "evt_b", session_id="s1")
+    transport._save(snap_b)
+    transport._save(snap_a)  # stale snapshot: must not lose B's rows
+    state = transport._load()
+    assert state["ledger"]["a1"]["state"] == "dispatched"
+    assert state["ledger"]["a2"]["state"] == "uncertain"
+    assert state["batches"]["b1"]["state"] == "active"
+    assert state["batches"]["b2"]["state"] == "uncertain"
+    events = [row["event"] for row in state["audit"]]
+    assert "evt_a" in events and "evt_b" in events
+    stale = transport._load()
+    durable = transport._load()
+    durable["ledger"]["a1"] = _race_ledger("a1", "uncertain")
+    durable["ledger"]["a1"]["reason"] = "readback_timeout"
+    durable["batches"]["b1"] = _race_batch("b1", "uncertain")
+    transport._save(durable)
+    stale["ledger"]["a1"] = _race_ledger("a1", "dispatched")
+    stale["batches"]["b1"] = _race_batch("b1", "active")
+    transport._save(stale)
+    state = transport._load()
+    assert state["ledger"]["a1"]["state"] == "uncertain"
+    assert state["ledger"]["a1"]["reason"] == "readback_timeout"
+    assert state["batches"]["b1"]["state"] == "uncertain"

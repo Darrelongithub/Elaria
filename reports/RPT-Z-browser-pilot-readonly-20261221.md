@@ -832,3 +832,84 @@ Z): 462 passed / 0 failed / 1 skipped incl. new
 `test_o_multiroute`; Node ALL PASS (26); wiring↔orchestrator
 pair order-clean. Real-pytest re-run at merged main + this head
 requested. No live sends; nothing activated/deployed.
+
+## 16. Addendum — atomic stop latch, nonblocking stop, multipart arm pass-through
+
+Manager reviews of `69405bc` (real-pytest 856–880 passed) found:
+(1) `ScopedTabTransport._save` read/merge/write was not atomic —
+a worker paused inside `_save` after reading its snapshot let a
+concurrent `stop()` land, then overwrote it back to ARMED;
+(2) daemon `_stop_relay_entry` called coordinator/transport stop
+synchronously on the event loop (fallback `DaemonChannel` stop
+waits on the in-flight request's lock); (3) C's owner-arm
+`allow_multipart` was never passed by the daemon, and O stops +
+advances the cursor on `judge_deferred`, so deferred/resume was
+unreachable end-to-end. Fixes (Z paths only):
+
+- **Serialized diff-merge save.** `_save` now runs the whole
+  read/merge/write under an `RLock` and applies only the
+  candidate's diff against its load-time base snapshot onto the
+  current stored state: stops are monotonic across current +
+  candidate-added + locally-latched; bindings/batches/ledger/
+  long-evidence merge per key (deletions only against untouched
+  base values); ledger/batch conflicts resolve by durable
+  evidence rank (confirmed/uncertain receipts are never
+  downgraded by stale dispatched/active snapshots); audit rows
+  appended on a snapshot append to the current audit. The local
+  latch is re-checked after the write, still under the lock, so
+  a stop landing while storage is paused mid-write is persisted
+  before any later save can win.
+- **Immediate local latch.** `ScopedTabTransport.latch_stop()`
+  engages an in-memory, lock-guarded stop set in O(1); `_load`
+  unions it into every snapshot and `stop()`/`_stop_locked`/
+  host-event adoption latch it before any durable write or host
+  notification. Status shows STOPPED at once even while the
+  durable write/host sync is still blocked.
+- **Daemon stop is latch-first, notify off-loop.** `_stop_relay_
+  entry` now: sets entry state/stop event and calls transport
+  `latch_stop` inline (nonblocking); runs coordinator stop +
+  durable transport stop in `asyncio.to_thread` awaited with a
+  bounded wait (`latch_error` recorded on timeout; the thread
+  finishes against engaged latches); then cancels/drains the
+  loop as before. Event loop never blocks on a channel lock.
+- **`allow_multipart` arm pass-through.** `_arm_judged_relay_
+  policy` validates the literal bool and forwards it to
+  `owner_judgment_policy` when the judge build supports it
+  (signature-checked; an owner multipart request against an
+  older judge refuses honestly instead of leaking the kwarg
+  into `RelayPolicy`). Status exposes `allow_multipart`.
+- **Deferred-aware loop.** A `judge_deferred` tick is
+  nonterminal only while the coordinator reports itself still
+  active (same message re-presented later; judge resumes its
+  remembered parts) — recorded as `last_deferred`. If the
+  coordinator already stopped/advanced past the message, the
+  loop fails closed as paused and never re-polls blindly.
+
+**Still required from O/C (not Z-owned, not claimed here):**
+O's coordinator must preserve the `judge_deferred` reason,
+not advance the source cursor for that row, and not stop the
+session, returning a nonterminal tick — only then does the
+daemon loop's resumable path engage with the real coordinator.
+C's part-progress cache should bind the owner-instruction
+digest (its key today is session/text/source/destination), so
+no verdict can be reused under changed instructions. Window
+identity remains unavailable on Browser MCP (honest unknown).
+
+Regressions: blocked-`_save` stop race and concurrent
+ledger/batch merges with durable-receipt protection on BOTH
+hosts (fallback + Browser MCP actual transport); stop during
+dispatch remains covered (fallback uncertain + real gated
+click); daemon stop under a blocking coordinator stop asserts
+immediate latch + off-loop completion; allow_multipart
+forwarding/validation/legacy refusal; deferred resumable vs
+fail-closed loop behavior.
+
+Verification: standalone Z 235 passed / 0 failed / 1 skipped.
+Combined isolated tree (merged main O + C `45dee9d` + this Z):
+471 passed / 0 failed / 1 skipped across O coordinator/
+orchestrator/judgment/multiroute/injection/typing + Z suites;
+Node ALL PASS (26). C's own suite under the local shim: 133
+passed; its 18 provider-boundary tests need a real `httpx`
+(absent in this sandbox) — environment limitation, unchanged
+by this diff. Real-pytest re-run at merged main + C `45dee9d`
++ this head requested. No live sends; nothing activated.

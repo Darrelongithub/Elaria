@@ -13,6 +13,8 @@ the host seam's probe/read/compose operations in the designated tab.
 
 from __future__ import annotations
 
+import copy
+import threading
 import uuid
 from dataclasses import asdict, dataclass, replace
 
@@ -53,6 +55,23 @@ from .contract import (
 )
 
 
+class _StateSnapshot(dict):
+    """A loaded transport state plus its provenance for `_save`.
+
+    `_base` is the stored state as loaded (before any local latch
+    union); `_pending_audit_rows` are the rows appended via `_audit`
+    on this snapshot. `_save` diffs the candidate against `_base`
+    and applies only those changes onto the *current* stored state
+    under a lock, so a stale worker can neither resurrect a stop it
+    pre-dates nor overwrite a concurrent durable ledger/batch row.
+    The attributes are not dict items, so JSON storage never sees
+    them.
+    """
+
+    _base: dict
+    _pending_audit_rows: list
+
+
 @dataclass
 class _Attempt:
     attempt_id: str
@@ -86,6 +105,16 @@ class ScopedTabTransport:
         self._host = host
         self._clock = clock or RealClock()
         self._storage = storage or DictStorage()
+        # Serializes storage read/merge/write in `_save` (short
+        # critical sections only — never held across host calls).
+        # `_local_stopped` is the immediate, nonblocking latch: it is
+        # unioned into every load/merge, so a stop is visible to all
+        # threads at once even before its durable write/host
+        # notification completes (which may block, e.g. a fallback
+        # channel waiting on an in-flight request).
+        self._state_lock = threading.RLock()
+        self._local_stop_lock = threading.Lock()
+        self._local_stopped: dict[str, str] = {}
         # NOTE: there are deliberately NO transport-level evidence
         # overrides. Long-message evidence exists only per registered
         # destination binding (register_long_message_evidence registry)
@@ -96,18 +125,44 @@ class ScopedTabTransport:
 
     # -- storage ---------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_state(raw) -> dict:
+        state = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+        for key in ("bindings", "batches", "stopped", "ledger", "long_evidence"):
+            if not isinstance(state.get(key), dict):
+                state[key] = {}
+        if not isinstance(state.get("audit"), list):
+            state["audit"] = []
+        return state
+
+    def _local_stopped_snapshot(self) -> dict:
+        with self._local_stop_lock:
+            return dict(self._local_stopped)
+
+    def latch_stop(self, session_id: str, reason: str = "owner_stop") -> bool:
+        """Engage the in-memory stop latch immediately (nonblocking).
+
+        Returns True if this call newly latched the session. The
+        latch is unioned into every `_load`/`_save`, so concurrent
+        workers fail closed at their next gate even while the
+        durable write or the host notification is still in flight.
+        """
+        check_reason(reason)
+        if type(session_id) is not str or not session_id:
+            return False
+        with self._local_stop_lock:
+            if session_id in self._local_stopped:
+                return False
+            self._local_stopped[session_id] = reason
+            return True
+
     def _load(self) -> dict:
-        state = self._storage.get("state")
-        if state is None:
-            state = {
-                "bindings": {},
-                "batches": {},
-                "stopped": {},
-                "ledger": {},
-                "audit": [],
-            }
-        state.setdefault("batches", {})
-        state.setdefault("long_evidence", {})
+        state = _StateSnapshot(
+            self._normalize_state(self._storage.get("state")))
+        state._base = copy.deepcopy(dict(state))
+        state._pending_audit_rows = []
+        for session_id, reason in self._local_stopped_snapshot().items():
+            state["stopped"].setdefault(session_id, reason)
         return state
 
     @staticmethod
@@ -297,20 +352,184 @@ class ScopedTabTransport:
                 return True
         return False
 
+    @staticmethod
+    def _choose_ledger_entry(current: dict, candidate: dict,
+                             base: dict | None) -> dict:
+        """Conflict rule for one attempt both sides changed: a
+        durable receipt (confirmed/uncertain) is never overwritten
+        by weaker evidence (dispatched/refused); stronger candidate
+        evidence wins; equal ranks merge field-wise from base."""
+        ranks = {"dispatched": 0, "refused": 1, "uncertain": 2, "confirmed": 3}
+        cur_rank = ranks.get(current.get("state"), 0)
+        cand_rank = ranks.get(candidate.get("state"), 0)
+        if cand_rank > cur_rank:
+            return copy.deepcopy(candidate)
+        if cur_rank > cand_rank:
+            return copy.deepcopy(current)
+        merged = copy.deepcopy(current)
+        if isinstance(base, dict):
+            for field_name, value in candidate.items():
+                if (base.get(field_name) != value
+                        and current.get(field_name) == base.get(field_name)):
+                    merged[field_name] = copy.deepcopy(value)
+        evidence = {"": 0, "dispatching": 0, "clicked": 1, "ack_lost": 2,
+                    "clicked_stopped_during_flight": 3}
+        if (evidence.get(candidate.get("dispatch_evidence"), 0)
+                > evidence.get(current.get("dispatch_evidence"), 0)):
+            merged["dispatch_evidence"] = candidate.get("dispatch_evidence")
+        return merged
+
+    @staticmethod
+    def _choose_batch(batch_current: dict, batch_candidate: dict) -> dict:
+        """Conflict rule for one batch both sides changed: terminal
+        receipts (confirmed/uncertain) outrank active work; equal
+        ranks keep the current row with max confirmed progress."""
+        ranks = {"active": 0, "refused": 1, "stopped": 2,
+                 "uncertain": 3, "confirmed": 4}
+        cur_rank = ranks.get(batch_current.get("state"), 0)
+        cand_rank = ranks.get(batch_candidate.get("state"), 0)
+        if cand_rank > cur_rank:
+            return copy.deepcopy(batch_candidate)
+        if cand_rank < cur_rank:
+            return copy.deepcopy(batch_current)
+        merged = copy.deepcopy(batch_current)
+        cand_parts = batch_candidate.get("parts_confirmed")
+        cur_parts = batch_current.get("parts_confirmed")
+        if type(cand_parts) is int and type(cur_parts) is int:
+            merged["parts_confirmed"] = max(cur_parts, cand_parts)
+        return merged
+
+    def _merge_mapping(self, current: dict, base: dict, candidate: dict,
+                       *, kind: str | None = None,
+                       allow_deletions: bool = True) -> dict:
+        """Apply candidate-vs-base changes onto the current mapping.
+
+        Keys the candidate did not touch keep their current
+        (possibly concurrently-updated) values; keys both sides
+        changed resolve via the durable-evidence choosers; keys
+        the candidate deleted are removed only if the current
+        value is still the untouched base value.
+        """
+        merged = copy.deepcopy(current)
+        for key, base_value in base.items():
+            if (allow_deletions and key not in candidate
+                    and key in merged and merged[key] == base_value):
+                del merged[key]
+        missing = object()
+        for key, cand_value in candidate.items():
+            if key in base and base[key] == cand_value:
+                continue  # untouched by candidate: current wins
+            if key not in merged:
+                merged[key] = copy.deepcopy(cand_value)
+                continue
+            cur_value = merged[key]
+            if cur_value == cand_value or cur_value == base.get(key, missing):
+                merged[key] = copy.deepcopy(cand_value)
+                continue
+            if kind == "ledger" and isinstance(cur_value, dict) \
+                    and isinstance(cand_value, dict):
+                merged[key] = self._choose_ledger_entry(
+                    cur_value, cand_value, base.get(key)
+                    if isinstance(base.get(key), dict) else None)
+            elif kind == "batch" and isinstance(cur_value, dict) \
+                    and isinstance(cand_value, dict):
+                merged[key] = self._choose_batch(cur_value, cand_value)
+            # else: concurrent authoritative value preserved
+        return merged
+
+    @staticmethod
+    def _appended_audit_rows(base_audit: list, candidate_audit: list) -> list:
+        """Rows appended to base to produce candidate (ring-trimmed)."""
+        if candidate_audit == base_audit:
+            return []
+        for count in range(len(candidate_audit) + 1):
+            appended = candidate_audit[len(candidate_audit) - count:] if count else []
+            if (base_audit + appended)[-AUDIT_RING:] == candidate_audit:
+                return list(appended)
+        return []
+
     def _save(self, state: dict) -> None:
-        # Monotonic stop latch: a stale snapshot must never drop a stop.
-        current = self._storage.get("state")
-        if current:
-            merged = dict(current.get("stopped", {}))
-            for key, value in state.get("stopped", {}).items():
-                merged.setdefault(key, value)
-            state = {**state, "stopped": merged}
-        self._storage.set("state", state)
+        """Atomically merge this snapshot's changes into stored state.
+
+        The whole read/merge/write runs under `_state_lock`, and only
+        the candidate's diff against its load-time base is applied
+        onto the current stored state:
+
+        * stops are monotonic — current, candidate-added, and
+          locally-latched stops all survive (a stale save can never
+          resurrect a session a concurrent stop just latched,
+          even if the latch landed while the storage write was
+          paused mid-flight: the local latch is re-checked after
+          the write, still under the lock);
+        * bindings/batches/ledger/long-evidence merge per key with
+          durable receipts never downgraded by stale evidence;
+        * audit rows appended on this snapshot are appended to the
+          current audit (no concurrent row is lost or duplicated).
+        """
+        if not isinstance(state, dict):
+            raise TypeError("transport state must be a dict")
+        snapshot = state if isinstance(state, _StateSnapshot) else None
+        candidate = self._normalize_state(dict(state))
+        tracked_base = getattr(snapshot, "_base", None) if snapshot else None
+        base = (self._normalize_state(tracked_base)
+                if isinstance(tracked_base, dict) else None)
+        pending_audit = (
+            [copy.deepcopy(row)
+             for row in (getattr(snapshot, "_pending_audit_rows", None) or [])]
+            if snapshot is not None else None)
+        allow_deletions = base is not None
+        with self._state_lock:
+            while True:
+                current = self._normalize_state(self._storage.get("state"))
+                effective_base = current if base is None else base
+                merged = copy.deepcopy(current)
+                stopped = dict(current["stopped"])
+                for session_id, reason in candidate["stopped"].items():
+                    if session_id not in effective_base["stopped"]:
+                        stopped.setdefault(session_id, reason)
+                for session_id, reason in self._local_stopped_snapshot().items():
+                    stopped.setdefault(session_id, reason)
+                merged["stopped"] = stopped
+                merged["bindings"] = self._merge_mapping(
+                    current["bindings"], effective_base["bindings"],
+                    candidate["bindings"], allow_deletions=allow_deletions)
+                merged["batches"] = self._merge_mapping(
+                    current["batches"], effective_base["batches"],
+                    candidate["batches"], kind="batch",
+                    allow_deletions=allow_deletions)
+                merged["ledger"] = self._merge_mapping(
+                    current["ledger"], effective_base["ledger"],
+                    candidate["ledger"], kind="ledger",
+                    allow_deletions=allow_deletions)
+                merged["long_evidence"] = self._merge_mapping(
+                    current["long_evidence"], effective_base["long_evidence"],
+                    candidate["long_evidence"],
+                    allow_deletions=allow_deletions)
+                if pending_audit is None:
+                    pending_audit = self._appended_audit_rows(
+                        effective_base["audit"], candidate["audit"])
+                merged["audit"] = (
+                    current["audit"] + pending_audit)[-AUDIT_RING:]
+                self._storage.set("state", merged)
+                if snapshot is not None:
+                    snapshot._base = copy.deepcopy(merged)
+                    snapshot._pending_audit_rows = []
+                base = merged
+                pending_audit = []
+                # A latch that landed while the write above was in
+                # flight (e.g. paused storage) is persisted before
+                # the lock is released, so no later save can win.
+                local = self._local_stopped_snapshot()
+                if all(sid in merged["stopped"] for sid in local):
+                    break
 
     def _audit(self, state: dict, event: str, **fields) -> None:
         row = {"event": event, "ts": int(self._clock.now())}
         row.update(fields)
         state["audit"] = (state["audit"] + [row])[-AUDIT_RING:]
+        pending = getattr(state, "_pending_audit_rows", None)
+        if isinstance(pending, list):
+            pending.append(copy.deepcopy(row))
 
     def audit_log(self) -> list[dict]:
         return list(self._load()["audit"])
@@ -482,6 +701,10 @@ class ScopedTabTransport:
 
     def stop(self, session_id: str, reason: str = "owner_stop") -> None:
         check_reason(reason)
+        # Local latch first: visible to every thread immediately,
+        # even if the durable write or host notification below
+        # blocks (fallback channel locked by an in-flight request).
+        self.latch_stop(session_id, reason)
         state = self._load()
         state["stopped"][session_id] = reason
         self._audit(state, "stop", session_id=session_id, reason=reason)
@@ -497,6 +720,7 @@ class ScopedTabTransport:
         if session_id not in state["stopped"]:
             state["stopped"][session_id] = reason
             self._audit(state, "stop", session_id=session_id, reason=reason)
+        self.latch_stop(session_id, reason)
 
     # -- binding validation (before EVERY operation) ------------------------------
 
@@ -677,6 +901,7 @@ class ScopedTabTransport:
             ):
                 reason = event.get("reason") or "owner_stop"
                 state["stopped"][session_id] = reason
+                self.latch_stop(session_id, reason)
                 self._audit(state, "stop", session_id=session_id, reason=reason)
                 changed = True
         if changed:

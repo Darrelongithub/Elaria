@@ -1480,6 +1480,13 @@ class Daemon:
         allow_new = params.get("allow_new_routes", False)
         if type(allow_new) is not bool:
             raise ValueError("allow_new_routes must be a boolean")
+        # Owner accepts part-by-part judgment for over-one-call
+        # messages at arm time (C `allow_multipart`); default off
+        # holds such messages as judge_multipart. Never widened
+        # per-message after arming.
+        allow_multipart = params.get("allow_multipart", False)
+        if type(allow_multipart) is not bool:
+            raise ValueError("allow_multipart must be a boolean")
         limits = {}
         for key in ("ttl_seconds", "max_messages", "max_per_minute",
                     "authorized_window_id", "authorized_profile_id",
@@ -1489,9 +1496,28 @@ class Daemon:
         if params.get("window_id") is not None \
                 and "authorized_window_id" not in limits:
             limits["authorized_window_id"] = params["window_id"]
+        # Pass `allow_multipart` explicitly only when this judge
+        # build supports it (C 45dee9d+); older factories would leak
+        # it through **limits into RelayPolicy and fail every arm.
+        # An owner request for multipart against an older judge is
+        # an honest refusal, never a silent downgrade.
+        try:
+            import inspect as _inspect
+
+            supports_multipart = (
+                "allow_multipart"
+                in _inspect.signature(owner_judgment_policy).parameters)
+        except (TypeError, ValueError):
+            supports_multipart = True
+        if allow_multipart and not supports_multipart:
+            raise PermissionError(
+                "the judge cannot run: multipart judgment is"
+                " unsupported by this judge (judge_unavailable)")
+        multipart_kw = (
+            {"allow_multipart": allow_multipart} if supports_multipart else {})
         policy = owner_judgment_policy(
             judge, instructions, self._require_ipc_owner(), routes,
-            allow_new_routes=allow_new, **limits)
+            allow_new_routes=allow_new, **multipart_kw, **limits)
         targets = []
         for raw_target in params.get("targets") or ():
             if not isinstance(raw_target, dict):
@@ -1541,6 +1567,9 @@ class Daemon:
             "last_tick": None,
             "last_sync": None,
             "last_sync_error": None,
+            "last_deferred": None,
+            "latch_error": None,
+            "allow_multipart": params.get("allow_multipart") is True,
             "error": None,
         }
         sessions[session_id] = entry
@@ -1597,12 +1626,30 @@ class Daemon:
                 "detail": str(t_detail)[:200],
                 "at": time.time(),
             }
+            # A judge budget/time deferral (`judge_deferred`) is
+            # NONTERMINAL only while the coordinator itself is still
+            # active: the same message is re-presented on a later
+            # poll and the judge resumes its remembered parts. If
+            # the coordinator already stopped/advanced past it
+            # (active False), fail closed as paused — never invent
+            # a resume the coordinator cannot honor.
+            deferred_resumable = (
+                t_detail == "judge_deferred"
+                and t_status in ("waiting", "paused")
+                and getattr(relay, "active", False) is True)
+            if t_detail == "judge_deferred":
+                entry["last_deferred"] = {
+                    "status": str(t_status),
+                    "resumable": deferred_resumable,
+                    "at": time.time(),
+                }
             # "waiting" (source still streaming) is NONTERMINAL: the
             # coordinator dispatches nothing for that tick and the
             # message completes on a later poll. Terminal statuses
             # (paused/stopped/expired, uncertain sends included) end
             # the loop; anything unknown fails safe as paused.
-            if t_status not in ("idle", "processed", "waiting"):
+            if t_status not in ("idle", "processed", "waiting") \
+                    and not deferred_resumable:
                 entry["state"] = (
                     t_status if t_status in ("paused", "stopped", "expired")
                     else "paused")
@@ -1629,43 +1676,72 @@ class Daemon:
 
     async def _stop_relay_entry(self, entry, reason="owner_stop", *,
                                 drain_timeout=5.0):
-        """Latch, then drain — in that order, always.
+        """Latch immediately, notify off-loop bounded, then drain.
 
-        Thread-cancellation cannot stop a worker inside `poll_once`
-        (asyncio.to_thread), so the fail-closed latches engage FIRST:
-        the coordinator stops accepting work and the transport latch
-        refuses any new dispatch, including from that still-running
-        worker. Only then is the loop task cancelled and awaited
-        with a bounded drain; a worker that outlives the drain is
-        already latched out, and its tick is discarded by the loop.
+        Order matters because thread-cancellation cannot stop a
+        worker inside `poll_once` (asyncio.to_thread):
+
+        1. IMMEDIATE local latches on the event loop (nonblocking):
+           entry state + stop event, and the transport's in-memory
+           `latch_stop` when available — every thread fails closed
+           at its next gate from this instant.
+        2. Coordinator stop + transport durable/host stop in a
+           worker thread (`asyncio.to_thread`), awaited with a
+           bounded wait. These calls can block (the fallback
+           DaemonChannel stop waits on the same lock as an
+           in-flight socket request, up to its timeout); they must
+           never block the event loop. A timeout leaves the local
+           latches engaged while the thread finishes.
+        3. Cancel the loop task and drain it bounded; a worker
+           that outlives the drain is already latched out, and its
+           tick is discarded by the loop — never a success.
         """
         relay = entry.get("relay") if isinstance(entry, dict) else entry
-        if isinstance(entry, dict):
-            entry["state"] = "stopping"
-        stop = getattr(relay, "stop", None)
-        if callable(stop):
-            try:
-                stop(reason)
-            except TypeError:
-                try:
-                    stop()
-                except Exception:
-                    pass
-            except Exception:
-                pass
         transport = None
         session_id = None
         if isinstance(entry, dict):
+            entry["state"] = "stopping"
+            event = entry.get("stop_event")
+            if event is not None:
+                event.set()
             transport = entry.get("transport")
             session_id = entry.get("session_id")
         if transport is None:
             transport = getattr(self, "relay_transport", None)
-        transport_stop = getattr(transport, "stop", None)
-        if callable(transport_stop) and session_id:
+        latch = getattr(transport, "latch_stop", None)
+        if callable(latch) and session_id:
             try:
-                transport_stop(session_id)
+                latch(session_id, reason)
             except Exception:
-                pass  # coordinator latch already engaged; best-effort
+                pass  # off-loop durable stop below still engages it
+
+        def _stop_sync():
+            stop = getattr(relay, "stop", None)
+            if callable(stop):
+                try:
+                    stop(reason)
+                except TypeError:
+                    try:
+                        stop()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            transport_stop = getattr(transport, "stop", None)
+            if callable(transport_stop) and session_id:
+                try:
+                    transport_stop(session_id)
+                except Exception:
+                    pass  # local latches already engaged; best-effort
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(_stop_sync), timeout=drain_timeout)
+        except TimeoutError:
+            if isinstance(entry, dict):
+                entry["latch_error"] = "stop_latch_timeout"
+        except Exception:
+            pass  # local latches already engaged; drain proceeds
         if isinstance(entry, dict):
             event = entry.get("stop_event")
             if event is not None:
@@ -1735,6 +1811,9 @@ class Daemon:
                     "last_tick": entry.get("last_tick"),
                     "last_sync": entry.get("last_sync"),
                     "last_sync_error": entry.get("last_sync_error"),
+                    "last_deferred": entry.get("last_deferred"),
+                    "latch_error": entry.get("latch_error"),
+                    "allow_multipart": entry.get("allow_multipart") is True,
                     "error": entry.get("error"),
                     "poll_interval_seconds": entry.get("interval"),
                 })
@@ -1747,6 +1826,9 @@ class Daemon:
                     "last_tick": None,
                     "last_sync": None,
                     "last_sync_error": None,
+                    "last_deferred": None,
+                    "latch_error": None,
+                    "allow_multipart": False,
                     "error": None,
                     "poll_interval_seconds": None,
                 })

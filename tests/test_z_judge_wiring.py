@@ -63,13 +63,14 @@ def make_fake_owner_judge():
             if self.router is None or type(self.settings) is not JudgeSettings:
                 raise TypeError("the judge needs the ProviderRouter and the owner's JudgeSettings")
 
-    def owner_judgment_policy(judge, instructions, principal, routes, *, allow_new_routes=False, **limits):
+    def owner_judgment_policy(judge, instructions, principal, routes, *, allow_new_routes=False, allow_multipart=False, **limits):
         mod.calls.append({
             "judge": judge,
             "instructions": instructions,
             "principal": principal,
             "routes": routes,
             "allow_new_routes": allow_new_routes,
+            "allow_multipart": allow_multipart,
             "limits": limits,
         })
         if mod.refuse_with is not None:
@@ -166,10 +167,15 @@ class FakeTransport:
         self._tabs = list(tabs)
         self.list_calls = []
         self.stopped = []
+        self.latched = []
 
     def list_tabs(self, session_id):
         self.list_calls.append(session_id)
         return list(self._tabs)
+
+    def latch_stop(self, session_id, reason="owner_stop"):
+        self.latched.append((session_id, reason))
+        return True
 
     def stop(self, session_id):
         self.stopped.append(session_id)
@@ -708,8 +714,10 @@ def test_real_coordinator_transport_integration():
     # coordinator + transport + host are the real production objects.
     judge_mod = make_fake_owner_judge()
 
-    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, **limits):
-        judge_mod.calls.append({"routes": routes, "limits": limits})
+    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, allow_multipart=False, **limits):
+        judge_mod.calls.append({
+            "routes": routes, "limits": limits,
+            "allow_multipart": allow_multipart})
         kw = {"ttl_seconds": 600, "default_action": "relay"}
         kw.update(limits)
         return RelayPolicy(**kw)
@@ -899,7 +907,7 @@ def _real_world():
 
     judge_mod = make_fake_owner_judge()
 
-    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, **limits):
+    def real_policy(judge, instructions, principal, routes, *, allow_new_routes=False, allow_multipart=False, **limits):
         kw = {"ttl_seconds": 600, "default_action": "relay"}
         kw.update(limits)
         return RelayPolicy(**kw)
@@ -995,5 +1003,141 @@ def test_real_stop_during_click_in_flight_is_not_success():
             last = entry.get("last_tick")
             # ...but was never recorded as a successful delivery.
             assert last is None or last.get("status") != "processed"
+
+    asyncio.run(main())
+
+
+# ------------------------------------------- multipart arm + deferred/stop (manager round)
+
+
+def test_arm_forwards_allow_multipart_and_validates_bool():
+    judge_mod = make_fake_owner_judge()
+    hands_mod = make_fake_hands_core()
+    daemon, _p = make_daemon()
+    with StubModules(judge_mod, hands_mod):
+        out = run_arm(daemon, arm_params(allow_multipart=True))
+    assert out["ok"] is True, out
+    assert judge_mod.calls[0]["allow_multipart"] is True
+    assert "allow_multipart" not in judge_mod.calls[0]["limits"]
+    status = asyncio.run(daemon._relay_status({"session_id": "s1"}))
+    assert status["sessions"][0]["allow_multipart"] is True
+    asyncio.run(daemon._relay_stop({"session_id": "s1"}))
+
+    daemon2, _p2 = make_daemon()
+    judge_mod2 = make_fake_owner_judge()
+    with StubModules(judge_mod2, make_fake_hands_core()):
+        bad = run_arm(daemon2, arm_params(allow_multipart=1))
+    assert bad["ok"] is False and "allow_multipart must be a boolean" in bad["error"]
+    assert judge_mod2.calls == []
+
+
+def test_arm_multipart_unsupported_by_judge_refuses_honestly():
+    judge_mod = make_fake_owner_judge()
+
+    def legacy_policy(judge, instructions, principal, routes, *,
+                      allow_new_routes=False, **limits):
+        judge_mod.calls.append({"limits": limits})
+        return types.SimpleNamespace(kind="legacy")
+
+    judge_mod.owner_judgment_policy = legacy_policy
+    daemon, _p = make_daemon()
+    with StubModules(judge_mod, make_fake_hands_core()):
+        refused = run_arm(daemon, arm_params(allow_multipart=True))
+        assert refused["ok"] is False and "multipart" in refused["error"] \
+            and "(judge_unavailable)" in refused["error"]
+        assert judge_mod.calls == []  # refused before the policy call
+        ok = run_arm(daemon, arm_params())  # default off: legacy path works
+    assert ok["ok"] is True
+    asyncio.run(daemon._relay_stop({"session_id": "s1"}))
+
+
+def test_loop_judge_deferred_resumable_is_nonterminal():
+    seq = [
+        types.SimpleNamespace(status="paused", detail="judge_deferred", processed=0),
+        types.SimpleNamespace(status="waiting", detail="judge_deferred", processed=0),
+        types.SimpleNamespace(status="processed", detail="", processed=1),
+        types.SimpleNamespace(status="idle", detail="", processed=0),
+    ]
+    relay = FakeRelay()
+    relay.tick_plan = lambda n: seq[min(n - 1, len(seq) - 1)]  # active stays True
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(
+                arm_params(allow_multipart=True)))["ok"] is True
+            assert await wait_until(lambda: relay.polls >= 4)
+            entry = daemon._relay_sessions["s1"]
+            assert entry["state"] == "running"  # deferral did not kill the loop
+            assert entry["last_deferred"]["resumable"] is True
+            assert (await daemon._relay_stop({"session_id": "s1"}))["ok"] is True
+
+    asyncio.run(main())
+
+
+def test_loop_judge_deferred_stopped_coordinator_fails_closed():
+    relay = FakeRelay()
+
+    def plan(n):
+        relay.active = False  # coordinator stopped/advanced (current O shape)
+        return types.SimpleNamespace(status="paused", detail="judge_deferred", processed=0)
+
+    relay.tick_plan = plan
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(
+                arm_params(allow_multipart=True)))["ok"] is True
+            assert await wait_until(
+                lambda: daemon._relay_sessions["s1"]["state"] == "paused")
+            entry = daemon._relay_sessions["s1"]
+            assert entry["last_deferred"]["resumable"] is False
+            polls = relay.polls
+            await asyncio.sleep(0.05)
+            assert relay.polls == polls  # no blind re-poll after fail-closed
+
+    asyncio.run(main())
+
+
+def test_stop_latches_immediately_and_stops_off_loop():
+    import threading
+
+    class BlockingStopRelay(FakeRelay):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def stop(self, reason="owner_stop"):
+            self.entered.set()
+            self.release.wait(5)
+            super().stop(reason)
+
+    relay = BlockingStopRelay()
+    daemon, _p = make_daemon(relay_settings={"poll_interval_seconds": 0.01})
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"] is True
+            assert await wait_until(lambda: relay.polls >= 1)
+            entry = daemon._relay_sessions["s1"]
+            stop_task = asyncio.create_task(
+                daemon._relay_stop({"session_id": "s1"}))
+            await asyncio.sleep(0.15)
+            # Immediate nonblocking local latch, while the blocking
+            # coordinator stop runs in a worker thread:
+            assert daemon.relay_transport.latched == [("s1", "owner_stop")]
+            assert relay.entered.is_set()
+            assert entry["state"] == "stopping"
+            assert relay.active is True  # worker still inside stop()
+            relay.release.set()
+            out = await asyncio.wait_for(stop_task, timeout=5)
+            assert out["ok"] is True
+            assert relay.active is False
+            assert daemon.relay_transport.stopped == ["s1"]
 
     asyncio.run(main())
