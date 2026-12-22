@@ -1389,9 +1389,10 @@ class DictationService:
                 log_event("silence.verdict", session_id=session_id,
                           peak=round(session_peak, 4), verdict="silence",
                           detail=(f"{HEARD_NOTHING} — node {capture_label}, "
-                                  f"{captured_bytes} bytes, peak "
-                                  f"{round(session_peak, 4)} under floor "
-                                  f"{round(self.silence_floor, 4)}"))
+                                  f"{captured_bytes} bytes, peak_full "
+                                  f"{round(session_peak, 4)}, peak_steady "
+                                  f"{round(session_peak_steady, 4)} "
+                                  f"(floor {round(self.silence_floor, 4)})"))
 
             # Watch-item hardening (2026-10-26, stream F): close the
             # transport BEFORE cancelling the collector, so the receiver
