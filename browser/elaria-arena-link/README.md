@@ -158,18 +158,24 @@ later portions. O's coordinator passes no kwargs, so pilot setup
 registers evidence per destination binding; without it, O's
 long-message relays pause with zero sends.
 
-Evidence contract with O's coordinator (exact): the transport
-exposes `long_message_evidence(binding)` — a read-only
-per-destination query returning that binding's registered
-capacity/continuation evidence (fail-closed when absent,
-fingerprint-mismatched, expired, or session-stopped) — plus the
-aggregate attributes O reads pre-send: `single_draft_max_chars`
-(unset + no live evidence = 2000; invalid override = 0; otherwise
-the minimum live registered capacity) and `continuation_verified`
-(literal `True` only; unset + no live evidence = `False`). Both
-derive from the live per-binding registry; `send()` re-checks
-evidence for the actual destination binding, so another
-destination's evidence can never mint a send here.
+Evidence contract with O's coordinator (exact, coordinated at O
+`f3eaa8f`): the transport exposes `long_message_evidence(binding)`
+— a read-only per-destination query returning `None` when no live
+registered evidence exists for that binding (absent,
+fingerprint-mismatched, expired, or session-stopped), else a dict
+with exactly `binding_id`, `session_id`, `tab_id`,
+`conversation_key`, `expires_at` (identity from the trusted stored
+binding record), `single_draft_capacity_chars` (int or `None`),
+and `continuation_verified` (literal bool). The coordinator
+validates identity/expiry against the destination binding; absence
+means the conservative 2000-char default with continuation
+unverified. There is no transport-global evidence input: the
+aggregate `single_draft_max_chars` / `continuation_verified`
+properties are read-only diagnostics derived from the live
+registry (no setters; assignment raises), are never trusted by
+the coordinator, and are never consulted by `send()` — so another
+destination's evidence can never mint a send here, and consent
+alone never authorizes portions.
 
 Scan honesty: a post-send readback scan is tainted
 (incomplete ⇒ UNCERTAIN, never CONFIRMED) by ANY uninspectable

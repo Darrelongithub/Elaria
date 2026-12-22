@@ -244,3 +244,56 @@ that failed in the reviewer's run (`..._registered_capacity...`,
 `..._with_owner_continuation`, `..._without_verified_continuation`)
 — plus Z suites green (one shim-only log-handler ordering artifact
 in a uinput test that passes in isolation; real pytest requested).
+
+## 8. Addendum — third review round (PR #230, Z e6d35b7 + O f3eaa8f)
+
+Reviewer combined run at Z `e6d35b7` + O `f3eaa8f`: 497 passed,
+13 failed. Prior false-confirmation repros confirmed fixed
+(UNCERTAIN after one click). Two remaining items, both addressed
+here; still no live survey/sends, extension not activated.
+
+1. **Evidence return shape aligned to O's exact validation.**
+   O's coordinator now queries `long_message_evidence(binding)`
+   per destination and validates `binding_id`, `session_id`,
+   `tab_id`, `conversation_key`, `expires_at` (finite, unexpired,
+   equal to the binding's), `single_draft_capacity_chars`
+   (None or int in [1, 200000]), and literal-bool
+   `continuation_verified`. My previous dict lacked the identity
+   fields → every message paused `long_evidence_unverified`. The
+   getter now returns `None` for absent/mismatched/expired/stopped
+   evidence (absence = conservative 2000 default, continuation
+   unverified — matching O's semantics and expected pause
+   details), else exactly the seven-field dict with identity from
+   the trusted STORED binding record; the presented binding's
+   fingerprint must match the registered one or the answer is
+   `None` (forged/extended copies get nothing).
+2. **Global override bypass removed.** The transport-level
+   `continuation_verified` / `single_draft_max_chars` setters and
+   their consultation at dispatch are gone. The aggregate
+   properties are now read-only diagnostics derived solely from
+   live per-binding registry entries (assignment raises
+   AttributeError); `send()` consults only explicit per-call
+   kwargs (direct Z callers; O never passes them) and the
+   destination binding's own registry entry. Consent alone never
+   authorizes portions. Regressions: reviewer's exact repro
+   (attempted global set + consent-only 3000-char send) refuses
+   pre-dispatch with zero clicks; evidence on the wrong binding
+   refuses; registered `continuation_verified=False` (explicitly
+   unverified receiver) refuses portions despite consent.
+
+Verification (fakes only): Z suites 41 + 32 + 69 passed / 1
+skipped; Node harness 26/26. Combined tree at exact heads (O
+`f3eaa8f` + this branch overlaid) under the local runner: O
+coordinator+orchestrator 84 passed with the single failure being
+O's obsolete `assert not callable(getattr(transport,
+"long_message_evidence", None))` in
+`test_combined_z_transport_refuses_long_message_without_verified_continuation`
+— flagged by the reviewer as needing an O-side update; with only
+that line neutralized in a throwaway copy the test passes
+(paused `continuation_unverified`, zero clicks). O
+judgment/injection/typing/mouse/uinput green (one shim-only
+log-handler ordering artifact, passes in isolation); the other
+combined long-message tests (owner continuation portions,
+registered-capacity one-click, wrong-binding blocked) pass; Z
+suites pass in the combined tree (142/1skip). Real pytest re-run
+at the exact new heads requested.

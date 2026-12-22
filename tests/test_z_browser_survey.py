@@ -1105,41 +1105,80 @@ def test_scan_verified_assistant_duplicate_still_confirms_once():
     assert page.click_count == 1
 
 
-def test_evidence_query_per_destination_and_aggregate_attributes():
+def test_evidence_query_per_destination_exact_o_shape():
+    # Exact O-coordinator contract (f3eaa8f): None when no live
+    # evidence; else exactly the identity+evidence dict validated
+    # against the trusted stored destination binding.
+    import dataclasses
+
     clock, host, page, transport = make_world()
     page_b = FakePage(conversation="conv-b")
     host.pages[202] = page_b
     bind_a = designate(transport, tab_id=101, session="s1", key="conv-main")
     bind_b = designate(transport, tab_id=202, session="s1", key="conv-b")
 
-    # Fresh transport: O aggregate defaults, per-binding query empty.
+    # Fresh transport: absence is None (NOT a defaults dict — O
+    # pauses on any malformed dict), aggregates diagnostic-only.
     assert transport.continuation_verified is not True
     assert transport.single_draft_max_chars == 2000
-    q = transport.long_message_evidence(bind_b)
-    assert q["single_draft_max_chars"] is None
-    assert q["continuation_verified"] is False
+    assert transport.long_message_evidence(bind_b) is None
+    assert transport.long_message_evidence(bind_a) is None
 
     reg = transport.register_long_message_evidence(
         bind_b, single_draft_capacity_chars=8000, continuation_verified=True
     )
     assert reg["ok"] is True
-    # Aggregate reflects live registered evidence...
     assert transport.single_draft_max_chars == 8000
     assert transport.continuation_verified is True
-    # ...but the query is per-destination: source binding has none.
-    qa = transport.long_message_evidence(bind_a)
-    assert qa["single_draft_max_chars"] is None
-    assert qa["continuation_verified"] is False
+    # Per-destination: the source/other binding still has no evidence.
+    assert transport.long_message_evidence(bind_a) is None
     qb = transport.long_message_evidence(bind_b)
-    assert qb["single_draft_max_chars"] == 8000
-    assert qb["continuation_verified"] is True
+    assert qb == {
+        "binding_id": bind_b.binding_id,
+        "session_id": "s1",
+        "tab_id": 202,
+        "conversation_key": "conv-b",
+        "expires_at": bind_b.expires_at,
+        "single_draft_capacity_chars": 8000,
+        "continuation_verified": True,
+    }
+    assert type(qb["continuation_verified"]) is bool
+    assert type(qb["tab_id"]) is int
 
-    # Stop kills evidence everywhere (query + aggregates fail closed).
+    # A forged/extended copy of the presented binding gets nothing:
+    # fingerprint must match the registered binding exactly.
+    forged = dataclasses.replace(bind_b, tab_id=999)
+    assert transport.long_message_evidence(forged) is None
+    forged2 = dataclasses.replace(bind_b, expires_at=bind_b.expires_at + 10_000)
+    assert transport.long_message_evidence(forged2) is None
+    assert transport.long_message_evidence(object()) is None
+
+    # Stop kills evidence everywhere (query None; aggregates reset).
     transport.stop("s1")
     assert transport.continuation_verified is not True
     assert transport.single_draft_max_chars == 2000
-    assert transport.long_message_evidence(bind_b)["session_stopped"] is True
-    assert transport.long_message_evidence(bind_b)["single_draft_max_chars"] is None
+    assert transport.long_message_evidence(bind_b) is None
+
+
+def test_evidence_query_continuation_only_and_capacity_only():
+    _clock, _host, _page, transport = make_world()
+    binding = designate(transport)
+    assert transport.register_long_message_evidence(
+        binding, continuation_verified=True
+    )["ok"] is True
+    q = transport.long_message_evidence(binding)
+    assert q["single_draft_capacity_chars"] is None
+    assert q["continuation_verified"] is True
+
+    _c2, _h2, _p2, transport2 = make_world()
+    binding2 = designate(transport2)
+    assert transport2.register_long_message_evidence(
+        binding2, single_draft_capacity_chars=8000
+    )["ok"] is True
+    q2 = transport2.long_message_evidence(binding2)
+    assert q2["single_draft_capacity_chars"] == 8000
+    assert q2["continuation_verified"] is False
+    assert type(q2["continuation_verified"]) is bool
 
 
 def test_evidence_expires_with_binding():
@@ -1148,37 +1187,61 @@ def test_evidence_expires_with_binding():
     assert transport.register_long_message_evidence(
         binding, single_draft_capacity_chars=8000, continuation_verified=True
     )["ok"] is True
+    assert transport.long_message_evidence(binding) is not None
     assert transport.single_draft_max_chars == 8000
     clock.sleep(11)  # past expiry (FakeClock.now used by transport)
     assert transport.single_draft_max_chars == 2000
     assert transport.continuation_verified is not True
-    q = transport.long_message_evidence(binding)
-    assert q["single_draft_max_chars"] is None
-    assert q["continuation_verified"] is False
+    assert transport.long_message_evidence(binding) is None
 
 
-def test_transport_level_evidence_attributes_dispatch():
-    # O-coordinator wiring style: declared transport attributes are
-    # honored at dispatch when no per-binding registry entry exists.
+def test_global_attribute_cannot_bypass_per_binding_evidence():
+    # Review repro: NO registered binding evidence; setting global
+    # transport attributes must be impossible, and consent alone
+    # must never authorize portions.
     _clock, _host, page, transport = make_world()
     binding = designate(transport)
-    transport.continuation_verified = True
+    with pytest.raises(AttributeError):
+        transport.continuation_verified = True
+    with pytest.raises(AttributeError):
+        transport.single_draft_max_chars = 8000
+    assert transport.continuation_verified is not True
+    assert transport.long_message_evidence(binding) is None
     out = transport.send(
-        binding, "y" * 3000, attempt_id="attr-portions", portion_consent=True
+        binding, "y" * 3000, attempt_id="global-bypass", portion_consent=True
     )
-    assert out.state is SendState.CONFIRMED, out
-    assert out.parts_total == 2
-    assert page.click_count == 2
+    assert out.state is SendState.REFUSED, out
+    assert page.click_count == 0
 
-    _c2, _h2, page2, transport2 = make_world()
-    binding2 = designate(transport2)
-    transport2.single_draft_max_chars = 8000
-    assert transport2.single_draft_max_chars == 8000
-    out2 = transport2.send(binding2, "z" * 4500, attempt_id="attr-single")
-    assert out2.state is SendState.CONFIRMED, out2
-    assert out2.parts_total == 1
-    assert page2.click_count == 1
+    # Wrong binding: evidence registered for B never authorizes A.
+    _c2, host2, page_a2, transport2 = make_world()
+    page_b2 = FakePage(conversation="conv-b")
+    host2.pages[202] = page_b2
+    bind_a = designate(transport2, tab_id=101, session="s1", key="conv-main")
+    bind_b = designate(transport2, tab_id=202, session="s1", key="conv-b")
+    assert transport2.register_long_message_evidence(
+        bind_b, single_draft_capacity_chars=8000, continuation_verified=True
+    )["ok"] is True
+    out_a = transport2.send(
+        bind_a, "w" * 3000, attempt_id="wrong-bind", portion_consent=True
+    )
+    assert out_a.state is SendState.REFUSED, out_a
+    assert page_a2.click_count == 0
+    # ...while B itself dispatches on its own evidence (sanity).
+    out_b = transport2.send(bind_b, "w" * 3000, attempt_id="right-bind")
+    assert out_b.state is SendState.CONFIRMED, out_b
+    assert out_b.parts_total == 1
+    assert page_b2.click_count == 1
 
-    # Invalid declared capacity trusts nothing at the aggregate read.
-    transport2.single_draft_max_chars = "8000"
-    assert transport2.single_draft_max_chars == 0
+    # Explicitly unverified receiver: registered evidence with
+    # continuation_verified=False refuses portions despite consent.
+    _c3, _h3, page3, transport3 = make_world()
+    binding3 = designate(transport3)
+    assert transport3.register_long_message_evidence(
+        binding3, single_draft_capacity_chars=2000, continuation_verified=False
+    )["ok"] is True
+    out3 = transport3.send(
+        binding3, "u" * 3000, attempt_id="unverified-receiver", portion_consent=True
+    )
+    assert out3.state is SendState.REFUSED, out3
+    assert page3.click_count == 0

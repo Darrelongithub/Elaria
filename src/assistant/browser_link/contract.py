@@ -302,15 +302,28 @@ class BrowserHost(Protocol):
     exist, and is never forwarded over the native port. The daemon
     therefore cannot trigger a survey of an unattended tab.
 
-    Long-message evidence contract with O's coordinator (exact):
-    ``ScopedTabTransport.long_message_evidence(binding)`` is the
-    per-destination query — registered pilot evidence for that one
-    binding or fail-closed defaults (absent/mismatched/expired/
-    stopped). The aggregate attributes ``single_draft_max_chars``
-    (absent-evidence default PORTION_CHARS=2000; invalid override
-    0) and ``continuation_verified`` (literal True only) are what
-    O's coordinator reads pre-send; both derive from the live
-    per-binding registry. Dispatch re-checks evidence for the
+    Long-message evidence contract with O's coordinator (exact,
+    coordinated at O f3eaa8f): ``long_message_evidence(binding)``
+    returns ``None`` when no live registered evidence exists for
+    that binding (absent / fingerprint-mismatched stored or
+    presented / expired / session-stopped), else a dict with
+    exactly ``binding_id``, ``session_id``, ``tab_id``,
+    ``conversation_key``, ``expires_at`` (identity from the trusted
+    STORED binding record), ``single_draft_capacity_chars``
+    (int in [1, 200_000] or None), and ``continuation_verified``
+    (literal bool). The coordinator validates the identity/expiry
+    against the destination binding and decides one-draft vs
+    verified-continuation from it; absence means the conservative
+    2000-char portion default with continuation unverified.
+    Registration is per immutable binding via
+    ``register_long_message_evidence``; the coordinator never
+    registers and never passes evidence kwargs to ``send``.
+    There is NO transport-global evidence input: the aggregate
+    ``single_draft_max_chars`` / ``continuation_verified``
+    properties are read-only diagnostics derived from the live
+    registry, are settable by nobody, and are never consulted by
+    dispatch — evidence for one destination can never authorize a
+    send to another. Dispatch re-checks the registry for the
     actual destination binding, and a one-draft receipt requires
     ``parts_total == 1``.
     """
