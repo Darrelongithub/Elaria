@@ -131,20 +131,22 @@ def atspi():
         window_rect = (screen_x + dx, screen_y + dy, window_width, window_height)
         window_x, window_y = window_rect[:2]
         escaped = False
-        stack = [(window, True)]
+        stack = [(window, True, False)]
         visited = 0
         while stack and visited < 1000:
-            node, is_window = stack.pop()
+            node, is_window, sealed = stack.pop()
             visited += 1
             if node is None:
                 continue
             states = node.get_state_set()
             if not states.contains(Atspi.StateType.SHOWING):
                 continue
-            sensitive = node.get_role() == Atspi.Role.PASSWORD_TEXT
-            # Decide sensitivity before requesting any accessible content. Keep
-            # only a geometry tombstone, with a canonical role (not node text).
-            role = 'password text' if sensitive else node.get_role_name()
+            # Decide sensitivity before requesting any accessible content. A
+            # password field, a role that identifies nothing, and anything in a
+            # sealed subtree (see below) keep only a geometry tombstone, with a
+            # canonical role (not node text).
+            sensitive, role = (True, 'unknown') if sealed else _classify_role(node, Atspi)
+            rect = None
             component = node.get_component_iface()
             if component:
                 # SCREEN is needed to validate and place the top-level window.
@@ -170,10 +172,12 @@ def atspi():
                     if rect is not None and len(rows) < 150:
                         rows.append(['' if sensitive else node.get_name()[:256],
                                      role, rect, sensitive])
-            if sensitive:
-                # Do not expose content through descendants of a password node.
+            # Do not expose content through descendants of a password or
+            # unidentified node. An unidentified one with no tombstone to cover
+            # it is walked sealed: what is below gets tombstones, never reads.
+            if role == 'password text' or (sensitive and rect is not None):
                 continue
-            stack.extend((node.get_child_at_index(k), False)
+            stack.extend((node.get_child_at_index(k), False, sensitive)
                          for k in reversed(range(min(150, node.get_child_count()))))
         if escaped:
             # A partial accessibility tree must not become a partial target map.
@@ -191,10 +195,14 @@ def atspi():
 # Nothing here is persisted, and a broken stdout pipe ends the child (§8.8).
 #
 # Rail 1 is enforced in the walk: the role is read before any property, so a
-# PASSWORD_TEXT node becomes a geometry tombstone and get_name() is never
-# called. The daemon re-applies the SECRET screen to every row (watch_ingest)
-# as defence in depth — this child is system python and cannot import the
-# package.
+# PASSWORD_TEXT node (or one whose role identifies nothing) becomes a geometry
+# tombstone and get_name() is never called. The daemon re-applies the SECRET
+# screen to every row (watch_ingest) as defence in depth — this child is system
+# python and cannot import the package.
+#
+# Fail dark: a window that could not be read completely is reported stale, never
+# as a partial live tree, and a lost event source stales every window and ends
+# the child.
 
 #: Structural AT-SPI events only. Text events are NEVER subscribed: their
 #: payload can carry inserted/selected text (rail 1, design §4.2).
@@ -223,6 +231,9 @@ MAX_NODES_PER_WINDOW = 256
 MAX_WALK_VISITED = 1000
 MAX_CHILDREN = 150
 MAX_WINDOWS = 128
+#: Hyprland sends at most 1024 bytes of data per socket2 line.
+MAX_HYPR_LINE = 4096
+MAX_QUEUED_EVENTS = 1024
 
 COALESCE_S = 0.2
 PER_WINDOW_RATE = 50.0
@@ -230,6 +241,7 @@ GLOBAL_RATE = 300.0
 SUSTAINED_FLOOD_S = 5.0
 
 _SENSITIVE_ROLES = frozenset({"password text"})
+_UNKNOWN_ROLES = frozenset({"", "unknown", "invalid", "extended"})
 _GEOMETRY_ONLY_ROLES = frozenset(
     {"label", "static", "paragraph", "terminal", "document"}
 )
@@ -242,11 +254,27 @@ class WatchClosed(Exception):
     """stdout is gone (broken pipe). The child must exit (§8.8)."""
 
 
+class IncompleteTree(Exception):
+    """A window could not be read completely; its partial rows are discarded.
+
+    ``reason`` is a fixed code for the stale delta, never content.
+    """
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _norm_role(role):
     """Canonical role key — same normalisation as watch_ingest."""
     return " ".join(
         str(role or "").casefold().replace("_", " ").replace("-", " ").split()
     )
+
+
+def _geometry_only(role):
+    """D1 roles. AT-SPI also has "document web", "document frame" and so on."""
+    return role in _GEOMETRY_ONLY_ROLES or role.startswith("document ")
 
 
 def _cap(text):
@@ -268,31 +296,50 @@ def _rect_within(inner, outer):
     return ox <= x and oy <= y and x + w <= ox + ow and y + h <= oy + oh
 
 
+def _classify_role(node, atspi):
+    """``(sensitive, role)`` from role APIs alone, before any content getter.
+
+    A real ``Atspi.Role`` is an IntEnum, so ``str()`` of it is "40" and never
+    "password text". Identity is compared with the binding's own member and the
+    name comes from ``get_role_name()``. A role that identifies nothing counts
+    as sensitive: the node could be a password field. Read errors propagate.
+    Shared by the one-shot read and the watch walk.
+    """
+    role = node.get_role()
+    if role == atspi.Role.PASSWORD_TEXT:
+        return True, "password text"
+    vague = [getattr(atspi.Role, member) for member in ("INVALID", "UNKNOWN", "EXTENDED")
+             if hasattr(atspi.Role, member)]
+    # PyGObject returns a bare int for a value its typelib cannot name.
+    if not isinstance(role, type(atspi.Role.PASSWORD_TEXT)) or role in vague:
+        return True, "unknown"
+    name = node.get_role_name()
+    name = _norm_role(name) if isinstance(name, str) else ""
+    if name in _SENSITIVE_ROLES:
+        return True, "password text"
+    if name in _UNKNOWN_ROLES:
+        return True, "unknown"
+    return False, name
+
+
 def _descendant_rect(node, window_rect, coord_type):
-    """(x, y, w, h) in screen coords for a descendant, or None.
+    """(x, y, w, h) in screen coords, or None when there is no geometry.
 
     Reads extents only — never name/description/text/value. WINDOW coords are
     translated from the window origin, matching the one-shot helper's rule.
+    Read errors propagate: "unreadable" is not the same as "not on screen".
     """
     get_component = getattr(node, "get_component_iface", None)
-    target = None
+    target = node
     if callable(get_component):
-        try:
-            target = get_component()
-        except Exception:
-            return None
+        target = get_component()
         if target is None:
             return None
-    else:
-        target = node
     get_extents = getattr(target, "get_extents", None)
     if not callable(get_extents):
         return None
-    try:
-        r = get_extents(coord_type)
-        x, y, w, h = float(r.x), float(r.y), float(r.width), float(r.height)
-    except Exception:
-        return None
+    r = get_extents(coord_type)
+    x, y, w, h = float(r.x), float(r.y), float(r.width), float(r.height)
     if w <= 0 or h <= 0 or x == -2147483648 or y == -2147483648:
         return None
     return (window_rect[0] + x, window_rect[1] + y, w, h)
@@ -302,61 +349,74 @@ def _walk_window_tree(window_node, window_rect, atspi, *,
                       max_nodes=MAX_NODES_PER_WINDOW):
     """Walk one window into delta rows. Returns ``(rows, escaped)``.
 
-    Role before property: a PASSWORD_TEXT node yields a tombstone row and its
-    name/description/text/value are never requested. D1 geometry-only roles
-    yield a row with no name key at all. ``escaped`` means a descendant fell
-    outside its window — a partial tree must not become a partial target map,
-    so the caller drops the whole window (same rule as the one-shot helper).
+    Role before property: a sensitive node yields a tombstone row, and neither
+    its name/description/text/value nor its subtree is requested. D1
+    geometry-only roles yield a row with no name key at all. ``escaped`` means a
+    descendant fell outside its window, so the caller drops the whole window
+    (same rule as the one-shot helper). Raises ``IncompleteTree`` when a cap, a
+    failed read or an unplaced unidentified node leaves part of the window unseen.
     """
-    rows = []
+    if window_node is None:
+        raise IncompleteTree("unresolved")
     if window_rect[2] <= 0 or window_rect[3] <= 0:
-        return [], False
+        raise IncompleteTree("no-geometry")
     showing = atspi.StateType.SHOWING
+    defunct = getattr(atspi.StateType, "DEFUNCT", None)
     window_coord = atspi.CoordType.WINDOW
+    rows = []
     stack = [(window_node, None)]
     visited = 0
-    while stack and visited < MAX_WALK_VISITED and len(rows) < max_nodes:
-        node, parent = stack.pop()
-        visited += 1
-        if node is None:
-            continue
-        try:
+    try:
+        while stack:
+            node, parent = stack.pop()
+            visited += 1
+            if node is None:  # AT-SPI returns NULL when a child lookup fails
+                raise IncompleteTree("read-error")
             states = node.get_state_set()
-            role = _norm_role(node.get_role())
-        except Exception:  # noqa: S112 - a dead node must not kill the walk
-            continue
-        if not states.contains(showing):
-            continue
-        sensitive = role in _SENSITIVE_ROLES
-        if parent is None:
-            rect = (float(window_rect[0]), float(window_rect[1]),
-                    float(window_rect[2]), float(window_rect[3]))
-        else:
-            rect = _descendant_rect(node, window_rect, window_coord)
-            if rect is None:
+            if defunct is not None and states.contains(defunct):
+                raise IncompleteTree("read-error")
+            if not states.contains(showing):
                 continue
-            if not _rect_within(rect, window_rect):
-                return [], True
-        name = None
-        if not sensitive and role not in _GEOMETRY_ONLY_ROLES:
-            try:
-                name = _cap(node.get_name())
-            except Exception:
-                name = ""
-        rows.append(_node_row(parent, role, rect, name, sensitive))
-        if sensitive:
-            continue
-        try:
+            sensitive, role = _classify_role(node, atspi)
+            if parent is None:
+                rect = (float(window_rect[0]), float(window_rect[1]),
+                        float(window_rect[2]), float(window_rect[3]))
+            else:
+                rect = _descendant_rect(node, window_rect, window_coord)
+                if rect is not None and not _rect_within(rect, window_rect):
+                    return [], True
+            # A node without geometry gets no row, but its children still count.
+            below = parent
+            if rect is not None:
+                if len(rows) >= max_nodes:
+                    raise IncompleteTree("node-cap")
+                name = None
+                if not sensitive and not _geometry_only(role):
+                    name = _cap(node.get_name())
+                rows.append(_node_row(parent, role, rect, name, sensitive))
+                below = len(rows) - 1
+            if sensitive:
+                # Unidentified, unplaced and with children: nothing covers what
+                # is below, so the window cannot be called complete.
+                if rect is None and role == "unknown" and node.get_child_count() != 0:
+                    raise IncompleteTree("unplaced-node")
+                continue
             count = node.get_child_count()
-        except Exception:  # noqa: S112 - no children readable means no children
-            continue
-        children = []
-        for index in reversed(range(min(MAX_CHILDREN, count))):
-            try:
-                children.append((node.get_child_at_index(index), len(rows) - 1))
-            except Exception:  # noqa: S112 - a dead child slot is skipped
-                continue
-        stack.extend(children)
+            if count < 0:  # AT-SPI reports a failed read as -1
+                raise IncompleteTree("read-error")
+            if count > MAX_CHILDREN:
+                raise IncompleteTree("child-cap")
+            # Never queue more than the visit budget can still cover.
+            if visited + len(stack) + count > MAX_WALK_VISITED:
+                raise IncompleteTree("visit-cap")
+            stack.extend((node.get_child_at_index(index), below)
+                         for index in reversed(range(count)))
+    except IncompleteTree:
+        raise
+    except Exception:
+        raise IncompleteTree("read-error") from None
+    if not rows:  # the window itself is not showing
+        raise IncompleteTree("window-hidden")
     return rows, False
 
 
@@ -370,11 +430,13 @@ def _fit_nodes(delta, limit=MAX_DELTA_BYTES):
     """Truncate ``nodes`` until the encoded delta fits. True when truncated.
 
     A delta over 64 KiB must never reach the pipe (§4.1); a truncated tree is
-    marked stale by the caller so it is never used for a ring.
+    marked stale so it is never used for a ring.
     """
     nodes = delta.get("nodes")
     if not nodes or len(encode_delta(delta).encode("utf-8")) <= limit:
         return False
+    # Mark before measuring: the marks are part of the line that must fit.
+    delta.update(state="stale", truncated=True)
     low, high = 0, len(nodes)
     while low < high:
         mid = (low + high + 1) // 2
@@ -509,7 +571,7 @@ class WatchSession:
 
     The session owns seq assignment, coalescing, flood control and the 64 KiB
     cap. It never touches a bus: callers feed it window/node events and call
-    ``tick()`` to drain the debounce.
+    ``tick()`` to drain the debounce. Once a source is lost it stays dark.
     """
 
     def __init__(self, *, emit, walk=None, snapshot=None, flood=None,
@@ -524,8 +586,10 @@ class WatchSession:
         self._windows = {}
         self._listeners = []
         self._closed = False
+        self.lost = None  # reason code once an event source is gone
         self.emitted = 0
         self.truncated = 0
+        self.incomplete = 0
         self.walk_errors = 0
 
     # -- accessors ---------------------------------------------------------
@@ -536,8 +600,11 @@ class WatchSession:
     def windows(self):
         return dict(self._windows)
 
+    def keys_for_pid(self, pid):
+        return [k for k, w in self._windows.items() if w.get("pid") == pid]
+
     def key_for_pid(self, pid):
-        matches = [k for k, w in self._windows.items() if w.get("pid") == pid]
+        matches = self.keys_for_pid(pid)
         if not matches:
             return None
         return min(matches,
@@ -562,8 +629,6 @@ class WatchSession:
     def _send(self, delta):
         if delta.get("type") == "nodes" and _fit_nodes(delta):
             self.truncated += 1
-            delta["truncated"] = True
-            delta["state"] = "stale"
         line = encode_delta(delta)
         with self._lock:
             if self._closed:
@@ -584,6 +649,19 @@ class WatchSession:
     def _emit_stale(self, key, now, reason):
         self._send({"type": "stale", "key": key, "seq": self._next_seq(key),
                     "reason": reason})
+
+    def lose_source(self, reason):
+        """A source is gone, so no tree can be trusted: stale all, then stop.
+
+        Nothing more is emitted and ``tick()`` returns False, so the child
+        exits. Only a fresh child, with a fresh sync, can report live again.
+        """
+        if self.lost is not None:
+            return
+        self.lost = reason
+        now = self._now()
+        for key in list(self._windows):
+            self._emit_stale(key, now, reason)
 
     # -- window events -----------------------------------------------------
     def _lookup(self, key):
@@ -608,13 +686,25 @@ class WatchSession:
                 "visible": bool(raw.get("visible", False)),
                 "focus_rank": int(raw.get("focus_rank", 0) or 0),
             }
-        except (TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError):
             return None
         self._windows[key] = record
         return record
 
+    def _darken(self, key, reason):
+        """What we knew about this window is out of date.
+
+        Stale it and drop its geometry, so that no re-walk can report it live
+        until a fresh record arrives.
+        """
+        record = self._windows.get(key)
+        if record is None:
+            return
+        record["rect"] = [0.0, 0.0, 0.0, 0.0]
+        self._emit_stale(key, self._now(), reason)
+
     def on_window_event(self, event):
-        if self._closed:
+        if self._closed or self.lost is not None:
             return
         key = str(event.get("key", "") or "")
         if not key:
@@ -631,60 +721,57 @@ class WatchSession:
                 event = {**found, **event}
         record = self._record(key, event)
         if record is None:
+            self._darken(key, "window-changed")
             return
+        now = self._now()
         seq = self._next_seq(key)
-        if not self._flood.admit(key, self._now()):
+        # The window may have moved, so re-walk it. Noted even when this delta
+        # is dropped below: the re-walk then exposes the seq gap.
+        self._flood.note(key, now)
+        if not self._flood.admit(key, now):
             return
         self._send(_window_delta(key, seq, record))
 
     def on_hypr_event(self, name, detail):
         """Hyprland socket2 event (§4.2). Identity only, never content."""
-        if self._closed or name not in WATCH_HYPR_EVENTS:
+        if self._closed or self.lost is not None or name not in WATCH_HYPR_EVENTS:
+            return
+        if name in ("workspace", "monitoradded", "monitorremoved"):
+            # These move or re-home many windows at once.
+            if self._snapshot is None:
+                for key in list(self._windows):
+                    self._darken(key, "window-changed")
+            else:
+                self.sync()
+            return
+        key, comma, rest = detail.partition(",")
+        key = key.strip()
+        if not key:  # which window changed is unknown
+            self.lose_source("bad-event")
             return
         if name == "closewindow":
-            key = detail.split(",")[0].strip()
-            if key:
-                self.on_window_event({"kind": "close", "key": key})
+            self.on_window_event({"kind": "close", "key": key})
             return
-        if name == "openwindow":
-            parts = detail.split(",", 5)
-            key = parts[0].strip()
-            if not key:
+        record = self._lookup(key)
+        if name == "openwindow" and record is None:
+            # socket2 sends "address,workspace,class,title": no pid, geometry
+            # or output, so without a snapshot the window stays dark.
+            fields = rest.split(",", 2)
+            if len(fields) < 3:
                 return
-            record = self._lookup(key)
-            if record is not None:
-                self.on_window_event({"kind": "window", "key": key, **record})
-                return
-            self.on_window_event({
-                "kind": "window", "key": key,
-                "pid": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0,
-                "workspace": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0,
-                "output": parts[3] if len(parts) > 3 else "",
-                "app": parts[4] if len(parts) > 4 else "",
-                "title": parts[5] if len(parts) > 5 else "",
-            })
+            workspace, app, title = fields
+            record = {"workspace": int(workspace) if workspace.isdecimal() else 0,
+                      "app": app, "title": title}
+        elif name == "windowtitle" and comma:
+            record = {**(record or {}), "title": rest}
+        if record is None:  # moved or retitled, and the new state is unknown
+            self._darken(key, "window-changed")
             return
-        if name == "windowtitle":
-            key, _, title = detail.partition(",")
-            key = key.strip()
-            if key:
-                record = self._lookup(key) or {}
-                self.on_window_event({"kind": "window", "key": key,
-                                      **record, "title": title})
-            return
-        if name == "movewindowv2":
-            key = detail.split(",")[0].strip()
-            if key:
-                record = self._lookup(key)
-                if record is not None:
-                    self.on_window_event({"kind": "window", "key": key, **record})
-            return
-        # workspace / monitor changes move or re-home many windows at once.
-        self.sync()
+        self.on_window_event({"kind": "window", "key": key, **record})
 
     # -- node events -------------------------------------------------------
     def on_node_event(self, event):
-        if self._closed:
+        if self._closed or self.lost is not None:
             return
         key = str(event.get("key", "") or "")
         if not key or key not in self._windows:
@@ -699,14 +786,14 @@ class WatchSession:
 
     # -- tick / sync -------------------------------------------------------
     def tick(self):
-        """Drain queued source events and the debounce. False when closed."""
-        if self._closed:
+        """Drain queued source events and the debounce. False = child must stop."""
+        if self._closed or self.lost is not None:
             return False
         for listener in self._listeners:
             drain = getattr(listener, "drain", None)
             if callable(drain):
                 drain()
-        if self._closed:
+        if self._closed or self.lost is not None:
             return False
         now = self._now()
         for key in list(self._windows):
@@ -728,6 +815,10 @@ class WatchSession:
             return
         try:
             rows, escaped = walk(key)
+        except IncompleteTree as exc:
+            self.incomplete += 1
+            self._emit_stale(key, now, exc.reason)
+            return
         except Exception:
             self.walk_errors += 1
             self._emit_stale(key, now, "walk-error")
@@ -740,55 +831,40 @@ class WatchSession:
 
     def sync(self):
         """Full resync (ARMING, §4.6): identity deltas, then mark all dirty."""
-        if self._closed:
+        if self._closed or self.lost is not None:
             return
         snapshot = self._snapshot
         if snapshot is None:
             return
         try:
-            records = snapshot() or {}
+            records = {str(k): v for k, v in (snapshot() or {}).items()}
         except Exception:
+            for key in list(self._windows):
+                self._darken(key, "sync-error")
             return
+        for key in list(self._windows):
+            if key not in records:  # its close event was missed
+                self.on_window_event({"kind": "close", "key": key})
         now = self._now()
         for key in list(records)[:MAX_WINDOWS]:
-            key = str(key)
             record = self._record(key, records[key])
             if record is None:
+                self._darken(key, "sync-error")
                 continue
             self._send(_window_delta(key, self._next_seq(key), record))
             self._flood.note(key, now)
-        for listener in self._listeners:
-            on_sync = getattr(listener, "on_sync", None)
-            if callable(on_sync):
-                on_sync()
 
 
 def _default_atspi_register(atspi, event_type, callback):
-    """pyatspi2 registration (design §4.2).
+    """Subscribe one ``Atspi.EventListener`` (design §4.2).
 
-    The binding shape is version-dependent; the event-type list is the
-    contract and is asserted by tests. Any failure fails dark: no listener,
-    no deltas, no indicator.
+    libatspi has no ``Registry`` class. The caller must keep the returned
+    listener, or the subscription goes with it.
     """
-    registry = atspi.Registry()
-    listener = None
-    new = getattr(getattr(atspi, "EventListener", None), "new", None)
-    if callable(new):
-        try:
-            listener = new(callback)
-        except Exception:
-            listener = None
-    if listener is None:
-        class _Listener:
-            def __init__(self, cb):
-                self._cb = cb
-
-            def handle_event(self, event):
-                self._cb(event)
-
-        listener = _Listener(callback)
-    registry.register_event(listener, event_type)
-    return registry
+    listener = atspi.EventListener.new(callback)
+    if not listener.register(event_type):
+        raise RuntimeError("event registration refused")
+    return listener
 
 
 class AtspiSource:
@@ -799,67 +875,65 @@ class AtspiSource:
         self._session = session
         self._register = register
         self._desktop = None
-        self._nodes = {}
-        self._registry = None
+        self._subscriptions = []
+        self._failed = False
 
     def bind(self, session):
         self._session = session
         session.walk = self.walk
 
     def start(self):
+        """Subscribe to structural events. Any failure means no source: dark."""
         atspi = self._atspi
-        try:
-            atspi.init()
-        except Exception:  # noqa: S110 - already-initialised is not an error
-            pass
-        try:
-            self._desktop = atspi.get_desktop(0)
-        except Exception:
-            self._desktop = None
         register = self._register or _default_atspi_register
-        for event_type in WATCH_ATSPI_EVENTS:
-            try:
-                self._registry = register(atspi, event_type, self._on_event)
-            except Exception:
-                self._registry = None
-                return  # fail dark
-
-    def _on_event(self, event):
         try:
-            source = getattr(event, "source", None)
-            if source is None:
-                source = getattr(event, "detail1", None)
-            key = self.resolve(source)
+            if atspi.init() == 2:  # 0 ok, 1 already initialised, 2 no bus
+                raise RuntimeError("no accessibility bus")
+            self._desktop = atspi.get_desktop(0)
+            self._subscriptions = [register(atspi, event_type, self._on_event)
+                               for event_type in WATCH_ATSPI_EVENTS]
         except Exception:
-            key = None
-        if key is not None:
-            self._session.on_node_event({"kind": "node", "key": key})
+            self._subscriptions = []
+            self._session.lose_source("atspi-error")
+
+    def _on_event(self, event, *_user_data):
+        # A GI callback: PyGObject would print an escaping exception, message
+        # and all, so nothing leaves this frame.
+        try:
+            pid = self._pid_of(getattr(event, "source", None))
+            if pid is None:
+                return
+            # Which of the app's windows changed is unknown: refresh them all.
+            for key in self._session.keys_for_pid(pid):
+                self._session.on_node_event({"kind": "node", "key": key})
+        except Exception:
+            self._failed = True  # reported by drain(), on the tick
+
+    def drain(self):
+        if self._failed:
+            self._session.lose_source("atspi-error")
 
     def resolve(self, source):
-        """Map an AT-SPI event source to a tracked window key.
+        """Map an AT-SPI event source to a tracked window key."""
+        pid = self._pid_of(source)
+        return None if pid is None else self._session.key_for_pid(pid)
 
-        Walks to the app ancestor and reads its pid only — never a property of
-        the event source's own content.
+    def _pid_of(self, source):
+        """The pid behind an event source, walking up to its app if need be.
+
+        Reads the pid only — never a property of the source's own content.
         """
-        if source is None:
-            return None
         node = source
-        app = None
         for _ in range(64):
+            if node is None:
+                return None
             if callable(getattr(node, "get_process_id", None)):
-                app = node
-                break
-            parent = self._parent_of(node)
-            if parent is None:
-                break
-            node = parent
-        if app is None:
-            return None
-        try:
-            pid = app.get_process_id()
-        except Exception:
-            return None
-        return self._session.key_for_pid(pid)
+                try:
+                    return node.get_process_id()
+                except Exception:
+                    return None
+            node = self._parent_of(node)
+        return None
 
     @staticmethod
     def _parent_of(node):
@@ -871,71 +945,60 @@ class AtspiSource:
         except Exception:
             return None
 
-    def node_for(self, key):
-        return self._nodes.get(key)
-
-    def on_sync(self):
-        desktop = self._desktop
-        if desktop is None:
-            return
-        for key, record in self._session.windows().items():
-            node = self._find_window(desktop, record)
-            if node is not None:
-                self._nodes[key] = node
-
     def _find_window(self, desktop, record):
+        """The one showing window this record names, or None.
+
+        The pid must match, and so must the title when there is one. Two
+        candidates, or an app that cannot be read, is ambiguous: no guess.
+        """
         pid = record.get("pid")
         title = record.get("title", "")
+        if not pid:
+            return None
+        matches = []
         try:
-            apps = [desktop.get_child_at_index(i)
-                    for i in range(desktop.get_child_count())]
+            showing = self._atspi.StateType.SHOWING
+            for i in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(i)
+                try:
+                    if app.get_process_id() != pid:
+                        continue
+                except Exception:  # noqa: S112 - an unreadable app is not this one
+                    continue
+                for j in range(app.get_child_count()):
+                    window = app.get_child_at_index(j)
+                    if not window.get_state_set().contains(showing):
+                        continue
+                    # Role before property here too (rail 1).
+                    if title and (_classify_role(window, self._atspi)[0]
+                                  or _cap(window.get_name()) != title):
+                        continue
+                    matches.append(window)
         except Exception:
             return None
-        for app in apps:
-            try:
-                if app.get_process_id() != pid:
-                    continue
-            except Exception:  # noqa: S112 - an unreadable app is not a match
-                continue
-            try:
-                windows = [app.get_child_at_index(j)
-                           for j in range(app.get_child_count())]
-            except Exception:  # noqa: S112 - an unreadable app has no windows
-                continue
-            fallback = None
-            for window in windows:
-                try:
-                    if not window.get_state_set().contains(
-                            self._atspi.StateType.SHOWING):
-                        continue
-                except Exception:  # noqa: S112 - an unreadable window is skipped
-                    continue
-                if fallback is None:
-                    fallback = window
-                if title:
-                    try:
-                        if _cap(window.get_name()) == title:
-                            return window
-                    except Exception:  # noqa: S112 - an unreadable title is no match
-                        continue
-            return fallback
-        return None
+        return matches[0] if len(matches) == 1 else None
 
     def walk(self, key):
-        node = self._nodes.get(key)
+        """Resolve the window afresh and walk it. Anything ambiguous is dark."""
         record = self._session.windows().get(key)
-        if node is None or record is None:
-            return [], False
-        return _walk_window_tree(node, record["rect"], self._atspi)
+        if record is None or self._desktop is None:
+            raise IncompleteTree("unresolved")
+        window = self._find_window(self._desktop, record)
+        return _walk_window_tree(window, record["rect"], self._atspi)
 
 
 class HyprlandSource:
-    """socket2 window-lifecycle reader (§4.2). Blocks in a thread, no polling."""
+    """socket2 window-lifecycle reader (§4.2). Blocks in a thread, no polling.
+
+    Input is bounded: an over-long line, a line that is not ``EVENT>>DATA``, a
+    full queue or the end of the stream loses the source.
+    """
 
     def __init__(self, path, session):
         self._path = path
         self._session = session
-        self._queue = queue.Queue()
+        self._queue = queue.Queue(maxsize=MAX_QUEUED_EVENTS)
+        self._overflowed = False
         self._stop = threading.Event()
         self._thread = None
 
@@ -946,44 +1009,64 @@ class HyprlandSource:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def _offer(self, name, detail=""):
+        """Queue for the tick. False once the bound is hit: events are lost."""
+        try:
+            self._queue.put_nowait((name, detail))
+        except queue.Full:
+            self._overflowed = True
+            return False
+        return True
+
     def _run(self):
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(self._path)
             sock.settimeout(0.5)
         except Exception:
-            self._queue.put(("socket-error", ""))
+            self._offer("socket-error")
             return
         buffer = b""
-        while not self._stop.is_set():
+        failure = "socket-eof"
+        while not (self._stop.is_set() or self._overflowed):
             try:
                 chunk = sock.recv(4096)
             except TimeoutError:
                 continue
             except Exception:
+                failure = "socket-error"
                 break
             if not chunk:
                 break
-            buffer += chunk
-            while b"\n" in buffer:
-                line, buffer = buffer.split(b"\n", 1)
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            if len(buffer) > MAX_HYPR_LINE or any(
+                    len(line) > MAX_HYPR_LINE or b">>" not in line for line in lines):
+                failure = "bad-event"
+                break
+            for line in lines:
                 name, _, detail = line.decode("utf-8", "replace").partition(">>")
-                self._queue.put((name.strip(), detail))
+                if not self._offer(name.strip(), detail):
+                    break
         try:
             sock.close()
         except Exception:  # noqa: S110 - closing a dead socket changes nothing
             pass
-        self._queue.put(("socket-eof", ""))
+        self._offer(failure)
 
     def drain(self):
         """Feed queued socket2 events to the session (called from tick)."""
-        while True:
+        if self._overflowed:
+            self._session.lose_source("event-overflow")
+            return
+        # At most one queue's worth per tick, so a fast sender cannot hold it.
+        for _ in range(MAX_QUEUED_EVENTS):
             try:
                 name, detail = self._queue.get_nowait()
             except queue.Empty:
                 return
-            if name in ("socket-error", "socket-eof"):
-                continue
+            if name in ("socket-error", "socket-eof", "bad-event"):
+                self._session.lose_source(name)
+                return
             self._session.on_hypr_event(name, detail)
 
 
@@ -1024,17 +1107,24 @@ class _GLibLoop:
         self._loop = GLib.MainLoop()
 
     def run(self, tick, tick_ms):
-        glib = self._glib
         loop = self._loop
+        failure = []
 
         def cb():
-            if tick():
-                return True
+            try:
+                if tick():
+                    return True
+            except BaseException as exc:  # re-raised below
+                # PyGObject would print it, drop this timer and leave the loop
+                # running: a child that never ticks again.
+                failure.append(exc)
             loop.quit()
             return False
 
-        glib.timeout_add(tick_ms, cb)
+        self._glib.timeout_add(tick_ms, cb)
         loop.run()
+        if failure:
+            raise failure[0]
 
     def quit(self):
         self._loop.quit()
@@ -1107,10 +1197,13 @@ def watch(*, emit=None, atspi=None, socket_path=None, snapshot=None,
         session = build_watch_session(
             emit=emit if emit is not None else sink, atspi=atspi,
             socket_path=socket_path, snapshot=snapshot, now=now)
+        session.start()  # subscribe first, so no change falls between the two
         session.sync()
-        session.start()
         active = loop if loop is not None else _GLibLoop()
         active.run(session.tick, tick_ms)
+        if session.lost is not None:
+            _stderr_line(err, "lost=" + session.lost)
+            return 1
         return 0
     except WatchClosed:
         return 0

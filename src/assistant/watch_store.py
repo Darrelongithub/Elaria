@@ -8,7 +8,8 @@ Caps (proposals, measured in §10): ≤128 windows, ≤256 nodes per window,
 ≤20 000 nodes total, names ≤64 chars (enforced at ingest, §6).
 
 Seq-gap → stale: deltas carry a per-window seq. A gap marks the window
-stale (frozen until resync); duplicates/out-of-order are ignored. Age-based
+stale (frozen until resync); duplicates/out-of-order are ignored. A truncated
+tree is stale too, and an identity update never makes a window live. Age-based
 staleness (2.0 s at draw time, §5.2) is enforced by the caller in BUILD-5;
 this store only tracks synced_at so the caller can measure age.
 
@@ -72,12 +73,28 @@ class WatchStore:
     def upsert_window(self, window: Window) -> Window:
         """Insert or replace a window record. Enforces the 128 cap.
 
+        A replacement cannot revive a stale window (only mark_live() does), a
+        skipped seq stales it, and a new rect or pid drops its nodes.
+
         On overflow the least-recently-synced window is evicted (its nodes
         dropped) and journaled as a count. Returns the stored window.
         """
         key = window.key
         existing = self._buckets.get(key)
         if existing is not None:
+            previous = existing.window
+            if window.seq > previous.seq + 1:
+                window.state = "stale"
+                journal_log.log_event(
+                    "watch.store", level="warn", verdict="stale",
+                    detail=f"window={key} reason=seq-gap",
+                )
+            elif previous.state != "live":
+                window.state = previous.state
+            # Node rects are screen coordinates, so they do not survive a move.
+            if (previous.pid, tuple(previous.rect)) != (window.pid, tuple(window.rect)):
+                self._total_nodes -= len(existing.nodes)
+                existing.nodes = []
             existing.window = window
             return window
         if len(self._buckets) >= MAX_WINDOWS:
@@ -123,7 +140,7 @@ class WatchStore:
           best-effort but the window stays stale until mark_live().
         - seq == last+1 → applied, window stays live (unless already stale).
 
-        Caps: per-window 256 (truncate + journal), total 20k (evict oldest
+        Caps: per-window 256 (truncate + stale + journal), total 20k (evict oldest
         windows' nodes + journal). synced_at is stamped on success.
         """
         bucket = self._buckets.get(window_key)
@@ -145,6 +162,7 @@ class WatchStore:
         old_count = len(bucket.nodes)
         kept = list(nodes[:MAX_NODES_PER_WINDOW])
         if len(nodes) > MAX_NODES_PER_WINDOW:
+            window.state = "stale"  # part of the tree is missing
             journal_log.log_event(
                 "watch.store", level="warn", verdict="overflow",
                 detail=f"window={window_key} per_window={MAX_NODES_PER_WINDOW}",
@@ -154,7 +172,10 @@ class WatchStore:
         # Total cap: evict nodes from oldest-synced windows (never the
         # window just written) until back under the cap.
         while self._total_nodes > MAX_TOTAL_NODES:
-            candidates = [k for k in self._buckets if k != window_key]
+            # Only windows that hold nodes: evicting an empty one frees nothing
+            # and would pick it again for ever.
+            candidates = [k for k, b in self._buckets.items()
+                          if k != window_key and b.nodes]
             if not candidates:
                 break
             victim_key = min(
