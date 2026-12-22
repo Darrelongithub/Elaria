@@ -107,6 +107,7 @@ class RecordingGraphHTTP:
 
 def make_env(tmp_path: Path, **cfg_over):
     base = {
+        "paid_templates_enabled": True,
         "mac_key": MAC_KEY,
         "from_hash_salt": SALT,
         "owner_e164": OWNER_E164,

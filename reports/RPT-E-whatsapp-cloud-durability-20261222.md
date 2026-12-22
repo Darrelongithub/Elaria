@@ -1,0 +1,52 @@
+# RPT-E — WhatsApp Cloud API: durability, privacy, spending (2026-12-22)
+
+**Local build and tests only.** No account, credential, billing setting,
+deployment or live Meta/Drive call. The host stays S-0 with no acting authority.
+
+## Fixed
+- A process death after the dedup mark but before the write made Meta's retry
+  look like a duplicate: the message was lost. Now one commit, after the write.
+- Replies had no durable queue. Now an outbox (`outbox.py`, `worker.py`).
+- The laptop de-duplicated by file name only, so one message could queue twice.
+  Now by signed message id, including a crash between queue and ledger.
+- Unread expired items and proposals vanished after one drain. Now held.
+- Unconfigured `verify_token` matched a NUL byte; non-ASCII token/signature
+  raised; request body was read before any size limit.
+- Unauthenticated POSTs triggered sync-folder pushes.
+- Nothing was purged; spool files and journal were not created owner-only.
+
+## Behaviour changes
+- Paid templates default **off** (`paid_templates_enabled`).
+- Free-form replies capped 100/day, 900/month. Over cap: the message is still
+  queued, no reply is sent.
+
+## Superseded
+`RPT-E-whatsapp-runbook-*` says in-window replies cost nothing. Meta's pricing
+page (read 2026-12-22, page dated 2026-12-15) says service messages are charged
+beyond 1,000 delivered per number per month since 2026-10-01:
+https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing/
+The template estimate in code (52 KES-cents) was **not** re-verified.
+
+## Owner still to configure
+1. Meta business portfolio, app, WABA, dedicated number; webhook on `messages`.
+2. Values in the host `alive.toml` (0600): `owner_e164`, `wa_phone_number_id`,
+   `wa_token`, `wa_app_secret`, `verify_token`, `mac_key`, `from_hash_salt`.
+3. A persistent-disk host with HTTPS running `alive.serve`, with auto-restart.
+4. A sync folder and `rclone` remotes on host and laptop. The host entry point
+   hard-codes remote `elaria-sync`, folder `elaria-sync`.
+5. Laptop `~/.config/elaria/alive-laptop.toml` (0600) and a way to run `sync`.
+6. Billing: only if wanted. Paid templates need a payment method, template
+   approval (Utility), the current Kenya rate checked, then the switch.
+7. Privacy policy URL and app Live mode in Meta.
+
+## Not done / not verified
+- Reminders will not fire from the CLI: the assistant stores no structured
+  reminder times (`remind_hints` is empty).
+- Daemon startup wiring and spoken review of held proposals (cluster U).
+- Approving an `alive_inbox` job (`assist queue approve`) records approval only;
+  the existing queue does not execute it.
+- Serverless/D1: not wired; issue #217 is still open.
+- `RcloneSyncBackend` delete/list against a real remote is untested.
+- Replies and templates are not reconciled against delivery receipts: an
+  `unknown` reply stays unknown. A reminder that fails is not retried.
+- Public card and T1 allowlist export have no CLI command.

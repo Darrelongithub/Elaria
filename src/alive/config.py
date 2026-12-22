@@ -45,6 +45,18 @@ DEFAULT_MAX_TEMPLATES_PER_DAY = 3
 #: Hard upper ceiling on ``max_templates_per_day`` enforced by config + doctor.
 MAX_TEMPLATES_PER_DAY_CEILING = 10
 
+#: Monthly ceiling on paid-template attempts.
+DEFAULT_MAX_TEMPLATES_PER_MONTH = 30
+MAX_TEMPLATES_PER_MONTH_CEILING = 100
+
+#: Since 2026-10-01 Meta charges for service (free-form) replies after the first
+#: 1,000 delivered per business number per month. The hard ceiling IS that
+#: free tier; the default stays below it (our month is UTC, Meta's is the
+#: account timezone).
+FREE_SERVICE_MESSAGES_PER_MONTH = 1000
+DEFAULT_MAX_SERVICE_REPLIES_PER_DAY = 100
+DEFAULT_MAX_SERVICE_REPLIES_PER_MONTH = 900
+
 #: Estimated cost per paid utility template in Kenya ($0.0040 ≈ KES 0.52 = 52 KES-cents).
 EST_TEMPLATE_COST_USD = 0.0040
 EST_TEMPLATE_COST_KES_CENTS = 52
@@ -94,6 +106,16 @@ class AliveConfig:
     wa_app_secret: str = ""            # webhook signature verification
     verify_token: str = ""             # hub.challenge handshake
 
+    # spending — paid sends are OFF until the owner switches them on
+    paid_templates_enabled: bool = False
+    max_templates_per_month: int = DEFAULT_MAX_TEMPLATES_PER_MONTH
+    max_service_replies_per_day: int = DEFAULT_MAX_SERVICE_REPLIES_PER_DAY
+    max_service_replies_per_month: int = DEFAULT_MAX_SERVICE_REPLIES_PER_MONTH
+
+    # privacy — how long the host keeps local copies
+    content_retention_hours: int = 72  # message bodies / stranger drafts
+    metadata_retention_days: int = 30  # ids, hashes, receipts, journal
+
     # limits — all enforced in code, all overridable ONLY in this file
     max_templates_per_day: int = DEFAULT_MAX_TEMPLATES_PER_DAY  # paid utility templates (default 3, ceiling 10)
     owner_messages_per_day: int = 200  # owner instruction envelopes (B10)
@@ -129,6 +151,19 @@ class AliveConfig:
             raise AliveConfigError(
                 f"max_templates_per_day={self.max_templates_per_day} exceeds ceiling "
                 f"{MAX_TEMPLATES_PER_DAY_CEILING}; paid templates stay tightly bounded")
+        for label, value, low, high in (
+                ("max_templates_per_month", self.max_templates_per_month,
+                 0, MAX_TEMPLATES_PER_MONTH_CEILING),
+                ("max_service_replies_per_day", self.max_service_replies_per_day,
+                 0, FREE_SERVICE_MESSAGES_PER_MONTH),
+                ("max_service_replies_per_month", self.max_service_replies_per_month,
+                 0, FREE_SERVICE_MESSAGES_PER_MONTH),
+                ("content_retention_hours", self.content_retention_hours, 1, 168),
+                ("metadata_retention_days", self.metadata_retention_days, 8, 365)):
+            if not isinstance(value, int) or not low <= value <= high:
+                raise AliveConfigError(f"{label} must be an integer in [{low}, {high}]")
+        if not isinstance(self.paid_templates_enabled, bool):
+            raise AliveConfigError("paid_templates_enabled must be true or false")
         if not self.mac_key or len(self.mac_key) < 16:
             raise AliveConfigError("mac_key missing or too short; provision with `python -m alive.provision`")
         if not self.from_hash_salt or len(self.from_hash_salt) < 8:
@@ -209,6 +244,15 @@ def load_config(path: str | Path) -> AliveConfig:
         wa_app_secret=str(section.get("wa_app_secret", "")),
         verify_token=str(section.get("verify_token", "")),
         max_templates_per_day=cap("max_templates_per_day", DEFAULT_MAX_TEMPLATES_PER_DAY),
+        paid_templates_enabled=section.get("paid_templates_enabled", False),
+        max_templates_per_month=cap("max_templates_per_month",
+                                    DEFAULT_MAX_TEMPLATES_PER_MONTH),
+        max_service_replies_per_day=cap("max_service_replies_per_day",
+                                        DEFAULT_MAX_SERVICE_REPLIES_PER_DAY),
+        max_service_replies_per_month=cap("max_service_replies_per_month",
+                                          DEFAULT_MAX_SERVICE_REPLIES_PER_MONTH),
+        content_retention_hours=cap("content_retention_hours", 72),
+        metadata_retention_days=cap("metadata_retention_days", 30),
         owner_messages_per_day=cap("owner_messages_per_day", 200),
         stranger_turns_per_day_per_sender=cap("stranger_turns_per_day_per_sender", 20),
         stranger_messages_per_month=cap("stranger_messages_per_month", 800),

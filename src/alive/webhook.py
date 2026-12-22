@@ -23,9 +23,10 @@ Inbound order of operations (design §2.4.1, binding):
       fails → 503, no ack, Meta retries, journal row (I1: we never ACK
       what we did not keep);
    e. 200;
-4. ack / concierge reply sent AFTER the durable write; an ack failure is
-   journaled, never retried, never upgraded to a 5xx — an unsent ack is
-   better than a double ack.
+4. the reply is queued in the SAME transaction that marks the wamid seen,
+   then attempted; only a definitely-unsent reply is retried (``outbox.py``).
+   A reply failure is never upgraded to a 5xx — an unsent ack is better than
+   a double ack.
 """
 
 from __future__ import annotations
@@ -33,18 +34,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import envelope as envelope_mod
+from . import outbox
 from .concierge import S0Concierge
 from .config import AliveConfig, AliveConfigError, normalise_e164
 from .journal import iso_now, log_event
 from .mirror import busy_days, load_mirror, load_public_card, load_t1_hashes
 from .store import AliveStore
-from .transport import PLATFORM_BLOCKED_CODES, OutsideServiceWindow, PlatformBlocked
+from .transport import PLATFORM_BLOCKED_CODES
 
 GRAPH_SIGNATURE_HEADER = "X-Hub-Signature-256"
 
@@ -71,7 +74,7 @@ def verify_signature(raw_body: bytes, signature_header: str | None,
     if prefix.strip() != "sha256" or not digest:
         return False
     expected = hmac.new(app_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, digest.strip())
+    return hmac.compare_digest(expected.encode("ascii"), digest.strip().encode("utf-8"))
 
 
 def _iso_from_meta_ts(value) -> str:
@@ -113,12 +116,13 @@ def _check_clock_suspect(store: AliveStore, meta_ts, config: AliveConfig,
 
 def _spool_write(config: AliveConfig, name: str, data: bytes) -> None:
     spool = Path(config.state_dir) / "spool"
-    spool.mkdir(parents=True, exist_ok=True)
+    spool.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest = spool / name
     tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_bytes(data)
-    with open(tmp, "rb") as fh:  # fsync before the rename, then fsync the dir
-        import os
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:  # fsync before the rename, then fsync the dir
+        fh.write(data)
+        fh.flush()
         os.fsync(fh.fileno())
     tmp.replace(dest)
     dirfd = os.open(spool, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -141,7 +145,7 @@ def _push_one(config, backend, name: str, data: bytes) -> bool:
                   name=name, error=str(exc))
         return False
     try:
-        marker.touch()
+        marker.touch(mode=0o600)
     except OSError:
         pass
     return True
@@ -184,7 +188,6 @@ def _make_and_store_envelope(*, config, store, backend, kind, id_, sender,
     data = envelope_mod.envelope_bytes(envelope)
     name = envelope_mod.envelope_name(now, seq, data)
     _spool_write(config, name, data)
-    store.record_inbox(str(id_), kind, seq, now=now)
     _push_one(config, backend, name, data)
     return envelope, name, data
 
@@ -314,6 +317,21 @@ def _handle_status(*, status_obj: dict, config: AliveConfig, store: AliveStore) 
         )
 
 
+def _accept_and_reply(message_id: str, to: str, text: str | None, *, config, store,
+                      transport, now: datetime, envelope: dict | None = None) -> None:
+    """Commit dedup + inbox + reply together, THEN attempt the reply."""
+    store.accept(message_id, now=now,
+                 kind=envelope["kind"] if envelope else None,
+                 seq=envelope["seq"] if envelope else None,
+                 reply=(to, text) if text else None)
+    if text:
+        try:
+            outbox.deliver(message_id, config=config, store=store,
+                           transport=transport, now=now)
+        except Exception as exc:  # the row stays queued; the worker recovers it
+            log_event(config.state_dir, "reply_deferred", level="warn", error=str(exc))
+
+
 def _handle_message(*, message: dict, config, store, backend, transport,
                     now: datetime) -> dict:
     """One inbound message → one decision. Raises nothing the caller can't
@@ -330,7 +348,7 @@ def _handle_message(*, message: dict, config, store, backend, transport,
         log_event(config.state_dir, "ignored_non_e164_sender", level="warn", wamid=message_id)
         return {"outcome": "ignored_malformed"}
 
-    if not store.first_time_seen(message_id, now=now):
+    if store.is_seen(message_id):
         return {"outcome": "duplicate"}
 
     sender_hash = envelope_mod.from_hash(sender, config.from_hash_salt)
@@ -346,6 +364,7 @@ def _handle_message(*, message: dict, config, store, backend, transport,
     tier = config.tier_for(sender, sender_hash=sender_hash, t1_hashes=t1_hashes)
 
     if extracted_kind is None:
+        store.accept(message_id, now=now)
         log_event(config.state_dir, "reaction_ignored", tier=tier, wamid=message_id)
         return {"outcome": "ignored_reaction", "tier": tier}
 
@@ -354,12 +373,13 @@ def _handle_message(*, message: dict, config, store, backend, transport,
         used = store.increment("envelopes", tier="T0", now=now)
         if used > config.owner_messages_per_day:
             store.increment("not_stored", tier="T0", now=now)
+            notice = None
             if (store.kv_get("inbox_full_acked", "0") or "0") != now.strftime("%Y-%m-%d"):
                 store.kv_set("inbox_full_acked", now.strftime("%Y-%m-%d"))
-                _safe_service_reply(transport, sender,
-                                    "I'm not able to take more right now. "
-                                    "I'll leave it with her.", config, store,
-                                    now=now)
+                notice = ("I'm not able to take more right now. "
+                          "I'll leave it with her.")
+            _accept_and_reply(message_id, sender, notice, config=config, store=store,
+                              transport=transport, now=now)
             log_event(config.state_dir, "owner_cap_reached", level="warn")
             return {"outcome": "capped", "tier": tier}
         kind = "instruction" if extracted_kind == "text" else "unsupported"
@@ -369,14 +389,10 @@ def _handle_message(*, message: dict, config, store, backend, transport,
             id_=message_id, sender=sender, sent_at=sent_at,
             body_text=body_text, now=now,
             suspected=suspected_injection(text_body) if text_body else False)
-        if kind == "instruction":
-            _safe_service_reply(transport, sender, _ack_text(envelope, config), config, store,
-                                now=now)
-        else:
-            _safe_service_reply(transport, sender,
-                                "I can't take files, voice notes or locations on "
-                                "this line — text only.", config, store,
-                                now=now)
+        ack = (_ack_text(envelope, config) if kind == "instruction" else
+               "I can't take files, voice notes or locations on this line — text only.")
+        _accept_and_reply(message_id, sender, ack, config=config, store=store,
+                          transport=transport, now=now, envelope=envelope)
         log_event(config.state_dir, "instruction_queued", tier=tier,
                   seq=envelope["seq"], suspected=envelope.get("suspected_injection"))
         return {"outcome": "queued", "tier": tier, "seq": envelope["seq"]}
@@ -386,19 +402,17 @@ def _handle_message(*, message: dict, config, store, backend, transport,
     sender_day = store.increment(f"sender:{sender_hash[:16]}", tier="T2", now=now)
     if sender_day > config.stranger_turns_per_day_per_sender:
         store.increment("not_stored", tier="T2", now=now)
-        _safe_service_reply(transport, sender,
-                            "I'll leave this with her.", config, store,
-                            now=now)
+        _accept_and_reply(message_id, sender, "I'll leave this with her.",
+                          config=config, store=store, transport=transport, now=now)
         log_event(config.state_dir, "stranger_cap_reached", sender_hash=sender_hash[:16])
         return {"outcome": "capped", "tier": tier}
 
     month = store.increment_month("service_messages", now=now)
     if month > config.stranger_messages_per_month:
         log_event(config.state_dir, "month_cap_reached", level="warn")
-        _safe_service_reply(transport, sender,
-                            "I'm not able to take more right now. "
-                            "I'll leave it with her.", config, store,
-                            now=now)
+        _accept_and_reply(message_id, sender,
+                          "I'm not able to take more right now. I'll leave it with her.",
+                          config=config, store=store, transport=transport, now=now)
         return {"outcome": "capped", "tier": tier}
 
     concierge = S0Concierge(store, config)
@@ -433,33 +447,11 @@ def _handle_message(*, message: dict, config, store, backend, transport,
 
     reply = outcome.reply if outcome is not None else (
         "I can't take files, voice notes or locations on this line — text only.")
-    _safe_service_reply(transport, sender, reply, config, store, now=now)
+    _accept_and_reply(message_id, sender, reply, config=config, store=store,
+                      transport=transport, now=now, envelope=envelope)
     log_event(config.state_dir, "stranger_turn", tier=tier, seq=envelope["seq"],
               kind=kind, never_list=extra.get("never_list_category"))
     return {"outcome": kind, "tier": tier, "seq": envelope["seq"]}
-
-
-def _safe_service_reply(transport, to: str, text: str, config, store=None, *,
-                        now: datetime | None = None) -> None:
-    """Acks/replies are best-effort and journaled; never fatal, never retried.
-
-    Relies on ``store``'s verified inbound window (which rejects future-skewed
-    or malformed timestamps), so a spoofed/future timestamp never triggers an
-    outbound session reply.
-    """
-    try:
-        try:
-            transport.send_service_reply(to, text, now=now)
-        except TypeError:
-            transport.send_service_reply(to, text)
-    except OutsideServiceWindow as exc:
-        log_event(config.state_dir, "reply_window_expired", level="warn", detail=str(exc))
-    except PlatformBlocked as exc:
-        log_event(config.state_dir, "platform_blocked", level="error", detail=str(exc))
-        if store is not None:
-            store.kv_set("platform_blocked", "1")
-    except Exception as exc:
-        log_event(config.state_dir, "reply_failed", level="warn", error=str(exc))
 
 
 def verify_hub(query: dict, config: AliveConfig):
@@ -467,8 +459,10 @@ def verify_hub(query: dict, config: AliveConfig):
     mode = str((query or {}).get("hub.mode", ""))
     token = str((query or {}).get("hub.verify_token", ""))
     challenge = str((query or {}).get("hub.challenge", ""))
-    expected = config.verify_token or "\x00"
-    if mode == "subscribe" and hmac.compare_digest(token, expected):
+    expected = config.verify_token
+    # an unconfigured token must match nothing; bytes so non-ASCII can't raise
+    if (expected and mode == "subscribe"
+            and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))):
         return 200, challenge.encode("utf-8")
     log_event(config.state_dir, "verify_refused", level="warn")
     return 403, b"forbidden"
@@ -491,13 +485,6 @@ def handle_request(method: str, headers: dict, raw_body: bytes, *,
     if method.upper() != "POST":
         return 405, b"method not allowed"
 
-    # heal any deferred pushes first — best-effort, never fatal
-    try:
-        push_backlog(config, backend)
-    except Exception as exc:
-        log_event(config.state_dir, "spool_backlog_failed", level="warn",
-                  error=str(exc))
-
     # --- size cap before anything else --------------------------------------
     if len(raw_body) > config.max_body_bytes:
         log_event(config.state_dir, "oversize_body", level="warn",
@@ -509,6 +496,13 @@ def handle_request(method: str, headers: dict, raw_body: bytes, *,
     if not verify_signature(raw_body, signature, config.wa_app_secret):
         log_event(config.state_dir, "bad_signature", level="warn")
         return 403, b"forbidden"
+
+    # heal any deferred pushes first — best-effort, never fatal
+    try:
+        push_backlog(config, backend)
+    except Exception as exc:
+        log_event(config.state_dir, "spool_backlog_failed", level="warn",
+                  error=str(exc))
 
     # --- parse ----------------------------------------------------------------
     try:
@@ -545,7 +539,12 @@ def handle_request(method: str, headers: dict, raw_body: bytes, *,
                 continue
 
             for status_obj in value.get("statuses") or []:
-                _handle_status(status_obj=status_obj, config=config, store=store)
+                try:
+                    _handle_status(status_obj=status_obj, config=config, store=store)
+                except Exception as exc:
+                    log_event(config.state_dir, "status_write_failed", level="error",
+                              error=str(exc))
+                    return 503, b"temporarily unavailable"
 
             # Map wa_id -> profile.name so multi-contact batches never mis-attribute names
             profile_by_waid: dict[str, str] = {}
@@ -571,7 +570,6 @@ def handle_request(method: str, headers: dict, raw_body: bytes, *,
                                               store=store, backend=backend,
                                               transport=transport, now=now)
                 except Exception as exc:
-                    store.unsee(str((message or {}).get("id", "")))
                     log_event(config.state_dir, "durable_write_failed",
                               level="error", error=str(exc))
                     return 503, b"temporarily unavailable"

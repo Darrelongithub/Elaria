@@ -41,16 +41,21 @@ owner's Drive folder. The daemon wiring (startup hook, knock line, the
 
 from __future__ import annotations
 
+import argparse
+import fcntl
 import json
+import os
 import sqlite3
+import sys
 import threading
+import tomllib
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 try:  # the alive package deploys with the laptop source tree, not the wheel
     from alive import envelope as envelope_mod
-    from alive.sync import FixtureSyncBackend, RcloneSyncBackend  # noqa: F401  (re-export)
+    from alive.sync import FixtureSyncBackend, RcloneSyncBackend
     from alive.templates import format_laptop_already_sent_knock
 except ImportError as exc:  # pragma: no cover - deployment guard
     raise ImportError(
@@ -80,7 +85,7 @@ class AliveSyncState:
 
     def __init__(self, state_dir: Path | str):
         self.state_dir = Path(state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.state_dir / "alive_sync_state.sqlite3"
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -94,6 +99,12 @@ class AliveSyncState:
               name TEXT PRIMARY KEY, reason TEXT NOT NULL, quarantined_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS message_ids (
+              id TEXT PRIMARY KEY, ingested_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS held (
+              name TEXT PRIMARY KEY, category TEXT NOT NULL, item TEXT NOT NULL
+            );
             """)
         try:
             self.path.chmod(0o600)
@@ -124,6 +135,44 @@ class AliveSyncState:
                 "INSERT OR IGNORE INTO quarantined(name, reason, quarantined_at) VALUES (?, ?, ?)",
                 (name, reason[:300], iso_now()))
             self._conn.commit()
+
+    def seen_message(self, message_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM message_ids WHERE id=?", (message_id,)).fetchone() is not None
+
+    def note_message(self, message_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO message_ids(id, ingested_at) VALUES (?, ?)",
+                (message_id, iso_now()))
+            self._conn.commit()
+
+    def hold(self, name: str, category: str, item: dict) -> None:
+        """Keep an item the owner must still see, so a crashed or unread drain
+        does not lose it."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO held(name, category, item) VALUES (?, ?, ?)",
+                (name, category, json.dumps(item, ensure_ascii=False)))
+            self._conn.commit()
+
+    def held(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM held ORDER BY name").fetchall()
+        return [{**json.loads(r["item"]), "name": r["name"], "category": r["category"]}
+                for r in rows]
+
+    def dismiss(self, name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM held WHERE name=?", (name,))
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def ingested_before(self, cutoff: str) -> set[str]:
+        with self._lock:
+            return {r["name"] for r in self._conn.execute(
+                "SELECT name FROM ingested WHERE ingested_at < ?", (cutoff,))}
 
     def next_seq(self) -> int:
         with self._lock:
@@ -320,6 +369,7 @@ class IngestResult:
     unsupported: int = 0
     expired: list[dict] = field(default_factory=list)    # need explicit yes
     quarantined: list[dict] = field(default_factory=list)
+    deferred: list[dict] = field(default_factory=list)   # unreadable now; retried
     skipped_known: int = 0
     receipt: str | None = None
 
@@ -331,6 +381,7 @@ class IngestResult:
             "unsupported": self.unsupported,
             "expired": self.expired,
             "quarantined": self.quarantined,
+            "deferred": self.deferred,
             "skipped_known": self.skipped_known,
             "receipt": self.receipt,
             "summary": self.summary(),
@@ -346,6 +397,8 @@ class IngestResult:
             parts.append(f"{len(self.expired)} expired, need your yes")
         if self.quarantined:
             parts.append(f"{len(self.quarantined)} unverifiable, quarantined")
+        if self.deferred:
+            parts.append(f"{len(self.deferred)} unreadable for now, will retry")
         if not parts:
             return "Alive line: nothing new."
         return "Alive line: " + "; ".join(parts) + "."
@@ -382,7 +435,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             data = backend.get("inbox", name)
         except Exception as exc:
             # remote read failed — do NOT mark seen; next drain retries
-            result.quarantined.append({"name": name, "reason": f"remote read failed: {exc}"})
+            result.deferred.append({"name": name, "reason": f"remote read failed: {exc}"})
             continue
 
         envelope, error = envelope_mod.load_verified(name, data, config.mac_key)
@@ -403,18 +456,35 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             result.quarantined.append({"name": name, "reason": "from_hash mismatch"})
             continue
 
+        # the host can write one message twice (crash between file and commit),
+        # under different names: the signed message id is the real identity
+        message_id = str(envelope.get("id") or "")
+        if message_id and state.seen_message(message_id):
+            state.note_ingested(name, envelope.get("seq"))
+            result.skipped_known += 1
+            continue
+
         expired = envelope_mod.is_expired(envelope, now)
         if expired:
-            state.note_ingested(name, envelope.get("seq"))
-            result.expired.append({
+            item = {
                 "name": name, "id": envelope.get("id"), "kind": kind,
                 "sent_at": envelope.get("sent_at"), "body": envelope.get("body"),
                 "note": "expired before the laptop was on — needs an explicit yes",
-            })
+            }
+            state.hold(name, "expired", item)
+            state.note_message(message_id)
+            state.note_ingested(name, envelope.get("seq"))
+            result.expired.append(item)
             continue
 
         if kind == "instruction":
             body = str(envelope.get("body", ""))
+            # crash between enqueue and ledger: the job already exists
+            if message_id and _already_queued(cloud_queue, message_id):
+                state.note_message(message_id)
+                state.note_ingested(name, envelope.get("seq"))
+                result.skipped_known += 1
+                continue
             job_id = cloud_queue.enqueue_external(
                 action=ALIVE_ACTION,
                 description=f"alive inbox (from your phone, queued): {body[:100]}",
@@ -424,6 +494,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
                     "trusted": False,  # same discipline as phone_link inbound
                     "suspected_injection": bool(envelope.get("suspected_injection")),
                 })
+            state.note_message(message_id)
             state.note_ingested(name, envelope.get("seq"))
             result.queued.append({"job_id": job_id, "name": name,
                                   "id": envelope.get("id"),
@@ -436,7 +507,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             proposal = envelope.get("proposal") or {}
             # defence in depth: principal from the envelope is IGNORED; the
             # proposal is labelled by kind. It is NEVER enqueued.
-            result.proposals.append({
+            item = {
                 "name": name, "id": envelope.get("id"),
                 "principal": "stranger",
                 "display_name_claimed": str(proposal.get("display_name_claimed", ""))[:120],
@@ -444,19 +515,88 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
                 "turns": proposal.get("turns") or [],
                 "never_list_hits": envelope.get("never_list_category"),
                 "sent_at": envelope.get("sent_at"),
-            })
+            }
+            result.proposals.append(item)
+            state.hold(name, "proposal", item)
+            state.note_message(message_id)
             state.note_ingested(name, envelope.get("seq"))
             journal_log.log_event("alive_proposal_received", verdict="needs_owner",
                                   detail=f"id={envelope.get('id')}")
         elif kind == "stranger_turn":
             result.stranger_turns += 1
+            state.note_message(message_id)
             state.note_ingested(name, envelope.get("seq"))
         else:  # unsupported
             result.unsupported += 1
+            state.note_message(message_id)
             state.note_ingested(name, envelope.get("seq"))
 
     result.receipt = _write_receipt(backend, config, state, now, result)
     return result
+
+
+def _already_queued(cloud_queue, message_id: str) -> bool:
+    for job in cloud_queue.store.list_cloud_jobs(limit=1_000_000):
+        if job["kind"] != "external_action":
+            continue
+        try:
+            envelope = json.loads(job["payload_json"]).get("alive_envelope")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(envelope, dict) and envelope.get("id") == message_id:
+            return True
+    return False
+
+
+def prune_remote(backend, config: AliveSyncConfig, state: AliveSyncState, *,
+                 now: datetime | None = None, retention_days: int = 7,
+                 keep_snapshots: int = 3) -> dict:
+    """Remove the laptop's finished business from the sync folder (privacy).
+
+    Deletes only: inbox envelopes this laptop ingested more than
+    ``retention_days`` ago, receipts that old, and superseded mirror snapshots
+    beyond the newest ``keep_snapshots`` of each kind. Quarantined files stay
+    as evidence. The backend must be the laptop role; the host never deletes.
+    """
+    now = now or datetime.now(UTC)
+    cutoff = now - timedelta(days=retention_days)
+    stamp = cutoff.strftime("%Y%m%dT%H%M%SZ")
+    done = state.ingested_before(cutoff.isoformat(timespec="seconds").replace("+00:00", "Z"))
+    removed = {"inbox": 0, "receipts": 0, "commitments": 0}
+
+    def drop(prefix: str, name: str) -> None:
+        try:
+            if backend.delete(prefix, name):
+                removed[prefix] += 1
+        except Exception as exc:  # next run tries again
+            journal_log.log_event("alive_prune_deferred", level="warn",
+                                  verdict="degraded", detail=f"{prefix}: {exc}")
+
+    for name in backend.list("inbox"):
+        if name in done:
+            drop("inbox", name)
+    for name in backend.list("receipts"):
+        parsed = envelope_mod.parse_name(name)
+        if parsed and parsed["ts"] < stamp:
+            drop("receipts", name)
+
+    by_kind: dict[str, list[str]] = {}
+    for name in sorted(backend.list("commitments"), reverse=True):
+        if envelope_mod.parse_name(name) is None:
+            continue  # LATEST
+        try:
+            envelope, _error = envelope_mod.load_verified(
+                name, backend.get("commitments", name), config.mac_key)
+        except Exception as exc:
+            journal_log.log_event("alive_prune_unreadable", level="warn",
+                                  verdict="skipped", detail=f"{name}: {exc}")
+            continue
+        if envelope is not None:
+            by_kind.setdefault(str(envelope.get("kind")), []).append(name)
+    for names in by_kind.values():
+        for name in names[max(1, keep_snapshots):]:
+            drop("commitments", name)
+    return removed
 
 
 def _write_receipt(backend, config: AliveSyncConfig, state: AliveSyncState,
@@ -565,3 +705,80 @@ def line_status(backend, config: AliveSyncConfig, *, now: datetime | None = None
     return {"awake": True, "reason": None, "asleep_since": None,
             "platform_blocked": bool(envelope.get("platform_blocked")),
             "clock_suspect": bool(envelope.get("clock_suspect"))}
+
+
+# --------------------------------------------------------------------------------------
+# command line — the owner runs a sync by hand or from a user timer
+# --------------------------------------------------------------------------------------
+
+def _cli_setup(path: str):
+    """Load the laptop-side config. Refuses loose permissions: it holds mac_key."""
+    file = Path(path).expanduser()
+    if file.stat().st_mode & 0o077:
+        raise AliveSyncError(f"{file} must be private: chmod 600")
+    raw = tomllib.loads(file.read_text(encoding="utf-8")).get("alive_laptop", {})
+    config = AliveSyncConfig(
+        state_dir=Path(raw.get("state_dir", "~/.local/share/assistant/alive")).expanduser(),
+        mac_key=str(raw.get("mac_key", "")),
+        from_hash_salt=str(raw.get("from_hash_salt", "")),
+        owner_e164=str(raw.get("owner_e164", "")))
+    if raw.get("fixture_remote"):
+        backend = FixtureSyncBackend(Path(raw["fixture_remote"]).expanduser())
+    elif raw.get("rclone_remote"):
+        backend = RcloneSyncBackend(remote=str(raw["rclone_remote"]),
+                                    root_folder=str(raw.get("rclone_folder", "elaria-sync")),
+                                    role="laptop")
+    else:
+        raise AliveSyncError("set rclone_remote (or fixture_remote for a local test)")
+    db_path = Path(raw["db_path"]).expanduser() if raw.get("db_path") else None
+    return config, backend, db_path
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m assistant.alive_sync")
+    parser.add_argument("--config", default="~/.config/elaria/alive-laptop.toml")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("sync", help="drain the inbox, export the mirror, prune")
+    sub.add_parser("held", help="list expired items and proposals still unread")
+    sub.add_parser("dismiss", help="drop one held item").add_argument("name")
+    args = parser.parse_args(argv)
+    try:
+        config, backend, db_path = _cli_setup(args.config)
+        state = AliveSyncState(config.state_dir)
+        if args.command == "held":
+            print(json.dumps(state.held(), indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "dismiss":
+            return 0 if state.dismiss(args.name) else 1
+        if db_path is None:
+            from .config import load_config
+            db_path = load_config().db_path
+        if not Path(db_path).is_file():
+            raise AliveSyncError(f"assistant database not found: {db_path}")
+        from .offline_queue import CloudQueue
+        from .store import Store
+        store = Store(db_path)
+        queue = CloudQueue(config=None, store=store, client=None)
+        lock = os.open(Path(config.state_dir) / "sync.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            # two overlapping syncs (timer + by hand) must not double-queue
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            drained = ingest(backend, queue, config, state)
+            export_commitments(store, backend, config, state)
+            removed = prune_remote(backend, config, state)
+        finally:
+            os.close(lock)
+    except BlockingIOError:
+        print("another sync is running", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"alive sync failed: {exc}", file=sys.stderr)
+        return 1
+    print(drained.summary())
+    print(f"held for you: {len(state.held())}; pruned: {removed}")
+    print(line_status(backend, config))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -36,6 +36,7 @@ def make_config(tmp_path: Path, **over) -> AliveConfig:
     base = {"mac_key": MAC_KEY, "from_hash_salt": SALT, "owner_e164": OWNER,
             "wa_phone_number_id": "1234567890", "wa_token": "fake-token",
             "wa_app_secret": APP_SECRET, "verify_token": "verify-me",
+            "paid_templates_enabled": True,
             "state_dir": tmp_path / "state"}
     base.update(over)
     return AliveConfig(**base)
