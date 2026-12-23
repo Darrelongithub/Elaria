@@ -784,3 +784,164 @@ def test_glib_loop_surfaces_a_tick_exception_instead_of_stalling():
     with pytest.raises(obs.WatchClosed):
         loop.run(tick, 50)
     assert quits == [True]
+
+
+# ---------------------------------------------------------------------------
+# disconnects: a bus that dies silently, and bounded drain amplification
+# ---------------------------------------------------------------------------
+def test_silent_bus_death_goes_dark_between_events():
+    """No event ever announces a dead bus; the liveness probe must (issue #218)."""
+    button = Node(Role.BUTTON, name="Cancel", rect=(10, 10, 80, 30))
+    atspi = Atspi(_app(_frame(children=[button])))
+    session, lines, clock = _child(atspi)
+    _settle(session, clock)
+    assert _deltas(lines, "nodes")[-1]["state"] == "live"
+
+    def dead_bus(index):
+        raise RuntimeError(CANARY)
+
+    atspi.get_desktop = dead_bus
+    clock.advance(obs.ATSPI_PROBE_S)
+    assert session.tick() is False
+    assert session.lost == "atspi-error"
+    assert _deltas(lines, "stale")[-1]["reason"] == "atspi-error"
+    # Dark for good: nothing after the loss can bring a window back.
+    before = len(lines)
+    session.on_node_event({"key": "0x1"})
+    session.sync()
+    assert session.tick() is False
+    assert len(lines) == before
+
+
+def test_workspace_flood_in_one_tick_coalesces_to_a_single_sync():
+    """A full queue of workspace events must not amplify into a sync each.
+
+    Before the fix, 1024 queued workspace events drained into 1024 full
+    syncs — 131,072 lines / ~21 MB in ONE tick, which defeats the queue
+    bound entirely (issue #218 bounded-buffering review).
+    """
+    clock = Clock()
+    records = {f"0x{i:x}": _record() for i in range(1, 129)}  # the 128 cap
+    lines: list[str] = []
+    session = obs.WatchSession(emit=lines.append, snapshot=lambda: records, now=clock)
+    source = obs.HyprlandSource("/nonexistent/.socket2.sock", session)
+    session.attach(source)
+    session.sync()
+    assert len(lines) == 128
+    for _ in range(obs.MAX_QUEUED_EVENTS):
+        assert source._offer("workspace", "2") is True
+
+    del lines[:]
+    assert session.tick() is True
+    deltas = _deltas(lines, "window")
+    assert len(deltas) == 128          # ONE pass over the windows, not 1024
+    assert {delta["seq"] for delta in deltas} == {2}
+    assert source._queue.qsize() == 0
+    assert session.lost is None
+
+
+# ---------------------------------------------------------------------------
+# realistic accessibility data: shaped like real applications, enum roles
+# ---------------------------------------------------------------------------
+def test_realistic_login_dialog_walks_to_tombstones_end_to_end(journal_stream):
+    """GTK-shaped login dialog: child walk → wire → daemon filter → RAM store."""
+    username = Node(Role.ENTRY, name="alice@example.com", rect=(20, 44, 260, 32))
+    password_label = Node(Role.LABEL, name="Password", rect=(20, 84, 80, 18))
+    password = Node(Role.PASSWORD_TEXT, name="LOGIN-CANARY-SECRET",
+                    rect=(20, 104, 260, 32))
+    login = Node(Role.BUTTON, name="Log In", rect=(20, 148, 90, 32))
+    status = Node(Role.STATIC, name="Sign in to continue", rect=(20, 184, 200, 16))
+    grid = Node(Role.PANEL, [username, password_label, password, login, status],
+                rect=(8, 8, 284, 184))
+    window = _frame("Sign in", [grid])
+    atspi = Atspi(_app(window))
+    session, lines, clock = _child(atspi, {"0x1": _record(title="Sign in")})
+    _settle(session, clock)
+
+    delta = _deltas(lines, "nodes")[-1]
+    assert delta["state"] == "live"
+    canary = "LOGIN-CANARY-SECRET"
+    assert canary not in "".join(lines) + journal_stream.getvalue()
+
+    store = WatchStore()
+    store.upsert_window(_store_window("0x1", title="Sign in",
+                                      seq=delta["seq"] - 1))
+    applied = [ingest_delta(row, "0x1") for row in delta["nodes"]]
+    assert all(item is not None for item in applied)
+    assert store.apply_nodes("0x1", delta["seq"], applied) is True
+    assert store.is_stale("0x1") is False
+
+    stored = store.view()
+    assert canary not in repr(stored)
+    tombstones = [item for item in stored if isinstance(item, Tombstone)]
+    assert [tombstone.role for tombstone in tombstones] == ["password text"]
+    by_role = {item.role: item for item in stored if not item.sensitive}
+    # D1: label and status text keep geometry only; controls keep names.
+    assert by_role["label"].name is None
+    assert by_role["static"].name is None
+    assert by_role["entry"].name == "alice@example.com"
+    assert by_role["button"].name == "Log In"
+
+    # A realistic state change re-walks the window with a gap-free seq.
+    del lines[:]
+    atspi.fire("object:state-changed:showing", Node(pid=42))
+    _settle(session, clock)
+    second = _deltas(lines, "nodes")[-1]
+    assert second["seq"] == delta["seq"] + 1
+    assert store.apply_nodes("0x1", second["seq"],
+                             [ingest_delta(row, "0x1") for row in second["nodes"]])
+    assert store.is_stale("0x1") is False
+    assert canary not in "".join(lines) + journal_stream.getvalue()
+
+
+def test_realistic_long_list_window_goes_stale_never_live():
+    """A file manager with hundreds of visible rows: over the caps, so the
+    whole window is dark — never a truncated live tree, canary or not."""
+    canary = "LIST-CANARY-SECRET"
+    second = _leaves(140)
+    second[0] = Node(Role.BUTTON, name=canary, rect=(0, 0, 10, 10))
+    window = _frame(
+        "Files",
+        [Node(Role.PANEL, _leaves(140), rect=(4, 4, 292, 96)),
+         Node(Role.PANEL, second, rect=(4, 104, 292, 96))],
+    )
+    session, lines, clock = _child(Atspi(_app(window)), {"0x1": _record(title="Files")})
+    _settle(session, clock)
+    assert _deltas(lines, "nodes") == []
+    assert _deltas(lines, "stale")[-1]["reason"] == "node-cap"
+    assert canary not in "".join(lines)
+
+
+def test_realistic_dashed_role_name_is_classified_as_password():
+    """PyGObject value_nick style names ("password-text") are sensitive."""
+    node = Sealed(Role.ENTRY, name=CANARY, rect=(30, 60, 210, 32))
+    node.get_role_name = lambda: "password-text"
+    rows = _walk(node)
+    assert node.reads == []  # the name is never requested
+    assert rows[1] == {"parent": 0, "role": "password text",
+                       "rect": [130.0, 110.0, 210.0, 32.0], "sensitive": True}
+
+
+def test_store_clear_drops_everything_for_the_halt_path():
+    """The BUILD-4 stop/lock halt path: clear() empties RAM in one call."""
+    store = WatchStore()
+    store.upsert_window(_store_window())
+    assert store.apply_nodes("w1", 1, _elements("w1", 3)) is True
+    assert store.total_nodes() == 3
+    store.clear()
+    assert store.window_count() == 0
+    assert store.total_nodes() == 0
+    assert store.view() == ()
+
+
+def test_desktop_disappearing_after_a_live_tree_goes_dark():
+    button = Node(Role.BUTTON, name="Cancel", rect=(10, 10, 80, 30))
+    atspi = Atspi(_app(_frame(children=[button])))
+    session, lines, clock = _child(atspi)
+    _settle(session, clock)
+    assert _deltas(lines, "nodes")[-1]["state"] == "live"
+    atspi.get_desktop = lambda _index: None
+    clock.advance(obs.ATSPI_PROBE_S)
+    assert session.tick() is False
+    assert session.lost == "atspi-error"
+    assert _deltas(lines, "stale")[-1]["reason"] == "atspi-error"

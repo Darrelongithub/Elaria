@@ -298,7 +298,6 @@ def test_a_200_without_a_whole_answer_is_an_error(router, server, name, reply, w
 @pytest.mark.parametrize("usage", [None, [], {"prompt_tokens": "n/a", "completion_tokens": -1}])
 def test_a_good_answer_survives_a_strange_token_count(router, server, usage):
     reply = chat("a whole answer", usage=usage)
-    del reply["choices"][0]["finish_reason"]  # nor does every provider send this
     server.reply = http(reply)
     assert ask(router, "groq").content == "a whole answer"
     assert (ledger(router)[0]["ok"], ledger(router)[0]["tokens_in"]) == (1, 0)
@@ -351,7 +350,7 @@ def test_nothing_is_sent_until_the_pause_a_provider_asked_for_is_over(
     with pytest.raises(RateLimited) as caught:
         ask(router, name)
     assert caught.value.retry_after == pytest.approx(pause, abs=2)
-    assert used(router, name) == 0
+    assert used(router, name) == 1  # a sent request may count against provider quota
     server.reply = http(chat("ok"))
 
     clock.now += caught.value.retry_after - 0.5
@@ -397,12 +396,12 @@ def test_a_pause_holds_for_the_other_routers_and_only_for_that_provider(new_rout
     (302, {"Location": "/elsewhere"}), (400, {}), (401, {}), (413, {}), (500, {}), (503, {}),
     (503, {"X-RateLimit-Reset": "60"}),  # a time long past does not ask for a pause
 ])
-def test_any_other_status_is_a_plain_failure_and_is_not_counted(router, server, status, headers):
+def test_any_other_status_is_a_plain_failure_and_sent_requests_are_counted(router, server, status, headers):
     server.reply = http({}, status, headers)
     for _ in range(2):  # no pause, no retry, no redirect followed
         with pytest.raises(AdapterFailure, match=f"HTTP {status}"):
             ask(router, "groq")
-    assert len(server.requests) == 2 and used(router) == 0
+    assert len(server.requests) == 2 and used(router) == 2
 
 
 # -- time limits ---------------------------------------------------------------------------------------
@@ -703,3 +702,45 @@ def test_a_slow_first_model_does_not_block_the_second(new_router, clock):
     assert isinstance(answer, PersonalityResponse) and answer.model == CHAT_INTENT
     paused = router.state.snapshot()[QuotaState.bucket("gemini", ESCALATION, clock.now)]
     assert paused["cooldown_until"] == clock.now + 30  # counted from the refusal, not from the call
+
+
+@pytest.mark.parametrize('finish', [None, 'tool_calls', 'unknown'])
+def test_unknown_completion_marker_never_claims_a_whole_answer(router, server, finish):
+    reply = chat('text without proof', finish_reason=finish)
+    if finish is None:
+        del reply['choices'][0]['finish_reason']
+    server.reply = http(reply)
+    with pytest.raises(ReplyRejected, match='did not confirm a complete answer'):
+        ask(router, 'groq')
+    assert used(router) == 1
+
+
+def test_dangling_quota_state_symlink_never_resets_or_overwrites(tmp_path):
+    path = tmp_path / 'quota.json'
+    victim = tmp_path / 'missing'
+    path.symlink_to(victim)
+    with pytest.raises(ProviderRoutingError, match='symlink'):
+        QuotaState(path, lambda: 1000.0)
+    assert path.is_symlink() and not victim.exists()
+
+
+def test_quota_temp_symlink_cannot_clobber_an_existing_file(tmp_path):
+    path = tmp_path / 'quota.json'
+    victim = tmp_path / 'victim'
+    victim.write_text('do not overwrite')
+    path.with_suffix('.tmp').symlink_to(victim)
+    state = QuotaState(path, lambda: 1000.0)
+    state.reserve('groq:model:1970-01-01', 10)
+    assert victim.read_text() == 'do not overwrite'
+    assert path.with_suffix('.tmp').is_symlink()
+
+
+def test_quota_lock_symlink_refuses_dispatch(tmp_path):
+    path = tmp_path / 'quota.json'
+    victim = tmp_path / 'victim'
+    victim.write_text('do not touch')
+    path.with_suffix('.lock').symlink_to(victim)
+    state = QuotaState(path, lambda: 1000.0)
+    with pytest.raises(ProviderRoutingError):
+        state.reserve('groq:model:1970-01-01', 10)
+    assert victim.read_text() == 'do not touch'

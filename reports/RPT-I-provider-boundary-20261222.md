@@ -1,3 +1,7 @@
+> Combined-review note: the working tree additionally counts requests once an
+> HTTP response is received, refuses replies without a confirmed stop marker,
+> and declares the direct httpcore dependency. Real providers remain unverified.
+
 # RPT-I — Provider boundary: exact text, time limits, empty answers, rate limits, concurrency
 
 2026-12-22, lane I, based on `e6385ab`. For combined review, not merged.

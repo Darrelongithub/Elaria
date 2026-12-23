@@ -2594,6 +2594,44 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(prog="assist", description=f"Elaria assistant CLI v{__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    relay_p = sub.add_parser("relay", help="inspect or freeze relay recovery metadata")
+    relay_sub = relay_p.add_subparsers(dest="relay_action", required=True)
+    relay_arm = relay_sub.add_parser("arm", help="arm explicit owner routes from a private JSON file")
+    relay_arm.add_argument("--file", required=True, help="owner-private JSON session setup")
+    relay_arm.add_argument("--confirm", action="store_true", required=True,
+                           help="confirm arming can start autonomous forwarding")
+    relay_status = relay_sub.add_parser("status", help="inspect running relay sessions")
+    relay_status.add_argument("--session-id", default=None)
+    relay_discover = relay_sub.add_parser("discover", help="list browser tab candidates without designating")
+    relay_discover.add_argument("--session-id", required=True)
+    relay_discover.add_argument("--offset", type=int, default=0)
+    relay_discover.add_argument("--limit", type=int, default=20)
+    relay_stop = relay_sub.add_parser("stop", help="stop a running relay session")
+    relay_stop.add_argument("session_id")
+    relay_inspect = relay_sub.add_parser("recovery", help="inspect delivery metadata without sending")
+    relay_inspect.add_argument("--session-id", default=None)
+    relay_inspect.add_argument("--fanout-id", default=None)
+    relay_inspect.add_argument("--fanout-offset", type=int, default=0)
+    relay_inspect.add_argument("--batch-offset", type=int, default=0)
+    relay_inspect.add_argument("--destination-offset", type=int, default=0)
+    relay_inspect.add_argument("--limit", type=int, default=20)
+    relay_inspect.add_argument("--archived", action="store_true")
+    relay_freeze = relay_sub.add_parser("freeze", help="stop and classify interrupted sends; never retry")
+    relay_freeze.add_argument("session_id")
+    relay_freeze.add_argument("--confirm", action="store_true", required=True,
+                              help="confirm the durable stop")
+    relay_review = relay_sub.add_parser(
+        "review", help="record manual review; does not prove delivery or retry")
+    relay_review.add_argument("session_id")
+    relay_review.add_argument("fanout_id")
+    relay_review.add_argument("--confirm", action="store_true", required=True,
+                              help="confirm that you reviewed this fan-out")
+    relay_archive = relay_sub.add_parser(
+        "archive", help="archive reviewed frozen fan-out metadata")
+    relay_archive.add_argument("session_id")
+    relay_archive.add_argument("fanout_id")
+    relay_archive.add_argument("--confirm", action="store_true", required=True,
+                               help="confirm the move into durable archive")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
     status_p = sub.add_parser("status", help="daemon health")
@@ -3097,6 +3135,76 @@ def main(argv: list[str] | None = None) -> int:
             text, ok = render(Ladder(config).run(args.chain))
             print(text)
             return 0 if ok else 1
+
+        if args.command == "relay":
+            if args.relay_action == "arm":
+                import stat
+
+                # The file contains owner instructions and tab identities.
+                # Refuse symlinks, special files and shared files; bound the
+                # read before parsing and never echo its content.
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                if not hasattr(os, "O_NOFOLLOW"):
+                    print("assist relay arm: safe file opening unavailable", file=sys.stderr)
+                    return 2
+                fd = os.open(Path(args.file).expanduser(), flags)
+                try:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_nlink != 1):
+                        print("assist relay arm: setup must be an owner-private regular file", file=sys.stderr)
+                        return 2
+                    with os.fdopen(fd, "rb", closefd=False) as stream:
+                        data = stream.read(256 * 1024 + 1)
+                    if len(data) > 256 * 1024:
+                        print("assist relay arm: setup exceeds size limit", file=sys.stderr)
+                        return 2
+                    try:
+                        params = json.loads(data)
+                    except (ValueError, UnicodeError):
+                        print("assist relay arm: setup must be valid UTF-8 JSON", file=sys.stderr)
+                        return 2
+                    if type(params) is not dict:
+                        print("assist relay arm: setup must be a JSON object", file=sys.stderr)
+                        return 2
+                    frame = json.dumps({"id": 1, "method": "relay.arm", "params": params})
+                    if len(frame.encode("utf-8")) + 1 > 60_000:
+                        print("assist relay arm: setup exceeds daemon request frame limit", file=sys.stderr)
+                        return 2
+                finally:
+                    os.close(fd)
+                method = "relay.arm"
+            elif args.relay_action == "status":
+                method = "relay.status"
+                params = {"session_id": args.session_id}
+            elif args.relay_action == "stop":
+                method = "relay.stop"
+                params = {"session_id": args.session_id}
+            elif args.relay_action == "discover":
+                method = "relay.discover"
+                params = {"session_id": args.session_id, "offset": args.offset, "limit": args.limit}
+            elif args.relay_action == "recovery":
+                method = "relay.recovery"
+                params = {"session_id": args.session_id, "fanout_id": args.fanout_id,
+                          "fanout_offset": args.fanout_offset, "batch_offset": args.batch_offset,
+                          "destination_offset": args.destination_offset, "limit": args.limit,
+                          "archived": args.archived}
+            elif args.relay_action == "freeze":
+                method = "relay.freeze"
+                params = {"session_id": args.session_id, "confirm": args.confirm}
+            else:
+                method = "relay.review" if args.relay_action == "review" else "relay.archive"
+                params = {"session_id": args.session_id, "fanout_id": args.fanout_id,
+                          "confirm": args.confirm}
+            try:
+                result = call(config.socket_path, method, params,
+                              timeout=90.0 if args.relay_action == "arm" else 30.0)
+            except DaemonOutcomeUnknown as exc:
+                print(f"assist relay {args.relay_action}: outcome unknown; do not retry blindly; "
+                      f"inspect status and recovery: {exc}", file=sys.stderr)
+                return 1
+            print(json.dumps(result, indent=2))
+            return 0 if result.get("ok") else 1
 
         if args.command == "status":
             if args.waybar and args.follow:

@@ -18,7 +18,24 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
-_LOCK = threading.Lock()
+class _NullLock:
+    """Fallback when real threads are unavailable (Cloudflare Python Workers
+    run on Pyodide, where ``threading`` locks are not functional). The journal
+    is append-only and Workers isolates are single-request-at-a-time for this
+    layer's synchronous sections, so an unguarded append degrades to possible
+    line interleaving on that platform — never to a crash at import time."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+try:
+    _LOCK = threading.Lock()
+except Exception:  # pragma: no cover - Pyodide/Workers only
+    _LOCK = _NullLock()
 # free-text fields can echo a number back from Meta or a sync tool
 _FREE_TEXT = ("error", "detail", "reason")
 _PHONE = re.compile(r"(?<![\w.])\+?\d{9,15}(?![\w.])")

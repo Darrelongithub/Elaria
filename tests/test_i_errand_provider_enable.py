@@ -177,7 +177,7 @@ async def test_errand_groq_failure_falls_back_to_journaled_gemini(
             "inspections", "partially_read", "parse_failures", "inferred",
             "confirmed", "point_outcomes", "questions_answered",
             "unanswered_or_unasked", "injection_signals_seen", "budget_used",
-            "summary",
+            "summary", "groups", "grouping", "coverage", "unconfirmed_candidates",
         }
         if failure == "rate_limited":
             routed = [r for r in provider_cost_report(store)["rows"]

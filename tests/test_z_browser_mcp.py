@@ -751,9 +751,12 @@ def test_window_designation_fail_closed_when_unknown():
     assert exc.value.reason == "window_identity_unavailable"
     host.designate_window(None)
     assert host.probe(tab_id)["origin"] == ARENA
-    # Parser captures a window id when a future tool surface prints one.
-    info = host._parse_tab_line('* 55 "T" — https://x.example/chat/a (window 7, yours)')
-    assert info is not None and info.window_id == 7 and info.window_known is True
+    # A page-controlled title, URL or ambiguous text cannot prove window identity.
+    for line in ('* 55 "window 7" — https://x.example/chat/a (yours)',
+                 '* 55 "T" — https://x.example/chat/a?window 7 (yours)',
+                 '* 55 "T" — https://x.example/chat/a (window 7, yours)'):
+        info = host._parse_tab_line(line)
+        assert info is not None and info.window_id is None and info.window_known is False
 
 
 def test_stop_latch_and_extension_pause_mapping():
@@ -1381,3 +1384,403 @@ def test_browser_mcp_concurrent_ledger_batch_merges_preserve_durable():
     assert state["ledger"]["a1"]["state"] == "uncertain"
     assert state["ledger"]["a1"]["reason"] == "readback_timeout"
     assert state["batches"]["b1"]["state"] == "uncertain"
+
+
+def test_stop_during_final_readback_never_confirms_or_retries():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    scan = transport._scan_candidates
+
+    def stop_after_scan(*args):
+        result = scan(*args)
+        if result[0]:
+            transport.stop("s1")
+        return result
+
+    transport._scan_candidates = stop_after_scan
+    out = transport.send(binding, "hello", attempt_id="stop-final-readback")
+    assert out.state is SendState.UNCERTAIN
+    assert transport._load()["ledger"][out.attempt_id]["state"] == "uncertain"
+    assert transport.batch_status("stop-final-readback")["complete"] is False
+    assert transport.send(binding, "hello", attempt_id="stop-final-readback").state is not SendState.CONFIRMED
+    assert page.clicks == 1
+
+
+def test_stop_during_confirmation_storage_is_not_a_receipt():
+    class PausingReceiptStorage(DictStorage):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.armed = True
+
+        def set(self, key, value):
+            super().set(key, value)
+            if self.armed and any(e.get("state") == "confirmed"
+                                  for e in value.get("ledger", {}).values()):
+                self.armed = False
+                self.entered.set()
+                assert self.release.wait(5)
+
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage()
+    storage = PausingReceiptStorage()
+    transport = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock(), storage=storage)
+    binding = designate(transport, server.add_tab(page))
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        transport.send(binding, "hello", attempt_id="stop-storage")), daemon=True)
+    worker.start()
+    assert storage.entered.wait(5)
+    # The provisional write must not be observable as a confirmed receipt.
+    assert transport._load()["ledger"]["stop-storage"]["state"] == "dispatched"
+    assert transport.latch_stop("s1") is True
+    assert transport.status("s1")["state"] == "STOPPED"
+    assert transport._load()["ledger"]["stop-storage"]["state"] == "dispatched"
+    storage.release.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert results[0].state is SendState.UNCERTAIN
+    state = transport._load()
+    assert state["ledger"]["stop-storage"]["state"] == "uncertain"
+    assert state["batches"]["stop-storage"]["state"] == "uncertain"
+    assert not transport.batch_status("stop-storage")["complete"]
+    assert page.clicks == 1
+
+
+def test_stop_after_durable_confirmation_preserves_receipt():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    outcome = transport.send(binding, "hello", attempt_id="confirmed-before-stop")
+    assert outcome.state is SendState.CONFIRMED
+    transport.stop("s1")
+    assert transport._load()["ledger"]["confirmed-before-stop"]["state"] == "confirmed"
+    assert transport.batch_status("confirmed-before-stop")["complete"] is True
+
+
+def test_long_send_stops_after_first_confirmed_part_without_resending():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    assert transport.register_long_message_evidence(
+        binding, single_draft_capacity_chars=1000, continuation_verified=True)["ok"]
+    mark = transport._mark_confirmed
+
+    def stop_after_receipt(*args, **kwargs):
+        result = mark(*args, **kwargs)
+        transport.stop("s1")
+        return result
+
+    transport._mark_confirmed = stop_after_receipt
+    text = "x" * 1500
+    outcome = transport.send(binding, text, attempt_id="long-stop", portion_consent=True)
+    assert outcome.state is SendState.STOPPED
+    assert outcome.parts_confirmed == 1 and outcome.parts_total == 2
+    assert page.clicks == 1
+    assert [row["text"] for row in page.rows] == [text[:1000]]
+    assert transport.batch_status("long-stop")["complete"] is False
+    assert transport.send(binding, text, attempt_id="long-stop", portion_consent=True).state is not SendState.CONFIRMED
+    assert page.clicks == 1
+
+
+def test_stop_during_final_probe_of_later_part_is_uncertain():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    assert transport.register_long_message_evidence(
+        binding, single_draft_capacity_chars=1000, continuation_verified=True)["ok"]
+    scan = transport._scan_candidates
+
+    def stop_during_second_part(*args):
+        result = scan(*args)
+        if result[0] and page.clicks == 2:
+            transport.stop("s1")
+        return result
+
+    transport._scan_candidates = stop_during_second_part
+    outcome = transport.send(binding, "x" * 1500, attempt_id="long-uncertain", portion_consent=True)
+    assert outcome.state is SendState.UNCERTAIN
+    assert outcome.parts_confirmed == 1 and outcome.parts_total == 2
+    state = transport._load()
+    assert state["ledger"]["long-uncertain-p0"]["state"] == "confirmed"
+    assert state["ledger"]["long-uncertain-p1"]["state"] == "uncertain"
+    assert not transport.batch_status("long-uncertain")["complete"]
+    assert page.clicks == 2
+
+
+def test_storage_error_after_write_never_exposes_in_process_confirmation():
+    class FailingReceiptStorage(DictStorage):
+        def set(self, key, value):
+            super().set(key, value)
+            if any(e.get("state") == "confirmed" for e in value.get("ledger", {}).values()):
+                raise OSError("receipt write outcome unknown")
+
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage()
+    transport = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock(),
+                                   storage=FailingReceiptStorage())
+    binding = designate(transport, server.add_tab(page))
+    with pytest.raises(OSError, match="receipt write outcome unknown"):
+        transport.send(binding, "hello", attempt_id="failed-receipt")
+    assert transport.status("s1")["state"] == "STOPPED"
+    assert transport._load()["ledger"]["failed-receipt"]["state"] == "uncertain"
+    assert not transport.batch_status("failed-receipt")["complete"]
+    assert page.clicks == 1
+
+
+@pytest.mark.parametrize("drop_ack", [False, True])
+def test_worker_stop_queued_during_readback_is_drained_before_confirmation(drop_ack):
+    server, host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    if drop_ack:
+        server.drop_click = "deliver"
+    events = []
+
+    def poll_events():
+        result = events[:]
+        events.clear()
+        return result
+
+    host.poll_events = poll_events
+    scan = transport._scan_candidates
+
+    def enqueue_stop(*args):
+        result = scan(*args)
+        if result[0]:
+            events.append({"event": "session_stopped", "sessionId": "s1", "reason": "owner_stop"})
+        return result
+
+    transport._scan_candidates = enqueue_stop
+    out = transport.send(binding, "hello", attempt_id="worker-stop")
+    assert out.state is SendState.UNCERTAIN
+    assert transport.status("s1")["state"] == "STOPPED"
+    assert transport._load()["ledger"]["worker-stop"]["state"] == "uncertain"
+    assert page.clicks == 1
+
+
+def test_stop_during_reconciliation_keeps_receipt_uncertain():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    server.drop_click = "lose"
+    first = transport.send(binding, "hello", attempt_id="reconcile-stop", deadline_seconds=1)
+    assert first.state is SendState.UNCERTAIN
+    page.seed("owner", "hello")  # fake delayed readback; no new click
+    scan = transport._scan_candidates
+
+    def stop_after_scan(*args):
+        result = scan(*args)
+        if result[0]:
+            transport.stop("s1")
+        return result
+
+    transport._scan_candidates = stop_after_scan
+    out = transport.reconcile(binding, "reconcile-stop")
+    assert out.state is SendState.UNCERTAIN
+    assert transport._load()["ledger"]["reconcile-stop"]["state"] == "uncertain"
+    assert not transport.batch_status("reconcile-stop")["complete"]
+    assert page.clicks == 1
+
+
+def test_stop_during_final_host_probe_never_confirms():
+    server, host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    scan, probe = transport._scan_candidates, host.probe
+    scanned = False
+
+    def remember_scan(*args):
+        nonlocal scanned
+        result = scan(*args)
+        scanned = bool(result[0])
+        return result
+
+    def stop_in_final_probe(tab_id):
+        result = probe(tab_id)
+        if scanned:
+            transport.stop("s1")
+        return result
+
+    transport._scan_candidates = remember_scan
+    host.probe = stop_in_final_probe
+    outcome = transport.send(binding, "hello", attempt_id="stop-in-probe")
+    assert outcome.state is SendState.UNCERTAIN
+    assert transport._load()["ledger"]["stop-in-probe"]["state"] == "uncertain"
+    assert not transport.batch_status("stop-in-probe")["complete"]
+    assert page.clicks == 1
+
+
+@pytest.mark.parametrize("fail_at_final", [False, True])
+def test_applied_then_failed_receipt_is_uncertain_after_reopen(fail_at_final):
+    class OneFailure(DictStorage):
+        failed = False
+
+        def set(self, key, value):
+            super().set(key, value)
+            entry = value.get("ledger", {}).get("write-error", {})
+            final = entry.get("state") == "confirmed" and not entry.get("receipt_pending")
+            provisional = entry.get("state") == "confirmed" and entry.get("receipt_pending")
+            if not self.failed and (final if fail_at_final else provisional):
+                self.failed = True
+                raise OSError("write may have applied")
+
+    storage = OneFailure()
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage()
+    host = BrowserMcpHost(server)
+    transport = ScopedTabTransport(host, clock=FakeClock(), storage=storage)
+    binding = designate(transport, server.add_tab(page))
+    with pytest.raises(OSError, match="may have applied"):
+        transport.send(binding, "hello", attempt_id="write-error")
+    reopened = ScopedTabTransport(host, clock=FakeClock(), storage=storage)
+    state = reopened._load()
+    assert state["ledger"]["write-error"]["state"] == "uncertain"
+    assert state["stopped"]["s1"] == "storage_error"
+    assert not reopened.batch_status("write-error")["complete"]
+    assert page.clicks == 1
+
+
+def test_competing_transport_recovery_cannot_create_false_confirmation():
+    class PausingStorage(DictStorage):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.once = True
+
+        def set(self, key, value):
+            super().set(key, value)
+            if self.once and any(e.get("receipt_pending") for e in value.get("ledger", {}).values()):
+                self.once = False
+                self.entered.set()
+                assert self.release.wait(5)
+
+    storage = PausingStorage()
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage()
+    host = BrowserMcpHost(server)
+    sender = ScopedTabTransport(host, clock=FakeClock(), storage=storage)
+    other = ScopedTabTransport(host, clock=FakeClock(), storage=storage)
+    binding = designate(sender, server.add_tab(page))
+    outcomes = []
+    thread = threading.Thread(target=lambda: outcomes.append(
+        sender.send(binding, "hello", attempt_id="competing")), daemon=True)
+    thread.start()
+    assert storage.entered.wait(5)
+    assert other.recover_inflight("s1") == ["competing"]
+    storage.release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert outcomes[0].state is SendState.UNCERTAIN
+    assert sender._load()["ledger"]["competing"]["state"] == "uncertain"
+    assert not sender.batch_status("competing")["complete"]
+    assert page.clicks == 1
+
+
+def test_batch_completion_rechecks_all_part_receipts():
+    server, _host, _clock, transport = make_world()
+    page = FakeMcpPage()
+    binding = designate(transport, server.add_tab(page))
+    mark = transport._mark_confirmed
+
+    def contradict_after_confirmation(*args, **kwargs):
+        outcome = mark(*args, **kwargs)
+        state = transport._load()
+        entry = state["ledger"][outcome.attempt_id]
+        entry.update(state="uncertain", reason="test_concurrent_change", node_id=None)
+        transport._save(state)
+        return outcome
+
+    transport._mark_confirmed = contradict_after_confirmation
+    outcome = transport.send(binding, "hello", attempt_id="part-downgraded")
+    assert outcome.state is SendState.UNCERTAIN
+    assert not transport.batch_status("part-downgraded")["complete"]
+    assert page.clicks == 1
+
+
+def test_concurrent_operations_cannot_switch_tab_between_staging_and_click():
+    server, host, _clock, _transport = make_world()
+    source = FakeMcpPage(path="/chat/a", conversation_key="a")
+    other = FakeMcpPage(path="/chat/b", conversation_key="b")
+    tab_a, tab_b = server.add_tab(source), server.add_tab(other)
+    staged, resume, probing, probed = (threading.Event() for _ in range(4))
+    results = []
+
+    def on_stage():
+        staged.set()
+        assert resume.wait(3)
+
+    source.on_stage = on_stage
+    identity = {"origin": source.origin, "conversationKey": "a",
+                "pageInstanceId": source.page_instance}
+
+    def send():
+        results.append(host.compose_and_send(tab_a, "safe text", "id", identity))
+
+    def probe():
+        probing.set()
+        results.append(host.probe(tab_b))
+        probed.set()
+
+    sender = threading.Thread(target=send)
+    observer = threading.Thread(target=probe)
+    sender.start()
+    assert staged.wait(3)
+    observer.start()
+    assert probing.wait(3)
+    try:
+        assert not probed.wait(0.1)
+    finally:
+        resume.set()
+        sender.join(3)
+        observer.join(3)
+    assert not sender.is_alive() and not observer.is_alive()
+    assert source.clicks == 1 and other.clicks == 0
+    assert results[0]["clicked"] is True and results[1]["conversationKey"] == "b"
+
+
+def test_stop_latches_while_a_serialized_browser_send_is_in_flight():
+    server, host, _clock, _transport = make_world()
+    page = FakeMcpPage()
+    tab = server.add_tab(page)
+    host.register_binding({"tabId": tab, "sessionId": "s"})
+    staged, resume = threading.Event(), threading.Event()
+    outcomes = []
+
+    def on_stage():
+        staged.set()
+        assert resume.wait(3)
+
+    page.on_stage = on_stage
+    identity = {"origin": page.origin, "conversationKey": page.conversation_key,
+                "pageInstanceId": page.page_instance}
+
+    def send():
+        try:
+            host.compose_and_send(tab, "safe text", "id", identity)
+        except PreDispatchRefused as exc:
+            outcomes.append(exc.reason)
+
+    thread = threading.Thread(target=send)
+    thread.start()
+    assert staged.wait(3)
+    host.stop_session("s")  # must not wait for the browser operation lock
+    resume.set()
+    thread.join(3)
+    assert not thread.is_alive() and outcomes == ["session_stopped"]
+    assert page.clicks == 0
+
+
+def test_binding_same_tab_to_two_live_sessions_cannot_override_stop_latch():
+    server, host, _clock, _transport = make_world()
+    tab = server.add_tab(FakeMcpPage())
+    host.register_binding({"tabId": tab, "sessionId": "first"})
+    with pytest.raises(HostError, match="tab_already_bound"):
+        host.register_binding({"tabId": tab, "sessionId": "second"})
+    host.stop_session("first")
+    host.register_binding({"tabId": tab, "sessionId": "second"})
+    with pytest.raises(HostError, match="session_stopped"):
+        host.register_binding({"tabId": tab, "sessionId": "first"})

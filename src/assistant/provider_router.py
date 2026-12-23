@@ -35,6 +35,8 @@ import os
 import queue
 import re
 import socket
+import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -532,12 +534,18 @@ def _post(provider: str, url: str, key: str, body: dict, max_bytes: int):
         failure.counted = transport.sent
         raise failure from exc
     status, pause = response.status_code, _pause_asked(response.headers)
-    if status == 429:
-        raise RateLimited(f"{provider} rate-limited (429)", pause)
-    if status == 503 and pause is not None:
-        raise RateLimited(f"{provider} is busy and asked for a pause (503)", pause)
+    if status == 429 or (status == 503 and pause is not None):
+        reason = (f"{provider} rate-limited (429)" if status == 429 else
+                  f"{provider} is busy and asked for a pause (503)")
+        failure = RateLimited(reason, pause)
+        # An HTTP response proves a request was sent, not that the
+        # provider spared it from a request/neuron quota.
+        failure.counted = True
+        raise failure
     if status != 200:
-        raise AdapterFailure(f"{provider} returned HTTP {status}")
+        failure = AdapterFailure(f"{provider} returned HTTP {status}")
+        failure.counted = True
+        raise failure
     if len(response.content) > max_bytes:
         raise ReplyRejected("diverted response exceeded the byte cap")
     return response
@@ -566,8 +574,10 @@ def _chat_completion(provider: str, req: ProviderRequest, *, url: str, key: str,
     error = _field(payload, "error") or _field(payload, "choices", 0, "error")
     code = _field(error, "code")
     if str(code) == "429":
-        raise RateLimited(f"{provider} rate-limited (429 inside its reply)",
-                          _pause_asked(response.headers))
+        failure = RateLimited(f"{provider} rate-limited (429 inside its reply)",
+                              _pause_asked(response.headers))
+        failure.counted = True
+        raise failure
     message = _field(payload, "choices", 0, "message")
     text = _field(message, "content")
     has_text = isinstance(text, str) and bool(text.strip())
@@ -587,6 +597,10 @@ def _chat_completion(provider: str, req: ProviderRequest, *, url: str, key: str,
         problem = "response shape was not understood"
     elif not has_text:
         problem = "sent an empty answer"
+    elif stopped != "stop":
+        # Text alone does not prove an incomplete or tool-directed reply
+        # finished normally. Unknown/missing end markers fail closed.
+        problem = "did not confirm a complete answer"
     usage = {"tokens_in": _count(_field(payload, "usage", "prompt_tokens")),
              "tokens_out": _count(_field(payload, "usage", "completion_tokens"))}
     request_id = str(_field(payload, "id") or "") or None
@@ -767,7 +781,11 @@ class QuotaState:
         self._load()
 
     def _load(self) -> None:
-        if self.path is None or not self.path.exists():
+        if self.path is None:
+            return
+        if self.path.is_symlink():
+            raise ProviderRoutingError("provider quota state cannot be a symlink")
+        if not self.path.exists():
             return
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
@@ -782,7 +800,9 @@ class QuotaState:
                         or isinstance(used, bool)
                         or not math.isfinite(float(used)) or float(used) < 0
                         or not isinstance(value.get("cooldown_until"), (int, float))
-                        or isinstance(value.get("cooldown_until"), bool)):
+                        or isinstance(value.get("cooldown_until"), bool)
+                        or not math.isfinite(float(value["cooldown_until"]))
+                        or value["cooldown_until"] < 0):
                     raise ValueError(f"bad bucket {key!r}")
                 buckets[key] = {"used": float(used),
                                 "cooldown_until": float(value["cooldown_until"])}
@@ -795,14 +815,19 @@ class QuotaState:
     @contextlib.contextmanager
     def _file_lock(self):
         """Keep other routers and processes from changing the file. The wait for them is limited."""
-        if self.path is None or fcntl is None:
+        if self.path is None:
             yield
             return
+        if fcntl is None or not hasattr(os, "O_NOFOLLOW"):
+            raise ProviderRoutingError("safe provider quota locking is unavailable")
         from .config import ensure_private_dir
 
         ensure_private_dir(self.path.parent)
-        fd = os.open(self.path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(self.path.with_suffix(".lock"),
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ProviderRoutingError("provider quota lock must be a regular file")
             give_up = time.monotonic() + STATE_LOCK_WAIT_S
             while True:
                 try:
@@ -836,15 +861,21 @@ class QuotaState:
         from .config import ensure_private_dir
 
         ensure_private_dir(self.path.parent)
-        tmp = self.path.with_suffix(".tmp")
         payload = json.dumps({"version": STATE_VERSION, "buckets": self._buckets},
                              sort_keys=True, indent=2).encode()
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        with open(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
+        fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp",
+                                   dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
         if not self.path.exists():  # pragma: no cover - defensive fs check
             raise ProviderRoutingError("provider quota state did not persist")
 

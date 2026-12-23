@@ -1,0 +1,48 @@
+{
+  // Elaria alive layer — always-on Cloudflare Worker (Python Workers).
+  // Owner deploy runbook: README.md in this directory. Nothing in this file
+  // creates an account, a database or a bucket; the placeholder database_id
+  // below must be replaced with the id of the D1 database the OWNER creates
+  // (wrangler d1 create) before any deploy. Secrets are set with
+  // `wrangler secret put`, never committed here.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "elaria-alive",
+  "main": "entry.py",
+  "compatibility_date": "2026-12-22",
+  "compatibility_flags": [
+    "python_workers"
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "elaria-alive",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "elaria-alive"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/1 * * * *"
+    ]
+  },
+  "vars": {
+    // Non-secret caps only (defaults shown; AliveConfig enforces ceilings).
+    // The owner number and every credential are Worker *secrets* — see README.
+    "ALIVE_PAID_TEMPLATES_ENABLED": "false",
+    "ALIVE_MAX_TEMPLATES_PER_DAY": "3",
+    "ALIVE_MAX_TEMPLATES_PER_MONTH": "30",
+    "ALIVE_MAX_SERVICE_REPLIES_PER_DAY": "100",
+    "ALIVE_MAX_SERVICE_REPLIES_PER_MONTH": "900",
+    "ALIVE_CONTENT_RETENTION_HOURS": "72",
+    "ALIVE_METADATA_RETENTION_DAYS": "30"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

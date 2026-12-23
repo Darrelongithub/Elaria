@@ -30,7 +30,6 @@ CLI (run on the owner's laptop, test profile only)::
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
