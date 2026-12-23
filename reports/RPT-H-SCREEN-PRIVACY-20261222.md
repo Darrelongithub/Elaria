@@ -34,8 +34,9 @@ pass the sensitive-overlap check straight through the missing password.
 | `nus_pointer._validate_vlm_output()` | Defence in depth: returns `"incomplete"` so no VLM pixel can be validated against an untrustworthy element list. |
 
 Window-selection rejections (no matching active window, size/origin mismatch,
-ambiguous) keep their existing contract: empty elements, journalled, vision
-lane still available — no walk was attempted, so nothing partial shipped.
+ambiguous) are covered by the combined-review follow-up below: with no walk
+there is no element map at all, so those frames are now `window-unresolved`
+rather than apparently complete.
 
 ### Tests (new/extended, `tests/test_bug_hw2_atspi.py`, `tests/test_h_screen_privacy.py`)
 
@@ -91,6 +92,26 @@ the child; no data leaves the process in any test.
   `git diff --check`: clean. Ownership guard, cluster H: **0 denied**.
 - Watcher off/unwired: no file outside H's lane was touched; the unwired
   guard test passes.
+
+## Combined review follow-up (PR #255 comment, 2026-12-22)
+
+The combined review found one more hole: when the focused AT-SPI window
+cannot be uniquely selected (no candidate or multiple candidates) the walk
+never runs, the frame shipped with `elements == ()` and `incomplete == ""`,
+and the pixel/VLM lane could still ground with a vacuous overlap check.
+
+- `_elements()` now raises `IncompleteTree('window-unresolved')` whenever the
+  read produced no rows at all; `capture()` marks the frame accordingly and
+  journals `observation.atspi.snapshot … incomplete window-unresolved`.
+- The existing incomplete path refuses it end to end (`point_instruction`,
+  `ground`, `semantic_target`, `_validate_vlm_output`); the journal detail
+  carries `incomplete=window-unresolved`.
+- Tests: pixel refusal parametrized over no-window / size-mismatch /
+  ambiguous captures in `test_bug_hw2_atspi.py`, plus a pointer-level test
+  asserting no `pointAt`, no VLM call and the journal reason.
+- A previously live AT-SPI desktop disappearing is covered by
+  `test_silent_bus_death_goes_dark_between_events` (live tree first, then
+  the probe loses the source and every window stales).
 
 ## Not verified / open
 

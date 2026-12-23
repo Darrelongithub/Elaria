@@ -400,6 +400,23 @@ def test_hw2c_at_cap_tree_is_complete_and_still_refuses_the_password(capture_tre
     assert observation.ground(frame, over_password) is None
 
 
+@pytest.mark.parametrize('windows', [
+    (),                                                    # no candidate
+    (Node((0, 0, 309, 166), name='Private size'),),        # no candidate
+    (Node((0, 0, 300, 166)), Node((0, 0, 300, 166))),      # multiple candidates
+], ids=['no-window', 'size-mismatch', 'ambiguous'])
+def test_hw2c_unresolved_window_refuses_the_pixel_lane(
+        capture_tree, journal_stream, windows):
+    """Combined review of #255: no uniquely-selected window means no element
+    map, so the frame is window-unresolved and the pixel/VLM lane refuses
+    instead of grounding with a vacuous overlap check."""
+    frame = capture_tree(*windows)
+    assert frame.elements == ()
+    assert frame.incomplete == 'window-unresolved'
+    _assert_refuses_everywhere(frame)
+    assert 'incomplete window-unresolved' in journal_stream.getvalue()
+
+
 def test_bug_hw2b_sensitive_subtree_is_geometry_only_and_still_refused(capture_tree):
     label = Node((0, 0, 54, 20), name='Field', role='label',
                  window_rect=(212, 108, 54, 20))

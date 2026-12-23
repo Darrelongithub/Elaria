@@ -235,8 +235,16 @@ def _elements():
         # The helper hit a cap or an unreadable node and discarded its rows.
         # Never hand a partial element list to grounding.
         raise IncompleteTree(reason)
+    rows = result['rows']
+    if not rows:
+        # Combined review of #255: when the focused window cannot be uniquely
+        # selected (no candidate or multiple candidates) the walk never runs,
+        # so there is no sensitive-element map at all. The frame must not read
+        # as complete — the pixel/VLM lane would otherwise ground blind with a
+        # vacuous overlap check.
+        raise IncompleteTree('window-unresolved')
     return tuple(Element(str(i), name, role, tuple(rect), sensitive)
-                 for i, (name, role, rect, sensitive) in enumerate(result['rows']))
+                 for i, (name, role, rect, sensitive) in enumerate(rows))
 
 
 def _screenshot(output: Output, monitor_count: int):
