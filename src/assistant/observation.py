@@ -237,8 +237,12 @@ def _elements():
         # The helper hit a cap or an unreadable node and discarded its rows.
         # Never hand a partial element list to grounding.
         raise IncompleteTree(reason)
+    rows = result['rows']
+    if not rows:
+        # Without an element map, the pixel lane cannot rule out sensitive UI.
+        raise IncompleteTree('window-unresolved')
     return tuple(Element(str(i), name, role, tuple(rect), sensitive)
-                 for i, (name, role, rect, sensitive) in enumerate(result['rows']))
+                 for i, (name, role, rect, sensitive) in enumerate(rows))
 
 
 def _screenshot(output: Output, monitor_count: int):

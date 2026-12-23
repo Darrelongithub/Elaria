@@ -30,7 +30,8 @@ defaults (Z), `cost.py` `iso_now` (I), `wake_guard.py`/`hotword.py` (J),
 | Command floor / offline-low | 0.85 / 0.65 | `[transcribe] command_min_confidence`, `[asr] offline_low_confidence_threshold` |
 
 `git diff` for this change touches only the one `silence.verdict` detail string
-in `transcribe.py` (§4). No threshold, floor, limiter curve, or `START_POP_MS`
+in `transcribe.py`, its regression test in `tests/test_silence_hotfix.py`, and
+this report (§4). No threshold, floor, limiter curve, or `START_POP_MS`
 value was changed.
 
 ## 3. Speech-matching verification (sandbox, synthetic probes)
@@ -75,7 +76,7 @@ value was changed.
 ### 3.3 Speech fidelity — do spoken words match written words? (HW9, `tts.py`)
 
 `transcription_verdict`: exact normalised word-sequence match (NFKC +
-casefold, maximal alnum runs), non-empty source/P PCM/transcription, not
+casefold, maximal alnum runs), non-empty source/PCM/transcription, not
 interrupted — else named refusal (`speech.mismatch`, nothing played/cached).
 Gate applies to the Gemini route only; cloud cache identity is versioned
 (`hw9-verbatim-v1`), so pre-fix renders are unreachable.
@@ -121,7 +122,18 @@ as the verdict peak: a pop-only silent take read `peak 1.0000 under floor
 0.05` although the verdict used `peak_steady`. Detail now prints
 `peak_full … peak_steady … (floor …)`; the `peak=` schema field is unchanged.
 Z-owned `test_wp0_journal_schema` still passes (28 passed with silence
-suite). No test was edited; no feature removed.
+suite). No feature removed. Verdict behaviour and thresholds unchanged.
+
+*Review follow-up (2026-12-23, PR #246 comment): added the focused
+regression `test_silence_verdict_detail_reports_full_and_steady_peaks_separately`
+in `tests/test_silence_hotfix.py` (A-owned). It drives a full-scale start
+transient followed by silence (`peak_full 1.0`, `peak_steady 0.0`, floor
+0.05) and asserts the recorded `silence.verdict` line reports both values,
+keeps the silence verdict, and never says the full peak was under/below the
+floor. Proved to bite: against the pre-fix `transcribe.py` it fails on
+`peak 1.0 under floor 0.05`; with the fix it passes. Re-run after adding it:
+silence + journal-schema + HW9 fidelity + stage-A + capture-limiter suites
+= **70 passed**; `ruff check` clean on both touched files.*
 
 Pre-existing (not mine, for Z): `scripts/check_ownership.py lint` reports 2
 zero-owner paths from the PR #245 repair pass (`REPAIR-REPORT-2026-12-22.md`,

@@ -188,3 +188,30 @@ def test_sensitive_query_refusal_is_unchanged_and_precedes_capture():
     assert outcome.pointed is False
     assert outcome.refusal == "sensitive"
     assert captured == []
+
+
+
+def test_point_refuses_when_the_window_could_not_be_selected():
+    """Combined review of #255: an unresolved focused window (no candidate or
+    multiple candidates) yields no element map, so even the pixel lane must
+    refuse rather than ground blind."""
+    journal = Journal()
+
+    def vlm_must_not_run(request):
+        raise AssertionError("VLM must not run without an element map")
+
+    pointer, surface = make_pointer(
+        make_frame(incomplete="window-unresolved"), journal=journal,
+        vlm=vlm_must_not_run)
+    outcome = asyncio.run(pointer.point_instruction("point at the Log In button"))
+
+    assert outcome.pointed is False
+    assert outcome.refusal == "incomplete_tree"
+    assert outcome.reply == INCOMPLETE_REFUSAL
+    assert outcome.vlm_attempted is False
+    assert outcome.vlm_calls == 0
+    assert [call[0] for call in surface.calls].count("pointAt") == 0
+    _action_id, outcome_name, observed = journal.observed[0]
+    assert outcome_name == OUTCOME_REFUSED
+    assert observed["detail"]["reason"] == "incomplete_tree"
+    assert observed["detail"]["incomplete"] == "window-unresolved"
