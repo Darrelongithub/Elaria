@@ -40,14 +40,26 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
 from . import envelope as envelope_mod
-from . import outbox
 from .concierge import S0Concierge, asks_availability
-from .config import AliveConfig, AliveConfigError, normalise_e164
+from .config import (
+    PLATFORM_BLOCKED_CODES,
+    AliveConfig,
+    AliveConfigError,
+    normalise_e164,
+)
 from .journal import iso_now, log_event
-from .mirror import busy_days, load_mirror, load_public_card, load_t1_hashes
-from .store import AliveStore
-from .transport import PLATFORM_BLOCKED_CODES
+
+if TYPE_CHECKING:  # annotations only: keep sqlite-backed store out of the
+    # Cloudflare Worker import graph (webhook policy is reused there).
+    from .store import AliveStore
+
+# ``alive.outbox`` and ``alive.mirror`` are imported lazily at their single
+# call sites below: both pull in the filesystem/SQLite host stack, which the
+# Cloudflare deployment (``alive.cf_worker``) must not import. Behaviour on
+# the single-host path is unchanged.
 
 GRAPH_SIGNATURE_HEADER = "X-Hub-Signature-256"
 
@@ -207,12 +219,14 @@ def push_backlog(config, backend) -> dict:
     return {"pushed": pushed, "failed": failed}
 
 
-def _stage_envelope(*, config, store, kind, id_, sender,
-                             sent_at, body_text, now, suspected=False,
-                             extra=None):
-    """Build, sign, fsync as ``.staged``. Returns (envelope, name, data).
+def _build_envelope(*, config, store, kind, id_, sender,
+                    sent_at, body_text, now, suspected=False,
+                    extra=None):
+    """Build + sign an envelope in memory. Returns (envelope, name, data).
 
-    Call inside ``store.transaction()``: nothing is pushable until it commits.
+    Pure except ``store.next_seq()``: the single-host path fsyncs the result
+    as ``.staged`` (``_stage_envelope``); the Cloudflare path records it in
+    the acceptance plan instead. Same bytes either way.
     """
     seq = store.next_seq()
     envelope = envelope_mod.make_envelope(
@@ -223,6 +237,20 @@ def _stage_envelope(*, config, store, kind, id_, sender,
         suspected_injection=suspected, extra=extra)
     data = envelope_mod.envelope_bytes(envelope)
     name = envelope_mod.envelope_name(now, seq, data)
+    return envelope, name, data
+
+
+def _stage_envelope(*, config, store, kind, id_, sender,
+                             sent_at, body_text, now, suspected=False,
+                             extra=None):
+    """Build, sign, fsync as ``.staged``. Returns (envelope, name, data).
+
+    Call inside ``store.transaction()``: nothing is pushable until it commits.
+    """
+    envelope, name, data = _build_envelope(
+        config=config, store=store, kind=kind, id_=id_, sender=sender,
+        sent_at=sent_at, body_text=body_text, now=now,
+        suspected=suspected, extra=extra)
     _spool_write(config, f"{name}.staged", data)
     store.stage_envelope(name)
     return envelope, name, data
@@ -257,6 +285,8 @@ def _cached_t1_hashes(config, store, backend, now) -> set[str]:
             except ValueError:
                 pass
     try:
+        from .mirror import load_t1_hashes
+
         hashes = load_t1_hashes(backend, config.commitments_prefix, config.mac_key)
     except Exception:
         hashes = set()
@@ -267,6 +297,8 @@ def _cached_t1_hashes(config, store, backend, now) -> set[str]:
 
 def _freebusy_for(config, store, backend, now) -> tuple[int, dict[int, int]]:
     """(level, busy_days) from the public card + mirror. Absent card = L0."""
+    from .mirror import busy_days, load_mirror, load_public_card
+
     try:
         card = load_public_card(backend, config.commitments_prefix, config.mac_key)
     except Exception:
@@ -379,6 +411,57 @@ def _accept(message_id: str, to: str, text: str | None, *, store, now: datetime,
     commit.reply = bool(text)
 
 
+def _decide_message(*, message: dict, config, store, backend=None,
+                    now: datetime, t1_hashes=None, freebusy=None,
+                    stage_fn=None) -> tuple[dict, _Commit]:
+    """Decide one inbound message inside ``store.transaction()``.
+
+    Returns ``(result, commit)`` and performs NO post-commit work (no spool
+    publish, no sync push, no reply send): the caller finishes those after
+    its own durable commit succeeds. On the single-host path that caller is
+    ``_handle_message`` (transactional SQLite); on Cloudflare it is
+    ``alive.cf_worker`` (one D1 batch), passing ``t1_hashes``/``freebusy``
+    snapshots read from R2 and ``stage_fn=_build_envelope`` so no filesystem
+    spool is touched, plus a plan-recording store shim. With the defaults
+    (``backend`` given, no overrides) behaviour is exactly as before.
+    """
+    if not isinstance(message, dict):
+        return {"outcome": "ignored_malformed"}, _Commit()
+    raw_sender = str(message.get("from", "")).strip()
+    message_id = str(message.get("id", "")).strip()
+    if not raw_sender or not message_id:
+        return {"outcome": "ignored_malformed"}, _Commit()
+    try:
+        sender = normalise_e164(raw_sender)
+    except AliveConfigError:
+        log_event(config.state_dir, "ignored_non_e164_sender", level="warn", wamid=message_id)
+        return {"outcome": "ignored_malformed"}, _Commit()
+
+    if store.is_seen(message_id):
+        return {"outcome": "duplicate"}, _Commit()
+
+    sender_hash = envelope_mod.from_hash(sender, config.from_hash_salt)
+    if t1_hashes is None:
+        t1_hashes = _cached_t1_hashes(config, store, backend, now)
+    tier = config.tier_for(sender, sender_hash=sender_hash, t1_hashes=t1_hashes)
+    if freebusy is None:
+        extracted_kind, text_body = _extract_inbound_text(message)
+        freebusy = (0, {})
+        if tier != "T0" and extracted_kind == "text" and asks_availability(text_body):
+            freebusy = _freebusy_for(config, store, backend, now)
+
+    commit = _Commit()
+    with store.transaction():
+        if store.is_seen(message_id):  # a concurrent copy won
+            return {"outcome": "duplicate"}, commit
+        result = _decide(
+            message=message, message_id=message_id, sender=sender,
+            sender_hash=sender_hash, tier=tier, freebusy=freebusy,
+            config=config, store=store, now=now, commit=commit,
+            stage_fn=stage_fn)
+    return result, commit
+
+
 def _handle_message(*, message: dict, config, store, backend, transport,
                     now: datetime) -> dict:
     """One inbound message → one decision. Raises nothing the caller can't
@@ -388,40 +471,16 @@ def _handle_message(*, message: dict, config, store, backend, transport,
     transaction, so a crash leaves all of it or none of it. Network reads come
     before it; the envelope push and the reply come after.
     """
-    if not isinstance(message, dict):
-        return {"outcome": "ignored_malformed"}
-    raw_sender = str(message.get("from", "")).strip()
+    result, commit = _decide_message(
+        message=message, config=config, store=store, backend=backend, now=now)
+    if result.get("outcome") in ("duplicate", "ignored_malformed"):
+        return result
     message_id = str(message.get("id", "")).strip()
-    if not raw_sender or not message_id:
-        return {"outcome": "ignored_malformed"}
-    try:
-        sender = normalise_e164(raw_sender)
-    except AliveConfigError:
-        log_event(config.state_dir, "ignored_non_e164_sender", level="warn", wamid=message_id)
-        return {"outcome": "ignored_malformed"}
-
-    if store.is_seen(message_id):
-        return {"outcome": "duplicate"}
-
-    sender_hash = envelope_mod.from_hash(sender, config.from_hash_salt)
-    t1_hashes = _cached_t1_hashes(config, store, backend, now)
-    tier = config.tier_for(sender, sender_hash=sender_hash, t1_hashes=t1_hashes)
-    extracted_kind, text_body = _extract_inbound_text(message)
-    freebusy = (0, {})
-    if tier != "T0" and extracted_kind == "text" and asks_availability(text_body):
-        freebusy = _freebusy_for(config, store, backend, now)
-
-    commit = _Commit()
-    with store.transaction():
-        if store.is_seen(message_id):  # a concurrent copy won
-            return {"outcome": "duplicate"}
-        result = _decide(
-            message=message, message_id=message_id, sender=sender,
-            sender_hash=sender_hash, tier=tier, freebusy=freebusy,
-            config=config, store=store, now=now, commit=commit)
 
     # committed: from here nothing may turn into a 5xx; the worker finishes it
     try:
+        from . import outbox  # lazy: keeps SQLite host stack out of Workers
+
         if commit.envelope is not None:
             name, data = commit.envelope
             publish_staged_envelope(config, store, name)
@@ -438,9 +497,11 @@ def _handle_message(*, message: dict, config, store, backend, transport,
 
 def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             tier: str, freebusy: tuple[int, dict[int, int]], config, store,
-            now: datetime, commit: _Commit) -> dict:
+            now: datetime, commit: _Commit, stage_fn=None) -> dict:
     """The policy for one new message. Runs inside ``store.transaction()``:
-    local state only, no network."""
+    local state only, no network. ``stage_fn`` defaults to the spool-staging
+    ``_stage_envelope``; Cloudflare passes ``_build_envelope``."""
+    stage = stage_fn or _stage_envelope
     valid_dt = _valid_inbound_dt(message.get("timestamp"), now)
     if valid_dt is not None:
         store.record_inbound_window(sender_hash, int(valid_dt.timestamp()), now)
@@ -469,7 +530,7 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             return {"outcome": "capped", "tier": tier}
         kind = "instruction" if extracted_kind == "text" else "unsupported"
         body_text = text_body if kind == "instruction" else f"unsupported message type: {msg_type}"
-        staged = _stage_envelope(
+        staged = stage(
             config=config, store=store, kind=kind,
             id_=message_id, sender=sender, sent_at=sent_at,
             body_text=body_text, now=now,
@@ -526,7 +587,7 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             extra["proposal"] = outcome.proposal
             extra["principal"] = "stranger"  # fixed by code; no field can set it
 
-    staged = _stage_envelope(
+    staged = stage(
         config=config, store=store, kind=kind,
         id_=message_id, sender=sender, sent_at=sent_at,
         body_text=body_text, now=now, extra=extra)
