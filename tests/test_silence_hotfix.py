@@ -231,6 +231,51 @@ def test_a_silent_session_closes_without_ladder_and_marks_the_journal(
 
 
 # --------------------------------------------------------------------------
+# silence.verdict detail: full peak vs steady peak must not be conflated
+# --------------------------------------------------------------------------
+def test_silence_verdict_detail_reports_full_and_steady_peaks_separately(
+        tmp_path, monkeypatch, journal_stream):
+    """Regression (PR #246 review): a start transient makes the full peak
+    differ from the steady peak. The silence verdict is decided on the
+    STEADY peak, and the recorded detail must report both values as what
+    they are — never that the full (transient) peak was below the floor.
+    """
+    _no_fallback(monkeypatch)
+    config = _service_config(tmp_path)
+    store = Store(tmp_path / "verdict-peaks.db")
+    service = DictationService(config, store, None)
+
+    # One full-scale sample at stream open (a START transient), then digital
+    # silence: peak_full is full scale, peak_steady stays at zero.
+    pop = struct.pack(f"<{FRAME_SAMPLES}h",
+                      *([32767] + [0] * (FRAME_SAMPLES - 1)))
+    assert pcm_peak(pop) >= 0.99, "test frame must be a full-scale transient"
+    result = asyncio.run(service.dictate(
+        FakeSource([pop] + [SILENT] * 39),
+        transport_factory=ScriptedLiveTransport))
+
+    stats = result.capture
+    assert stats["peak_full"] == pytest.approx(1.0, abs=0.001)
+    assert stats["peak_steady"] == 0.0
+    assert stats["peak_steady"] < stats["silence_floor"] < stats["peak_full"], \
+        "the fixture must separate the steady verdict from the full peak"
+    assert result.no_speech is True, "verdict behavior must be unchanged"
+
+    lines = [line for line in journal_stream.getvalue().splitlines()
+             if "silence.verdict" in line]
+    assert lines, journal_stream.getvalue()
+    line = lines[0]
+    assert "she heard nothing" in line
+    assert "peak_full 1.0" in line, line
+    assert "peak_steady 0.0" in line, line
+    assert "(floor 0.05)" in line, line
+    # The pre-fix detail read "peak 1.0 under floor 0.05" — claiming the
+    # full-scale transient itself was below the floor. That must not return.
+    assert "under floor" not in line, line
+    assert "peak 1.0 under floor" not in line, line
+
+
+# --------------------------------------------------------------------------
 # (b) low-peak noise + garbage transcript → silent close, no voice
 # --------------------------------------------------------------------------
 def test_b_below_floor_noise_with_garbage_transcript_is_silence(
