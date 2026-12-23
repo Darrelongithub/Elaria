@@ -207,7 +207,12 @@ def check_operation(
             )
     if dst is not None:
         dest = expand(dst)
-        if dest.exists():
+        # exists() FOLLOWS symlinks: a dangling link at the destination
+        # reports "nothing here" while the directory entry is very much
+        # there, so the old check answered "within policy" and the move
+        # would clobber the link (BUG-B11). Any existing entry — file,
+        # directory, or link, broken or not — is an existing destination.
+        if dest.exists() or dest.is_symlink():
             if dest.is_dir():
                 return PolicyDecision(
                     False,
@@ -217,8 +222,16 @@ def check_operation(
             # Never overwrite. Identical content is a no-op duplicate;
             # different content sends both to _Conflicts/ (§4.1).
             source_sha = try_sha256_file(source) if source.exists() else None
-            if source_sha is not None and source_sha == try_sha256_file(dest):
+            dest_sha = try_sha256_file(dest)
+            if source_sha is not None and source_sha == dest_sha:
                 return PolicyDecision(False, "destination already holds identical content", "deny")
+            if dest_sha is None:
+                return PolicyDecision(
+                    False,
+                    "destination exists but cannot be read (dangling symlink or "
+                    "unreadable) — never overwrite, both go to _Conflicts/ (§4.1)",
+                    "conflict",
+                )
             return PolicyDecision(
                 False,
                 "destination exists with different content — both go to _Conflicts/, "

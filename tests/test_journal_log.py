@@ -14,6 +14,7 @@ import pytest
 
 from assistant.safety import PolicyDecision
 from assistant.safety_journal import (
+    JOURNAL_VERSION,
     OUTCOME_FAILED,
     OUTCOME_OK,
     OUTCOME_REFUSED,
@@ -22,6 +23,7 @@ from assistant.safety_journal import (
     GovernedAction,
     JournalCorrupt,
     JournalLog,
+    JournalPathRefused,
     JournalStateError,
     deny_beats_consent,
 )
@@ -220,11 +222,75 @@ def test_unsupported_version_line_fails_closed(journal):
         list(journal.records())
 
 
+# -- 3b · symlinked journal path (BUG-B11 journal-path surface, #249 §2) ------
+#
+# _append used O_APPEND|O_CREAT with no O_NOFOLLOW, so a symlink at the
+# journal path was FOLLOWED: a dangling link was created as its target and
+# journaled bytes appended to an arbitrary file (reproduced by the
+# integration agent). Contract: the path is refused, named error, before
+# anything can follow it — reads refuse too.
+
+def test_dangling_symlink_journal_path_fails_closed(journal):
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    target = journal.path.parent / "elsewhere.txt"
+    journal.path.symlink_to(target)          # dangling: target does not exist
+
+    with pytest.raises(JournalPathRefused, match="symlink"), \
+            journal.governed("D", "test.symlink"):
+        pass                                 # pragma: no cover - never reached
+
+    assert journal.path.is_symlink()         # link left in place, not swapped
+    assert not target.exists()               # target NEVER created by the journal
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.verify()                     # a planted link is not "empty clean"
+
+
+def test_live_symlink_journal_path_refused_target_untouched(journal):
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    target = journal.path.parent / "real.txt"
+    target.write_text("precious\n", encoding="utf-8")
+    os.chmod(target, 0o644)                  # loose on purpose — must NOT be tightened
+    journal.path.symlink_to(target)
+
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.begin("D", "test.symlink")
+
+    assert journal.path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "precious\n"  # no journal bytes appended
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644      # chmod never followed the link
+
+
+def test_records_refuse_a_well_formed_journal_behind_a_symlink(journal):
+    """Refusal wins over content: a parseable, clean journal at the
+    target must still be refused — reading through the link would feed
+    chosen bytes in as journal records."""
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    real = journal.path.parent / "real.jsonl"
+    action = {"v": JOURNAL_VERSION, "kind": "action", "id": "act_x",
+              "ts": "2026-12-22T00:00:00+00:00", "actor": "D",
+              "action": "test.planted", "correlation_id": "corr_x"}
+    observation = {"v": JOURNAL_VERSION, "kind": "observation", "id": "obs_x",
+                   "action_id": "act_x", "ts": "2026-12-22T00:00:01+00:00",
+                   "actor": "D", "correlation_id": "corr_x",
+                   "outcome": OUTCOME_OK, "detail": {}}
+    real.write_text(json.dumps(action) + "\n" + json.dumps(observation) + "\n",
+                    encoding="utf-8")
+    journal.path.symlink_to(real)
+
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        list(journal.records())
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.verify()
+
+
 def test_clean_journal_verifies_with_numbers(journal):
     for n in range(3):
         with journal.governed("A", f"voice.op{n}"):
             pass
     result = journal.verify()
+    # Full output schema pinned, every counter zero — including
+    # duplicate_action_ids (BUG-B11's violation class, added 2026-12-22):
+    # a clean journal never holds a repeated action ID.
     assert result == {
         "ok": True,
         "path": str(journal.path),
@@ -235,8 +301,64 @@ def test_clean_journal_verifies_with_numbers(journal):
         "actions_with_multiple_observations": 0,
         "observations_unknown_action": 0,
         "duplicate_observations": 0,
+        "duplicate_action_ids": 0,
         "unknown_outcomes": 0,
     }
+
+
+def test_duplicate_action_ids_fail_verification_bug_b11(journal):
+    """BUG-B11 contract: a repeated action ID never verifies clean.
+
+    The masking repro — action(act_1), action(act_1),
+    observation(act_1) — used to return ok=True with unpaired_actions=0,
+    because the second action record overwrote the first in the count map
+    and the lone observation then "covered" it. Deliberate contract
+    (established 2026-12-22, verified by this test AND
+    tests/test_repair_pass_20261222.py):
+
+    * duplicate action records are violations — ``duplicate_action_ids``
+      counts every record whose ID was already seen, and ``ok`` is False;
+    * counting is identity-based: ``actions`` counts distinct IDs and an
+      observation pairs with its ID (actions + duplicate_action_ids =
+      total action records), matching observe()/outstanding()/pairs(),
+      which all resolve by ID — the ambiguity a duplicate creates is
+      flagged, never silently re-counted;
+    * the verdict is False whether or not the observation is present.
+    """
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    action = {
+        "v": JOURNAL_VERSION, "kind": "action", "id": "act_1",
+        "ts": "2026-12-22T00:00:00+00:00", "actor": "D",
+        "action": "test.dup", "target": None,
+        "correlation_id": "corr_1", "consent_present": False,
+        "consent_via": None, "detail": {},
+    }
+    observation = {
+        "v": JOURNAL_VERSION, "kind": "observation", "id": "obs_1",
+        "action_id": "act_1", "ts": "2026-12-22T00:00:01+00:00",
+        "actor": "D", "correlation_id": "corr_1",
+        "outcome": OUTCOME_OK, "detail": {},
+    }
+    journal.path.write_text(
+        "".join(json.dumps(r) + "\n" for r in (action, action, observation)),
+        encoding="utf-8")
+
+    masked = journal.verify()
+    assert masked["ok"] is False, "duplicate action ID verified clean (BUG-B11)"
+    assert masked["duplicate_action_ids"] == 1
+    # identity-based counting: one distinct ID, one observation, paired
+    assert masked["actions"] == 1
+    assert masked["observations"] == 1
+    assert masked["pairs"] == 1
+    assert masked["unpaired_actions"] == 0
+
+    # the verdict does not depend on the observation being present
+    journal.path.write_text(
+        json.dumps(action) + "\n" + json.dumps(action) + "\n",
+        encoding="utf-8")
+    bare = journal.verify()
+    assert bare["ok"] is False
+    assert bare["duplicate_action_ids"] == 1
 
 
 def test_empty_journal_verifies_clean_and_says_zero(journal):
