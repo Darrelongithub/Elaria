@@ -894,12 +894,17 @@ class JudgmentEngine(Protocol):
     """
     def decide(self, context: JudgmentContext) -> JudgmentDecision: ...
 
-    # Optional capability: engines that bind fixed route sets (e.g. the
-    # C lane's SessionJudge) should expose add_route(source_key,
-    # destination_key) so owner-authorized tabs added mid-session can
-    # be judged without re-arming. The coordinator calls it only for
-    # routes authorized at arm time; absence means unknown pairs hold.
-    def add_route(self, source_conversation_key: str, destination_conversation_key: str) -> None: ...
+    # Optional capabilities (C's SessionJudge implements all three):
+    # - add_route returns True when it added a pair, False when it did
+    #   not (already present or refused); legacy engines may return None.
+    # - routes() is the authoritative inventory that distinguishes an
+    #   already-present pair from a refused new one when add_route is False.
+    # - deferred_parts(context) reports positive progress for a resumable
+    #   hold; zero, missing or invalid evidence never permits another call.
+    def add_route(self, source_conversation_key: str,
+                  destination_conversation_key: str) -> bool | None: ...
+    def routes(self) -> tuple[tuple[str, str], ...]: ...
+    def deferred_parts(self, context: JudgmentContext) -> int: ...
 
 
 _SENSITIVE_NOUNS = (r"password|passcode|api[- ]?key|secret(?:[- ]?key)?|private[- ]?key"
@@ -1029,6 +1034,11 @@ class RelayPolicy:
     auto_add_authorized: bool = False
     auto_route_to: str | None = None    # new source -> this designated destination
     auto_route_from: str | None = None  # this designated source -> new destination
+    # Bounds for the same source message after a resumable judge hold.
+    # Attempts include the first judgment call; elapsed time starts before
+    # that call. The default 300s is shorter than C's 600s progress TTL.
+    max_deferred_attempts: int = 3
+    deferred_timeout_seconds: float = 300.0
 
     def __post_init__(self):
         if (type(self.ttl_seconds) not in (int, float) or not math.isfinite(self.ttl_seconds)
@@ -1068,6 +1078,12 @@ class RelayPolicy:
                 or not math.isfinite(self.judgment_timeout_seconds)
                 or not 0 < self.judgment_timeout_seconds <= 120):
             raise ValueError("judgment timeout outside bounds")
+        if type(self.max_deferred_attempts) is not int or not 1 <= self.max_deferred_attempts <= 16:
+            raise ValueError("max_deferred_attempts must be an integer in [1, 16]")
+        if (type(self.deferred_timeout_seconds) not in (int, float)
+                or not math.isfinite(self.deferred_timeout_seconds)
+                or not 0 < self.deferred_timeout_seconds < 600):
+            raise ValueError("deferred_timeout_seconds must be finite and in (0, 600)")
         if (self.owner_instructions is None) != (self.judgment_engine is None):
             raise ValueError("owner instructions and judgment engine must be supplied together")
         if self.owner_instructions is not None and type(self.owner_instructions) is not OwnerInstructions:
@@ -1106,6 +1122,17 @@ class RelayTick:
     status: str
     processed: int = 0
     detail: str = ""
+
+
+@dataclass
+class _DeferredJudgment:
+    relay: Relay
+    context: JudgmentContext
+    destination_binding_id: str
+    node_id: int
+    started_at: float
+    attempts: int = 1
+    parts: int = 0
 
 
 def _identity_matches(actual, expected) -> bool:
@@ -1184,6 +1211,11 @@ class OwnerScopedRelay:
                              policy.max_per_minute, self.expires_at, routes=tab_routes)
         self.core = Coordinator.start(rules, owner_armed=True, now=self.started_at)
         self.cursors = [0] * len(bindings)
+        # Keyed by immutable source binding, not tab index or conversation
+        # text. Indexes may move when the owner removes a participant.
+        self._deferred: dict[str, _DeferredJudgment] = {}
+        self._deferred_terminal_reason = ""
+        self._route_judgment_results: dict[tuple[str, str], str] = {}
         self.active = True
         self.status_reason = "armed"
 
@@ -1329,6 +1361,7 @@ class OwnerScopedRelay:
             self.active = False
             self.status_reason = reason
             self.core.stop()
+        self._deferred.clear()
         self.transport.stop(self.session_id, reason)
 
     def status(self) -> dict:
@@ -1352,6 +1385,17 @@ class OwnerScopedRelay:
             reason = remote.get("reason", str(remote_state).lower() if remote_state else "transport_not_armed")
         else:
             reason = "transport_status_unavailable"
+        designated = [(self.bindings[src].conversation_key, self.bindings[dst].conversation_key)
+                      for src, dst in sorted(self.routes.items())]
+        inventory = self._engine_route_inventory()
+        route_states = [(pair, self._route_judgment_state(pair, inventory)) for pair in designated]
+        effective = [list(pair) for pair, state in route_states if state in {"legacy", "accepted", "unverified"}]
+        deferred = [{"source_conversation_key": entry.context.source_conversation_key,
+                     "destination_conversation_key": entry.context.other_conversation_key,
+                     "attempts": entry.attempts, "parts_judged": entry.parts,
+                     "started_at": entry.started_at}
+                    for binding in self.bindings
+                    if (entry := self._deferred.get(binding.binding_id)) is not None]
         return {
             "session_id": self.session_id,
             "state": "ARMED" if live else ("EXPIRED" if expired else "STOPPED"),
@@ -1359,6 +1403,11 @@ class OwnerScopedRelay:
             "expires_at": self.expires_at,
             "processed_messages": self.core.count,
             "pending_proposals": sum(1 for key in self.core.proposals if key not in self.core.sent),
+            "deferred_message_count": len(deferred),
+            "deferred_judgments": deferred,
+            "deferred_reason": self._deferred_terminal_reason or ("judge_deferred" if deferred else ""),
+            "max_deferred_attempts": self.policy.max_deferred_attempts,
+            "deferred_timeout_seconds": self.policy.deferred_timeout_seconds,
             "semantic_judgment_available": self.semantic_judgment_available,
             "semantic_judgment_status": self.semantic_judgment_status,
             "judgment_engine_available": self.judgment_engine_available,
@@ -1368,25 +1417,59 @@ class OwnerScopedRelay:
             "owner_instructions_sha256": (self.policy.owner_instructions.digest
                                           if self.policy.owner_instructions else None),
             "binding_count": len(self.bindings),
-            "route_count": len(self.routes),
+            "route_count": len(effective),
+            "designated_route_count": len(designated),
             "participants": [b.conversation_key for b in self.bindings],
-            "routes": [[self.bindings[src].conversation_key,
-                        self.bindings[dst].conversation_key]
-                       for src, dst in sorted(self.routes.items())],
+            "routes": effective,
+            "designated_routes": [list(pair) for pair in designated],
+            "judgment_routes": [list(pair) for pair, state in route_states if state == "accepted"],
+            "refused_judgment_routes": [list(pair) for pair, state in route_states if state == "refused"],
+            "unverified_judgment_routes": [list(pair) for pair, state in route_states
+                                           if state in {"unverified", "invalid"}],
+            "judgment_route_states": [{"source": pair[0], "destination": pair[1], "state": state}
+                                      for pair, state in route_states],
             "max_participants": self.policy.max_participants,
             "auto_add_authorized": self.policy.auto_add_authorized is True,
         }
 
-    def _notify_engine_routes(self, pairs) -> None:
-        """Apply owner-authorized new routes to the judgment engine.
+    def _engine_route_inventory(self):
+        """None = legacy/no inventory; 'invalid' = capability failed; set = authoritative."""
+        engine = self.policy.judgment_engine
+        if engine is None:
+            return None
+        try:
+            capability = getattr(engine, "routes", None)
+            if callable(capability):
+                raw = capability()
+            elif type(capability) in (tuple, list, set, frozenset):
+                raw = capability
+            else:
+                return None
+            if type(raw) not in (tuple, list, set, frozenset):
+                return "invalid"
+            routes = set()
+            for pair in raw:
+                if (type(pair) not in (tuple, list) or len(pair) != 2
+                        or any(type(key) is not str or not key or len(key) > 512 for key in pair)
+                        or pair[0] == pair[1] or tuple(pair) in routes):
+                    return "invalid"
+                routes.add(tuple(pair))
+            return routes
+        except Exception:
+            return "invalid"
 
-        Engines exposing ``add_route(source_key, destination_key)``
-        (the C-lane capability being coordinated) are notified for
-        each newly authorized pair; engines without it keep failing
-        closed on unlisted pairs. A raising capability stops the
-        session fail-closed rather than judging under a route set the
-        engine did not accept.
-        """
+    def _route_judgment_state(self, pair, inventory=None):
+        if self.policy.judgment_engine is None:
+            return "legacy"
+        if inventory == "invalid":
+            return "invalid"
+        if inventory is not None:
+            return "accepted" if pair in inventory else "refused"
+        return self._route_judgment_results.get(pair, "unverified")
+
+    def _notify_engine_routes(self, pairs) -> None:
+        """Apply new owner-designated routes; never equate False with refusal
+        when the judge's inventory proves the pair already exists."""
         engine = self.policy.judgment_engine
         if engine is None or not pairs:
             return
@@ -1394,11 +1477,29 @@ class OwnerScopedRelay:
         if not callable(fn):
             return
         for source_key, destination_key in pairs:
+            pair = (source_key, destination_key)
             try:
-                fn(source_key, destination_key)
+                outcome = fn(source_key, destination_key)
             except Exception as exc:
                 self.stop("judge_route_apply_failed")
                 raise PermissionError("judgment engine refused an authorized route") from exc
+            if outcome is not None and type(outcome) is not bool:
+                self.stop("judge_route_apply_invalid")
+                raise PermissionError("judgment engine returned invalid route evidence")
+            inventory = self._engine_route_inventory()
+            if inventory == "invalid":
+                self.stop("judge_route_state_invalid")
+                raise PermissionError("judgment engine route inventory is invalid")
+            if inventory is not None:
+                state = "accepted" if pair in inventory else "refused"
+            elif outcome is True:
+                state = "accepted"
+            elif outcome is False:
+                state = ("accepted" if self._route_judgment_results.get(pair) == "accepted"
+                         else "refused")
+            else:
+                state = self._route_judgment_results.get(pair, "unverified")
+            self._route_judgment_results[pair] = state
 
     def _baseline(self, binding) -> int:
         """Page one binding's existing history to its stable cursor.
@@ -1556,6 +1657,17 @@ class OwnerScopedRelay:
                 continue
             summary["added"].append({"tab_id": tab_id,
                                      "conversation_key": entry["conversation_key"]})
+        inventory = self._engine_route_inventory()
+        route_states = []
+        for source_index, destination_index in sorted(self.routes.items()):
+            pair = (self.bindings[source_index].conversation_key,
+                    self.bindings[destination_index].conversation_key)
+            route_states.append((pair, self._route_judgment_state(pair, inventory)))
+        summary["judgment_route_states"] = [
+            {"source": pair[0], "destination": pair[1], "state": state}
+            for pair, state in route_states]
+        summary["refused_judgment_routes"] = [list(pair) for pair, state in route_states
+                                               if state == "refused"]
         return summary
 
     def add_target(self, target: ConversationTarget, *, route_to: str | None = None,
@@ -1665,6 +1777,14 @@ class OwnerScopedRelay:
         except Exception as exc:
             self.stop("release_outcome_unknown")
             raise PermissionError("transport release outcome is unknown") from exc
+        removed_binding = self.bindings[index]
+        self._deferred.pop(removed_binding.binding_id, None)
+        for key, entry in list(self._deferred.items()):
+            if entry.destination_binding_id == removed_binding.binding_id:
+                self._deferred.pop(key)
+        for pair in list(self._route_judgment_results):
+            if conversation_key in pair:
+                self._route_judgment_results.pop(pair)
         self.bindings = tuple(b for i, b in enumerate(self.bindings) if i != index)
         self.cursors.pop(index)
         remap = {old: new for new, old in enumerate(i for i in range(len(keys)) if i != index)}
@@ -1900,11 +2020,24 @@ class OwnerScopedRelay:
         return (type(now) in (int, float) and math.isfinite(now)
                 and now < self.expires_at and self._transport_state_ready())
 
-    def _judgment_action(self, source_index: int, relay: Relay) -> tuple[str, str]:
+    def _judgment_context(self, source_index: int, relay: Relay) -> JudgmentContext:
+        return JudgmentContext(
+            session_id=self.session_id,
+            source_conversation_key=self.bindings[source_index].conversation_key,
+            other_conversation_key=self.bindings[self.routes[source_index]].conversation_key,
+            message_id=relay.source_message_id,
+            text_sha256=hashlib.sha256(relay.text.encode("utf-8")).hexdigest(),
+            text=relay.text,
+            instructions=self.policy.owner_instructions,
+        )
+
+    def _judgment_action(self, source_index: int, relay: Relay,
+                         context: JudgmentContext | None = None) -> tuple[str, str]:
         """Run the injected judgment engine and narrow its output.
 
-        Returns ``(action, stop_detail)``. Every failure path is a hold
-        that pauses the session in ``poll_once``; nothing here can pick a
+        Returns ``(action, stop_detail)``. Every failure path is a hold;
+        only an explicitly resumable ``judge_deferred`` with positive
+        engine progress leaves the session alive. Nothing here can pick a
         destination, alter ``relay.text``, or extend caps/expiry. The
         engine is synchronous: a timeout is detected from the session
         clock after return (there is no safe preemption of trusted code),
@@ -1915,15 +2048,8 @@ class OwnerScopedRelay:
             return "hold", "judgment_state_changed"
         before = self.clock()
         try:
-            context = JudgmentContext(
-                session_id=self.session_id,
-                source_conversation_key=self.bindings[source_index].conversation_key,
-                other_conversation_key=self.bindings[self.routes[source_index]].conversation_key,
-                message_id=relay.source_message_id,
-                text_sha256=hashlib.sha256(relay.text.encode("utf-8")).hexdigest(),
-                text=relay.text,
-                instructions=self.policy.owner_instructions,
-            )
+            if context is None:
+                context = self._judgment_context(source_index, relay)
         except Exception:
             self.core._record("judgment", "judgment_invalid")
             return "hold", "judgment_invalid"
@@ -1952,26 +2078,111 @@ class OwnerScopedRelay:
         if decision.ambiguous:
             return "hold", "judgment_ambiguous"
         if decision.action == "hold":
+            if decision.reason_code == "judge_route":
+                pair = (context.source_conversation_key, context.other_conversation_key)
+                self._route_judgment_results[pair] = "refused"
+                return "hold", "judge_route"
+            if decision.reason_code == "judge_deferred":
+                return "hold", "judge_deferred"
+            if decision.reason_code == "judge_no_budget":
+                pending = self._deferred.get(relay.source.session_nonce)
+                if pending is not None and pending.relay == relay:
+                    # C reports no_budget when a subsequent call starts
+                    # with zero quota. Existing positive progress is still
+                    # resumable; do not restart it or silently discard it.
+                    return "hold", "judge_deferred"
             return "hold", "judgment_hold"
+        if decision.reason_code == "judge_deferred":
+            return "hold", "judgment_invalid"  # a deferral can never authorize a send
         return "relay", ""
 
-    def _decide_action(self, source_index: int, relay: Relay) -> tuple[str, str]:
-        """Precedence: exact owner hold/stop > judgment path (when armed)
-        > exact owner relay > legacy default. Judgment output is narrowed
-        by deny-only backstops and can never redirect or rewrite text."""
+    def _decide_action(self, source_index: int, relay: Relay,
+                       context: JudgmentContext | None = None) -> tuple[str, str]:
+        """Precedence: exact owner hold/stop > judge route gate > judgment
+        path > exact owner relay > legacy default. No rule can override a
+        route the judge explicitly refused; text never chooses a destination."""
         exact = self._exact_owner_action(source_index, relay.text)
         if exact in {"hold", "stop"}:
             return exact, f"owner_rule_{exact}"
         if self.policy.judgment_engine is not None:
+            pair = (self.bindings[source_index].conversation_key,
+                    self.bindings[self.routes[source_index]].conversation_key)
+            route_state = self._route_judgment_state(pair, self._engine_route_inventory())
+            if route_state in {"refused", "invalid"}:
+                return "hold", "judge_route"
             if exact == "relay":
                 if _requires_owner_input(relay.text):
                     return "hold", "owner_input_required"
                 if _requests_sensitive(relay.text):
                     return "hold", "sensitive_request"
                 return "relay", ""
-            return self._judgment_action(source_index, relay)
+            return self._judgment_action(source_index, relay, context)
         action = exact or self.policy.default_action
         return action, "" if action == "relay" else f"owner_rule_{action}"
+
+    def _deferred_progress(self, context: JudgmentContext) -> int | None:
+        """A missing/invalid capability cannot prove continuation progress."""
+        engine = self.policy.judgment_engine
+        getter = getattr(engine, "deferred_parts", None)
+        if not callable(getter):
+            return None
+        before = self.clock()
+        if type(before) not in (int, float) or not math.isfinite(before):
+            return None
+        try:
+            parts = getter(context)
+        except Exception:
+            return None
+        after = self.clock()
+        if (type(parts) is not int or parts < 0 or not self._judgment_state_ok()
+                or type(after) not in (int, float) or not math.isfinite(after)
+                or after < before or after - before > self.policy.judgment_timeout_seconds):
+            return None
+        return parts
+
+    def _deferred_row_reason(self, source_index: int, binding, row: dict,
+                             entry: _DeferredJudgment) -> str:
+        """The original completed source row is immutable once observed."""
+        if (binding.binding_id != entry.relay.source.session_nonce
+                or row["speaker"] != "assistant" or row["relay_echo"]
+                or (row["completion_state"] == "complete" and row["state"] != "ready")
+                or (row["completion_state"] == "streaming" and row["state"] != "streaming")):
+            return "deferred_identity_changed"
+        if (row["node_id"] != entry.node_id
+                or row["message_id"] != entry.relay.source_message_id):
+            return "deferred_source_changed"
+        destination_index = self.routes.get(source_index)
+        if (destination_index is None
+                or self.bindings[destination_index].binding_id != entry.destination_binding_id):
+            return "deferred_route_changed"
+        # The same row can temporarily stream again (e.g. a browser render).
+        # Its completed body must still be exactly the one already observed.
+        if row["completion_state"] == "complete" and row["text"] != entry.relay.text:
+            return "deferred_source_changed"
+        return ""
+
+    def _pending_progress(self, entry: _DeferredJudgment) -> str:
+        """Refresh only known progress; a vanished or regressed part is final."""
+        parts = self._deferred_progress(entry.context)
+        if parts is None:
+            return "deferred_progress_invalid"
+        if parts == 0:
+            return "deferred_no_progress"
+        if parts < entry.parts:
+            return "deferred_progress_regressed"
+        entry.parts = parts
+        return ""
+
+    def _end_deferred(self, reason: str, processed: int) -> RelayTick:
+        # Keep the Z loop's established detail; inactive + that detail is
+        # explicitly nonresumable there. O status records the precise cause.
+        self._deferred_terminal_reason = reason
+        self.stop(reason)
+        return RelayTick("paused", processed, "judge_deferred")
+
+    def _deferred_expired(self, entry: _DeferredJudgment, now: float) -> bool:
+        return (now - entry.started_at >= self.policy.deferred_timeout_seconds
+                or entry.attempts >= self.policy.max_deferred_attempts)
 
     def poll_once(self) -> RelayTick:
         if not self.active:
@@ -1988,11 +2199,25 @@ class OwnerScopedRelay:
             return RelayTick("paused", detail="transport_not_armed")
         processed = 0
         any_waiting = False
+        deferred_this_tick = False
         for source_index, binding in enumerate(self.bindings):
             waiting = False
             if not self.active:
                 # Stop raced another route's dispatch in this same tick.
                 return RelayTick("stopped", processed, self.status_reason)
+            pending = self._deferred.get(binding.binding_id)
+            if pending is not None:
+                if now - pending.started_at >= self.policy.deferred_timeout_seconds:
+                    return self._end_deferred("deferred_timeout", processed)
+                destination_index = self.routes.get(source_index)
+                if (destination_index is None
+                        or self.bindings[destination_index].binding_id != pending.destination_binding_id):
+                    return self._end_deferred("deferred_route_changed", processed)
+                pair = (binding.conversation_key, self.bindings[destination_index].conversation_key)
+                if self._route_judgment_state(pair, self._engine_route_inventory()) in {"refused", "invalid"}:
+                    self._deferred_terminal_reason = "judge_route"
+                    self.stop("judge_route")
+                    return RelayTick("paused", processed, "judge_route")
             cursor = self.cursors[source_index]
             for _ in range(self.policy.max_read_pages):
                 try:
@@ -2011,6 +2236,10 @@ class OwnerScopedRelay:
                     if next_cursor != cursor:
                         self.stop("cursor_without_rows")
                         return RelayTick("paused", processed, "cursor_without_rows")
+                    if pending is not None:
+                        reason = self._pending_progress(pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
                     break
                 row_ids = [row.get("node_id") if isinstance(row, dict) else None for row in rows]
                 if (any(type(node_id) is not int for node_id in row_ids)
@@ -2025,6 +2254,11 @@ class OwnerScopedRelay:
                     if row["node_id"] <= cursor:
                         self.stop("nonmonotonic_message_id")
                         return RelayTick("paused", processed, "nonmonotonic_message_id")
+                    pending = self._deferred.get(binding.binding_id)
+                    if pending is not None:
+                        reason = self._deferred_row_reason(source_index, binding, row, pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
                     if row["completion_state"] == "unknown":
                         self.stop("unknown_completion_state")
                         return RelayTick("paused", processed, "unknown_completion_state")
@@ -2035,6 +2269,10 @@ class OwnerScopedRelay:
                         # the transport row itself (no fixed delay); other
                         # independent routes still process this tick.
                         self.cursors[source_index] = cursor
+                        if pending is not None:
+                            reason = self._pending_progress(pending)
+                            if reason:
+                                return self._end_deferred(reason, processed)
                         waiting = True
                         any_waiting = True
                         break
@@ -2043,25 +2281,79 @@ class OwnerScopedRelay:
                             or observation_now < self.core.last_clock):
                         self.stop("invalid_clock")
                         return RelayTick("paused", processed, "invalid_clock")
-                    observed = Observation(
-                        tab=self.core.rules.tabs[source_index], text=row["text"],
-                        observed_at=observation_now, message_id=row["message_id"],
-                        speaker=row["speaker"], complete=row["complete"],
-                        state=row["state"], relay_echo=row["relay_echo"],
-                        metadata_verified=True, identity_stable=True,
-                    )
-                    decision = self.core.observe(observed, now=observation_now)
+                    retry = pending is not None
+                    context = None
+                    if pending is not None:
+                        if self._deferred_expired(pending, observation_now):
+                            reason = ("deferred_timeout" if observation_now - pending.started_at
+                                      >= self.policy.deferred_timeout_seconds else "deferred_attempts_exhausted")
+                            return self._end_deferred(reason, processed)
+                        relay = pending.relay
+                        context = pending.context
+                        reason = self._pending_progress(pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
+                        pending.attempts += 1
+                    else:
+                        observed = Observation(
+                            tab=self.core.rules.tabs[source_index], text=row["text"],
+                            observed_at=observation_now, message_id=row["message_id"],
+                            speaker=row["speaker"], complete=row["complete"],
+                            state=row["state"], relay_echo=row["relay_echo"],
+                            metadata_verified=True, identity_stable=True,
+                        )
+                        decision = self.core.observe(observed, now=observation_now)
+                        if decision.status == "paused":
+                            cursor = row["node_id"]
+                            self.cursors[source_index] = cursor
+                            self.stop(decision.pause.value if decision.pause else "judgment_pause")
+                            return RelayTick("paused", processed, self.status_reason)
+                        processed += 1
+                        if decision.status != "relay-ready":
+                            cursor = row["node_id"]
+                            self.cursors[source_index] = cursor
+                            continue  # owner messages and exact echoes are non-routing data
+                        relay = decision.relay
+                        if self.policy.judgment_engine is not None:
+                            try:
+                                context = self._judgment_context(source_index, relay)
+                            except Exception:
+                                context = None  # exact rules may still decide; judgment validates below
+                        # Keep cursor before a relay-ready row until judgment is final.
+                    action, action_detail = self._decide_action(source_index, relay, context)
+                    if action == "hold" and action_detail == "judge_deferred":
+                        if context is None:
+                            return self._end_deferred("deferred_context_invalid", processed)
+                        if pending is None:
+                            destination_index = self.routes[source_index]
+                            pending = _DeferredJudgment(relay, context,
+                                                        self.bindings[destination_index].binding_id,
+                                                        row["node_id"], observation_now)
+                        reason = self._pending_progress(pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
+                        self._deferred[binding.binding_id] = pending
+                        after = self.clock()
+                        if (type(after) not in (int, float) or not math.isfinite(after)
+                                or after < observation_now):
+                            return self._end_deferred("deferred_clock_invalid", processed)
+                        if self._deferred_expired(pending, after):
+                            reason = ("deferred_timeout" if after - pending.started_at
+                                      >= self.policy.deferred_timeout_seconds else "deferred_attempts_exhausted")
+                            return self._end_deferred(reason, processed)
+                        deferred_this_tick = True
+                        waiting = True
+                        break  # FIFO for this source; independent routes still run
+                    if retry:
+                        processed += 1
+                    if pending is not None:
+                        self._deferred.pop(binding.binding_id, None)
+                        pending = None
                     cursor = row["node_id"]
                     self.cursors[source_index] = cursor
-                    if decision.status == "paused":
-                        self.stop(decision.pause.value if decision.pause else "judgment_pause")
-                        return RelayTick("paused", processed, self.status_reason)
-                    processed += 1
-                    if decision.status != "relay-ready":
-                        continue  # owner messages and exact echoes are non-routing data
-                    relay = decision.relay
-                    action, action_detail = self._decide_action(source_index, relay)
                     if action == "hold":
+                        if retry:
+                            self._deferred_terminal_reason = action_detail
                         self.stop(action_detail)
                         return RelayTick("paused", processed, action_detail)
                     if action == "stop":
@@ -2159,6 +2451,10 @@ class OwnerScopedRelay:
             else:
                 self.stop("read_page_cap")
                 return RelayTick("paused", processed, "read_page_cap")
+        if deferred_this_tick:
+            return RelayTick("paused", processed, "judge_deferred")
         if any_waiting and not processed:
             return RelayTick("waiting", processed, "source_streaming")
+        if self._deferred:
+            return RelayTick("paused", processed, "judge_deferred")
         return RelayTick("processed" if processed else "idle", processed)

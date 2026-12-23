@@ -216,10 +216,44 @@ Decision precedence in `poll_once` (after all row/proposal hard gates):
    by the deny-only backstops in judgment mode.
 4. Legacy mode: `default_action`, unchanged.
 
-`hold` pauses/stops the session like the exact rules do (the held message
-stays intact in its source tab; a fresh session baselines history and will
-not replay it — resolving a hold is a human decision, not a coordinator
-retry). `status()` adds content-free `judgment_mode` (string above),
+A final `hold` pauses/stops the session (the held message stays intact in
+its source tab; a fresh session baselines history and will not replay it).
+The sole resumable hold is `judge_deferred` from a judgment engine that
+also exposes `deferred_parts(context) -> int`. The coordinator keeps the
+cursor before that completed row and re-presents the same immutable source
+binding, message ID and exact text on later polls; it does not create a new
+proposal or charge another message/turn. The judge owns part progress: a
+positive count is required before retry and after every deferral, and a
+missing, invalid, zero or regressing count stops rather than restarting
+from part one, even when a later read is empty or temporarily streaming.
+A subsequent `judge_no_budget` with existing positive
+progress is treated as the same bounded deferral; a first/no-progress
+budget hold remains final. Other holds (including owner input, ambiguity,
+route refusal and a stop decision) are final.
+
+`RelayPolicy.max_deferred_attempts` defaults to 3 (including the first
+judgment call, configurable 1–16); `deferred_timeout_seconds` defaults to
+300 seconds (configurable `(0, 600)`, shorter than C's 600-second progress
+TTL). The elapsed bound includes judgment time and applies even if a read
+returns no rows. A terminal deferral keeps the Z-compatible tick detail
+`judge_deferred` but stops the coordinator; `status().reason` reports
+`deferred_attempts_exhausted`, `deferred_timeout`, `deferred_no_progress`,
+`deferred_progress_invalid`, `deferred_progress_regressed`, or a source/
+route/clock change. The live status exposes only `deferred_message_count`,
+per-source attempt/part counts and timestamps; no message text is exposed.
+A changed completed body under the same stable ID fails closed: it never
+replaces the observed proposal or starts judgment over. The node ID,
+message ID, source binding and route must also match; a changed row ID,
+speaker/echo or inconsistent completion state is terminal even when streaming.
+The same row may temporarily
+stream again, but it must return to the exact original completed body.
+Streaming rows never reach judgment. Independent routes continue while one
+source is deferred; later rows on that same source wait behind it. Stop,
+expiry, transport uncertainty and restart are
+never permission to replay a possibly sent message. Deferral state is
+in-memory; a fresh session baselines history and does not replay it.
+
+`status()` also adds content-free `judgment_mode` (string above),
 `judgment_engine_available`, `semantic_judgment_available` (always false
 in this build), `semantic_judgment_status`, and the instruction id/digest
 only. Coordinator records hold the judgment reason code (truncated),
@@ -245,9 +279,10 @@ exposes the query getter (`binding_id`, `single_draft_max_chars`,
 `continuation_verified`, `expires_at`, `session_stopped`); the
 coordinator validates it against its trusted stored binding and queries
 first, with transport enforcement as the backstop. Short single-portion
-sends never depend on long-evidence shape. Optional future Z surfacing
-(extension popup) should carry only the same content-free status fields
-above.
+sends never depend on long-evidence shape. Z's daemon currently surfaces
+participant count and tick/sync snapshots, not the O route inventory;
+forwarding the content-free route status fields above to the browser/CLI
+is a Z-owned display handoff, not a wire change to the transport.
 
 **Multi-conversation routes (generalized):** a session may designate
 any number of conversations (structural bound 4096; optional
@@ -274,20 +309,31 @@ route's designated destination for that source, and the engine still
 cannot choose destinations or alter text. Arm-time owner instructions
 may use wildcard source `"*"` for later-authorized tabs (exact-source
 rules win), and engines exposing `add_route(src, dst)` are notified of
-arm-authorized new pairs. With arm-time `authorized_window_id`/
+arm-authorized new pairs. The optional `routes()` inventory distinguishes
+an already-existing pair from a refused new one when `add_route` returns
+`False`: C's current method returns `False` for both. `status().routes`
+and `route_count` show effective routes (accepted or legacy-unverified,
+never explicitly refused); `designated_routes` preserves the owner
+requests, and `judgment_routes`, `refused_judgment_routes`,
+`unverified_judgment_routes` and `judgment_route_states` expose the exact
+state without text. An explicit refusal cannot be overridden by an exact
+owner relay rule. With arm-time `authorized_window_id`/
 `profile` + `auto_add_authorized` + a route template,
 `sync_authorized_tabs()` admits transport-proven tabs from the
 designated window/profile without per-tab approval; unproven or
-unrelated tabs are skipped with named reasons, never participants.
+unrelated tabs are skipped with named reasons, never participants. Its
+summary separately reports `judgment_route_states` and
+`refused_judgment_routes`, so a participant can be visible without
+claiming that its route was accepted by the judge.
 
 **Limitations:** the engine is synchronous trusted code — there is no safe
 preemption, only a post-return clock-delta timeout; an injected engine
 must not retain/log message text beyond its decision (not enforceable
 here); the lexical backstops and bounded judge miss paraphrases the
-engine must catch; no production semantic engine, daemon/CLI wiring,
-persistence, or authenticated owner-seat setup ships in this lane — the
-handoff is to supply those from trusted setup code. Tests use scripted
-and bounded fake engines only.
+engine must catch. O ships no production engine, owner-seat authentication,
+or persistence: C/Z own those integrations and must verify them separately.
+Tests use scripted judges plus the real C `OwnerJudge`/`SessionJudge` and
+Z transport with a fake provider/browser, never a live owner session.
 
 ### IF-6 observation boundary
 
