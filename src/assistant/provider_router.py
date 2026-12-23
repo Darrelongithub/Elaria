@@ -134,13 +134,7 @@ class RateLimited(ProviderRoutingError):
 
 
 class AdapterFailure(ProviderRoutingError):
-    """Adapter failed for a reason other than an explicit rate limit.
-
-    `counted` means the provider may have done the work, so the call stays on today's count.
-    Otherwise the router gives the reservation back.
-    """
-
-    counted = False
+    """Adapter failed for a reason other than an explicit rate limit."""
 
 
 class ReplyRejected(AdapterFailure):
@@ -148,8 +142,6 @@ class ReplyRejected(AdapterFailure):
 
     `finish_reason` is the provider's own word for why it stopped; "length" is the output limit.
     """
-
-    counted = True
 
     def __init__(self, message: str, *, finish_reason: str | None = None,
                  usage: Mapping[str, int] | None = None, request_id: str | None = None):
@@ -193,6 +185,8 @@ class ProviderRequest:
     quota_bucket: str
     attachments: tuple[MaterialAttachment, ...] = ()
     reasoning_effort: str | None = None
+    # Set just before any of the request can go out. The provider may count it from then on.
+    sent: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -273,7 +267,8 @@ class ProviderAdapter(Protocol):
 
     def supports(self, capability: Capability) -> bool: ...
 
-    def generate(self, req: ProviderRequest) -> ProviderResult: ...
+    def generate(self, req: ProviderRequest) -> ProviderResult:
+        """Set `req.sent` before sending. A material call that fails without it is not counted."""
 
 
 class CallbackAdapter:
@@ -368,7 +363,7 @@ class _BoundedStream:
         # In pieces: within one write, a slow receiver could use the same timeout many times over.
         for start in range(0, len(buffer), WRITE_PIECE_BYTES):
             wait = self._transport.left(timeout)
-            self._transport.sent = True
+            self._transport.sent.set()
             self._stream.write(buffer[start:start + WRITE_PIECE_BYTES], wait)
 
     def start_tls(self, ssl_context, server_hostname=None, timeout=None):
@@ -391,10 +386,10 @@ class _BoundedTransport:
     `transport=` for `httpx.Client` and also httpcore's network backend, where every wait passes.
     """
 
-    def __init__(self, seconds: float, max_bytes: int):
+    def __init__(self, seconds: float, max_bytes: int, sent: threading.Event):
         self.deadline = time.monotonic() + seconds
         self.max_bytes = max_bytes
-        self.sent = False  # True once any of the request may have gone out
+        self.sent = sent
 
     def left(self, timeout: float | None) -> float:
         """Seconds the next wait may take."""
@@ -426,12 +421,14 @@ class _BoundedTransport:
         body = bytearray()
         try:
             headers = httpx.Headers(response.headers)
-            if headers.get("content-encoding", "identity").lower() != "identity":
-                raise httpx.DecodingError("the reply is compressed, against our request")
-            for chunk in response.iter_stream():
-                body += chunk
-                if len(body) > self.max_bytes:
-                    break  # enough to see that it is over the cap
+            encoding = headers.pop("content-encoding", "identity")
+            if response.status == 200:  # any other reply says enough without its body
+                if encoding.lower() != "identity":
+                    raise httpx.DecodingError("the reply is compressed, against our request")
+                for chunk in response.iter_stream():
+                    body += chunk
+                    if len(body) > self.max_bytes:
+                        break  # enough to see that it is over the cap
         finally:
             response.close()
         return httpx.Response(response.status, headers=headers, content=bytes(body))
@@ -512,11 +509,11 @@ def _count(value) -> int:
         return 0
 
 
-def _post(provider: str, url: str, key: str, body: dict, max_bytes: int):
+def _post(provider: str, url: str, key: str, body: dict, max_bytes: int, sent: threading.Event):
     """Send one request once. Return the HTTP 200 reply, or raise what went wrong."""
     import httpx
 
-    transport = _BoundedTransport(REQUEST_DEADLINE_S, max_bytes)
+    transport = _BoundedTransport(REQUEST_DEADLINE_S, max_bytes, sent)
     try:
         with httpx.Client(timeout=httpx.Timeout(STEP_TIMEOUT_S), follow_redirects=False,
                           trust_env=False, transport=transport) as client:
@@ -528,24 +525,16 @@ def _post(provider: str, url: str, key: str, body: dict, max_bytes: int):
                 json=body)
     except Exception as exc:
         late = time.monotonic() >= transport.deadline
-        failure = AdapterFailure(
+        raise AdapterFailure(
             f"{provider} timed out: no complete answer in {REQUEST_DEADLINE_S:g} s" if late
-            else f"{provider} transport failed ({type(exc).__name__})")
-        failure.counted = transport.sent
-        raise failure from exc
+            else f"{provider} transport failed ({type(exc).__name__})") from exc
     status, pause = response.status_code, _pause_asked(response.headers)
-    if status == 429 or (status == 503 and pause is not None):
-        reason = (f"{provider} rate-limited (429)" if status == 429 else
-                  f"{provider} is busy and asked for a pause (503)")
-        failure = RateLimited(reason, pause)
-        # An HTTP response proves a request was sent, not that the
-        # provider spared it from a request/neuron quota.
-        failure.counted = True
-        raise failure
+    if status == 429:
+        raise RateLimited(f"{provider} rate-limited (429)", pause)
+    if status == 503 and pause is not None:
+        raise RateLimited(f"{provider} is busy and asked for a pause (503)", pause)
     if status != 200:
-        failure = AdapterFailure(f"{provider} returned HTTP {status}")
-        failure.counted = True
-        raise failure
+        raise AdapterFailure(f"{provider} returned HTTP {status}")
     if len(response.content) > max_bytes:
         raise ReplyRejected("diverted response exceeded the byte cap")
     return response
@@ -563,7 +552,7 @@ def _chat_completion(provider: str, req: ProviderRequest, *, url: str, key: str,
         "messages": [{"role": "user", "content": _message_content(req)}],
         "max_tokens": MAX_OUTPUT_TOKENS,
         **options,
-    }, max_bytes)
+    }, max_bytes, req.sent)
     try:
         payload = response.json()
     except ValueError as exc:
@@ -574,10 +563,8 @@ def _chat_completion(provider: str, req: ProviderRequest, *, url: str, key: str,
     error = _field(payload, "error") or _field(payload, "choices", 0, "error")
     code = _field(error, "code")
     if str(code) == "429":
-        failure = RateLimited(f"{provider} rate-limited (429 inside its reply)",
-                              _pause_asked(response.headers))
-        failure.counted = True
-        raise failure
+        raise RateLimited(f"{provider} rate-limited (429 inside its reply)",
+                          _pause_asked(response.headers))
     message = _field(payload, "choices", 0, "message")
     text = _field(message, "content")
     has_text = isinstance(text, str) and bool(text.strip())
@@ -1137,6 +1124,8 @@ class ProviderRouter:
             return result
         except Exception as exc:
             rate_limited = isinstance(exc, RateLimited)
+            if rate_limited:  # first, because an error from the ledger would replace this one
+                self._settle_failure(req, pause=exc.retry_after)
             usage = exc.usage if isinstance(exc, ReplyRejected) else {}
             finalize_provider_call(
                 self.store, row_id, ok=False,
@@ -1151,8 +1140,9 @@ class ProviderRouter:
                       detail=detail + f"; error={type(exc).__name__}")
             raise
 
-    def _settle_failure(self, exc: Exception, req: ProviderRequest, refund: float = 0.0) -> None:
-        """Give `refund` units back, and start the pause if the provider asked for one.
+    def _settle_failure(self, req: ProviderRequest, *, refund: float = 0.0,
+                        pause: float | None = None) -> None:
+        """Give `refund` units back, and start the `pause` that the provider asked for.
 
         A bucket covers one UTC day and a pause can cross midnight, so the pause goes on both.
         Trouble with the quota file is only logged: the caller must hear why the call failed.
@@ -1160,11 +1150,11 @@ class ProviderRouter:
         try:
             if refund:
                 self.state.release(req.quota_bucket, cost=refund)
-            if isinstance(exc, RateLimited):
+            if pause is not None:
                 now = self.clock()
                 for bucket in {QuotaState.bucket(req.provider, req.model, moment)
-                               for moment in (now, now + exc.retry_after)}:
-                    self.state.cooldown(bucket, exc.retry_after, now=now)
+                               for moment in (now, now + pause)}:
+                    self.state.cooldown(bucket, pause, now=now)
         except ProviderRoutingError as trouble:
             log_event("provider.route", level="error", session_id=req.correlation_id[:8],
                       verdict="failed",
@@ -1200,8 +1190,7 @@ class ProviderRouter:
                 adapter = self.adapters.get(PERSONALITY_PROVIDER,
                                             Capability.PERSONALITY)
                 result = self._dispatch(req, adapter=adapter, mode=mode)
-            except RateLimited as exc:
-                self._settle_failure(exc, req)
+            except RateLimited:
                 continue
             except (ProviderRoutingError, LedgerWriteError) as exc:
                 failure_code = "unavailable"
@@ -1213,7 +1202,6 @@ class ProviderRouter:
             if (result.provider != PERSONALITY_PROVIDER
                     or result.model != model
                     or not isinstance(result.text, str)):
-                self.state.release(bucket)
                 raise RouteRefused(
                     f"pinned personality adapter returned provider={result.provider!r} "
                     f"model={result.model!r}; refusing to emit it")
@@ -1251,8 +1239,11 @@ class ProviderRouter:
 
         The request is sent once and ends within REQUEST_DEADLINE_S. Another
         router that holds the quota file can add up to STATE_LOCK_WAIT_S to
-        each update of it: one before the request, and up to three after a
-        refusal.
+        each update of it: one before the request, and up to two after a
+        failure.
+
+        Once any of the request may have gone out, the call stays on the day's
+        count, whatever comes back: some providers count failed requests too.
 
         `reasoning_effort` ("low", "medium", "high") is for models that think
         before they answer. The thinking shares MAX_OUTPUT_TOKENS with the
@@ -1318,9 +1309,9 @@ class ProviderRouter:
             attachments=tuple(attachments or ()), reasoning_effort=reasoning_effort)
         try:
             result = self._dispatch(req, adapter=adapter, mode=mode)
-        except Exception as exc:
-            counted = getattr(exc, "counted", False)
-            self._settle_failure(exc, req, refund=0.0 if counted else unit_cost)
+        except Exception:
+            if not req.sent.is_set():
+                self._settle_failure(req, refund=unit_cost)
             raise
         return MaterialEnvelope(
             provider=name, model=str(model), purpose=purpose,
