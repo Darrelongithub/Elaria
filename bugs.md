@@ -27,13 +27,13 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-A6 | `errand.py` | Structured/batch reads bypass `max_read_bytes`; `content.analyze` bypasses ProviderRouter + deadline; no in-flight step timeout | OPEN |
 | BUG-A7 | `errand.py` | Pause/resume/cancel + restart lifecycle strands errands; failed errands can still promote facts | OPEN |
 | BUG-A8 | `gemini_client.py`, `config.py` | SDK batch transcription/`generate_voice()` bypass daily cap (mock-masked); verification/runtime files created world-readable (I5) | OPEN |
-| BUG-A9 | `intents.py` | `honest_claims()` passes false claims containing "no/can't"; "Remember …?" questions misrouted to permanent writes | OPEN |
+| BUG-A9 | `intents.py` | `honest_claims()` passes false claims containing "no/can't"; "Remember …?" questions misrouted to permanent writes | **FIXED** (`test_d_honesty_and_privacy.py`) |
 | BUG-B4 | `hands/runner.py` | Post-click verification passes on stale frames; loop detection misses period ≥4 loops | FIX-IN-FLIGHT (with FIX-B2) |
-| BUG-B5 | `_observation_linux.py`, `observation.py`, `hands/runner.py` | Sensitive-target refusal evaded by renamed labels ("CVC", "Verification code"…); prompt/click budget burned before sensitivity check | OPEN |
-| BUG-B6 | `nus_pointer.py`, `hands/runner.py`, `daemon.py` | AT-SPI labels never injection-screened, echo into prompts/history; sensitive overlap falls to VLM with wiped pixels | OPEN |
+| BUG-B5 | `_observation_linux.py`, `observation.py`, `hands/runner.py` | Sensitive-target refusal evaded by renamed labels ("CVC", "Verification code"…); prompt/click budget burned before sensitivity check | PARTIAL — labels fixed (`test_d_honesty_and_privacy.py`); `hands/runner.py` budget order still OPEN |
+| BUG-B6 | `nus_pointer.py`, `hands/runner.py`, `daemon.py` | AT-SPI labels never injection-screened, echo into prompts/history; sensitive overlap falls to VLM with wiped pixels | PARTIAL — `nus_pointer.py` names screened (`test_d_honesty_and_privacy.py`); `hands/runner.py` and the wiped-pixel VLM fallback still OPEN |
 | BUG-B7 | `hands/headless/*` | Consent journals AFTER acting (I6); danger verbs dropped unlogged; watcher skipped without daemon_pid; `~` unexpanded in runtime_dir | OPEN |
 | BUG-B8 | `daemon.py`, `wake_guard.py` | Half-duplex/show-off/class-mode drops strand WakeGuard in ATTENDING (hotword deadlocked); 80 KB room audio retained unzeroed | OPEN |
-| BUG-B9 | `disclosure.py`, `daemon.py` | `detect_company_command()` fails open on conditional/negated sentences; `leak_in()` misses 3-digit CVV/seed phrases; `nus.point` bypasses showoff+disclosure | OPEN |
+| BUG-B9 | `disclosure.py`, `daemon.py` | `detect_company_command()` fails open on conditional/negated sentences; `leak_in()` misses 3-digit CVV/seed phrases; `nus.point` bypasses showoff+disclosure | **FIXED** (`test_d_honesty_and_privacy.py`) |
 | BUG-B10 | `voicetest.py`, `voiceprint.py`, `wake_guard.py` | Voice test FAILS OPEN when speaker score is None; external scorer bypasses missing enrollment; `.onnx` loaders lack SHA pins (I2), swallow corrupt models | OPEN |
 | BUG-C1 | `reach/egress.py` | robots.txt 3xx treated as "no rules" → fetch proceeds against a redirected `Disallow:` (fail-open) | FIXED in [REACH-WIRE](reports/RPT-REACH-WIRE.md) (fixture-tested) |
 | BUG-C2 | `alive_sync.py`, `alive/envelope.py` | Signed envelopes deduped by filename, not envelope ID — rename-copy replays an instruction into `awaiting_approval` | OPEN |

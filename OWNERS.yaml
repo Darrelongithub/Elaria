@@ -83,6 +83,7 @@
     "humour.toml",
     "reports/RPT-C-*",
     "src/assistant/executor.py",
+    "src/assistant/honesty.py",
     "src/assistant/inbox.py",
     "src/assistant/initiative.py",
     "src/assistant/intents.py",

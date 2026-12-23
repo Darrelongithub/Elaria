@@ -248,7 +248,7 @@ def test_bug_i1_i5_showoff_activated_during_generation_hits_final_guard(
     monkeypatch.setattr(daemon, "_connectivity_snapshot", online_connectivity)
     monkeypatch.setattr(daemon, "_generate", activate_then_return_owner_fact)
     result = call(config.socket_path, "console.say", {
-        "text": "What can you do?",
+        "text": "How is your evening going?",
         "speak": False,
     }, timeout=5.0)
 
@@ -288,7 +288,7 @@ def test_bug_i5_showoff_activated_during_owner_turn_uses_guest_prompt(
     monkeypatch.setattr(daemon, "_connectivity_snapshot", online_connectivity)
     monkeypatch.setattr(daemon, "_generate", answer_from_prompt)
     result = call(config.socket_path, "console.say", {
-        "text": "What can you do?",
+        "text": "How is your evening going?",
         "speak": False,
     }, timeout=5.0)
 

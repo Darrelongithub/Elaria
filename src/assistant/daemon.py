@@ -24,6 +24,7 @@ import itertools
 import json
 import math
 import os
+import re
 import signal
 import socket as socket_mod
 import sys
@@ -47,6 +48,7 @@ from .disclosure import (
     is_instruction,
 )
 from .gemini_client import GeminiClient
+from .honesty import denies, honest_reply, limits_note, no_path_request
 from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
 from .journal_log import log_event
@@ -58,9 +60,12 @@ from .persona import (
     TurnContext,
     build_chat_prompt,
     chat_reply_violation,
+    character_note,
     checkin_reply,
     daemon_now_stamp,
+    reads_heavy,
     timeout_fallback_reply,
+    wit_allowed,
 )
 from .phone_service import PhoneService
 from .presence import PresenceService
@@ -282,6 +287,7 @@ class Daemon:
         from .provider_router import create_provider_router
         self.provider_router = create_provider_router(config, self.store)
         self.governor = PersonaGovernor.from_config(config, load_humour_profile(config))
+        self._plain_replies = 0     # replies since she was last allowed a joke
         self.client = GeminiClient(config, self.store)
         self.started_at = iso_now()
         self.started_monotonic = time.monotonic()
@@ -2262,6 +2268,8 @@ class Daemon:
 
     async def _nus_point(self, params: dict) -> dict:
         self._require_ipc_owner()
+        if self.showoff.status().get("active"):     # BUG-B9: same rule as REACH
+            raise PermissionError("pointing is disabled during show-off mode")
         name = params.get("name")
         if not isinstance(name, str) or not name.strip() or len(name) > 140:
             raise ValueError("expected an accessible element name (1–140 characters)")
@@ -2274,6 +2282,12 @@ class Daemon:
             allow_local_frame=(params.get("allow_local_frame") is True),
         )
         res = outcome.resolution
+        # `ask` guards its reply on the way out; this path must do the same.
+        if self.disclosure.leak_in(outcome.reply,
+                                   company=self.disclosure.company()) is not None:
+            from dataclasses import replace
+
+            outcome = replace(outcome, reply=self.disclosure.deflection(guest=False))
         if not outcome.pointed or res is None:
             out = {"pointed": False, "reply": outcome.reply}
             if outcome.refusal:
@@ -5386,7 +5400,13 @@ class Daemon:
                     result = await self._generate(
                         prompt, gen_config=gen_config,
                         purpose="housekeeping:guest_turn", is_user_turn=0)
-                    reply, model = result.text, result.model
+                    checked = honest_reply(result.text, text)
+                    if checked["changed"]:
+                        self._log_reply_substitution(
+                            reason="honesty:" + ",".join(checked["rules"]),
+                            rule="honesty", original_len=len(result.text),
+                            replacement=checked["text"], turn=text)
+                    reply, model = checked["text"], result.model
                     via = "showoff"
                 except TimeoutError:
                     # A stalled transport must not freeze the demo (BH-I12).
@@ -5694,19 +5714,25 @@ class Daemon:
         # The owner can tell her the room has company. That is awareness, not a
         # mode: nothing about voice, class mode or surfacing changes.
         unparsed_command = bool(params.get("unparsed_command"))
-        company_command = (None if unparsed_command
-                           else detect_company_command(text))
+        # Hearing "I'm not alone" must lock in every mode. Unlocking from a
+        # command-mode transcript that matched no command stays refused.
+        company_command = detect_company_command(route_text)
+        if unparsed_command and company_command is False:
+            company_command = None
         if company_command is not None:
             self.disclosure.set_company(company_command, source="owner speech")
 
-        decision = self.governor.decide(TurnContext(user_text=text))
+        prior_turns = self.sessions.history(limit=8).get("messages") or []
+        recent_user = [str(m.get("text") or "") for m in prior_turns
+                       if m.get("role") == "user"][-3:]
+        decision = self.governor.decide(TurnContext(
+            user_text=text, user_stressed=reads_heavy(text, *recent_user)))
         self.store.log_persona_event(
             iso_now(), "decision",
             json.dumps({"register": decision.register,
                         "serious_gate": decision.serious_gate,
                         "pushback": decision.pushback, "reason": decision.reason}))
         conversation_id = self.sessions.active_id(iso_now())
-        prior_turns = self.sessions.history(limit=8).get("messages") or []
         user_row = self.sessions.append("user", text, channel=channel,
                                         ts=iso_now()) or {}
 
@@ -5763,6 +5789,17 @@ class Daemon:
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
 
+        # Things nothing in this build can do are answered here, not improvised
+        # by a model that would say "Done." (honesty.py). A question about the
+        # calendar still goes on when a stored fact may hold the answer.
+        refusal = (no_path_request(route_text)
+                   if reply is None and not params.get("errand") else None)
+        if refusal is not None and refusal.whole and not (
+                refusal.area == "calendar" and any(
+                    h.source == "fact" for h in await asyncio.to_thread(
+                        self.memory.recall, route_text))):
+            reply, via = refusal.reply, "local-no-path"
+
         errand_started = None
         if reply is None and not unparsed_command:
             from .errand import is_errand_instruction
@@ -5798,9 +5835,24 @@ class Daemon:
                 hits, guest=(speaker != "owner" or public_demo))
             context = "\n".join(f"- [{h.source} {h.ref}] {h.prompt_text()}" for h in kept)
             history_lines = ""
+            receipts = "\n".join(
+                str(m.get("text") or "") for m in prior_turns
+                if m.get("role") == "assistant"
+                and str(m.get("via") or "") in ("local-intent", "errand"))
             if prior_turns:
+                # An old invented "Set for seven." must not come back as
+                # evidence that something was set.
+                honest_turns = [
+                    m for i, m in enumerate(prior_turns)
+                    if m.get("role") != "assistant"
+                    or not str(m.get("via") or "").startswith("gemini")
+                    or not honest_reply(
+                        str(m.get("text") or ""),
+                        str(prior_turns[i - 1].get("text") or "") if i else "",
+                        receipts=receipts)["changed"]
+                ]
                 safe_turns = [
-                    m for m in prior_turns[-6:]
+                    m for m in honest_turns[-6:]
                     if m.get("text") and (
                         not restricted
                         or self.disclosure.leak_in(
@@ -5841,9 +5893,15 @@ class Daemon:
             disclosure_note = (self.disclosure.prompt_note(
                 guest=(speaker != "owner" or public_demo))
                 if restricted else None)
+            wit = (not decision.serious_gate and not unparsed_command
+                   and wit_allowed(route_text, self._plain_replies))
+            self._plain_replies = 0 if wit else self._plain_replies + 1
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
+                limits_note=limits_note(),
+                character=(None if unparsed_command else
+                           character_note(self.governor.profile, decision, wit=wit)),
                 daemon_facts=(
                     f"Current local time: {daemon_now_stamp()}"))
             # For offline we still queue the full prompt (system + body) so
@@ -5902,6 +5960,21 @@ class Daemon:
                         replacement="", turn=route_text)
                     reply = timeout_fallback_reply(route_text)
                     via = "local-timeout-fallback"
+                if model is not None and via != "local-timeout-fallback":
+                    checked = honest_reply(
+                        reply, route_text, context=f"{context}\n{history_lines}",
+                        receipts=receipts)
+                    if checked["changed"]:
+                        self._log_reply_substitution(
+                            reason="honesty:" + ",".join(checked["rules"]),
+                            rule="honesty", original_len=len(reply),
+                            replacement=checked["text"], turn=route_text)
+                        reply = checked["text"]
+                        via = "gemini-corrected"
+                    if (refusal is not None
+                            and refusal.reply not in reply
+                            and not denies(reply, refusal.area)):
+                        reply = f"{reply.rstrip()} {refusal.reply}"
 
         # The outgoing guard: a model that ignores the prompt still cannot read a
         # stored secret, plan or owner fact back to the room.
@@ -6307,6 +6380,9 @@ class Daemon:
             receipt = await self._memory_remember({"text": intent.argument})
             named_fact = (f"Remembered as fact #{receipt['fact_id']} "
                           f"({receipt['kind']}, {receipt['source']}).")
+            if re.match(r"to\s+\w", intent.argument, re.IGNORECASE):
+                # "Remember to call mum" expects a nudge that will never come.
+                named_fact += " I can't remind you at a time yet, so don't rely on me for it."
             return (named_fact, "local-intent",
                     {"receipt": "remember", **receipt})
         if intent.kind == "forget" and intent.argument:
@@ -6347,7 +6423,34 @@ class Daemon:
                 purpose="nus_pointer.grounding",
             )
             return (outcome.reply, "local-intent", outcome.as_receipt())
+        if intent.kind == "capability":
+            from .intents import spoken_capability_answer
+
+            enabled = self.config.section("nus_pointer").get("enabled") is True
+            return (await asyncio.to_thread(
+                spoken_capability_answer, probes={"point": enabled}),
+                "local-intent", None)
+        if intent.kind == "confirm":
+            return (await asyncio.to_thread(self._confirm_last), "local-intent", None)
         return (None, "local-intent", None)
+
+    def _confirm_last(self) -> str:
+        """"Confirm?" — look, then answer. Only a stored fact can be looked up."""
+        from .intents import confirm_now
+
+        said = [m for m in self.sessions.history(limit=8).get("messages") or []
+                if m.get("role") == "assistant"]
+        last = said[-1] if said else {}
+        match = (re.match(r"Remembered as fact #(\d+)", str(last.get("text") or ""))
+                 if last.get("via") == "local-intent" else None)
+        if match is None:
+            return ("I can't confirm that: the last thing I said wasn't an action "
+                    "I can check.")
+        fact_id = int(match.group(1))
+        stored = any(int(f["id"]) == fact_id for f in self.store.list_facts())
+        checked = confirm_now((f"fact #{fact_id}", stored))
+        return (f"Checked: fact #{fact_id} is stored." if checked["all_confirmed"]
+                else f"No: fact #{fact_id} is not in memory any more.")
 
     async def _connectivity_tick(self) -> None:
         # refresh() itself returns immediately without probing when the owner
