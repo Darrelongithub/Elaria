@@ -261,3 +261,81 @@ together, then re-runs `uv run pytest -q` + `uv run ruff check .` +
 baseline is: **4566 passed / 4 failed / 8 skipped / 1 xfailed**, ruff 106,
 lint 2 zero-owner. The suite is measurably *not* green, and every red item
 above is owned, reproduced, and filed — none is papered over.
+
+## 10. Addendum — combined-review comments addressed (2026-12-22, later same day)
+
+PR #252 itself has **no reviews, review threads, or comments** (checked via
+REST pull/issue comments + GraphQL `reviewThreads`, all empty; no CI checks
+reported). The actionable comments are the coordinator's combined-review
+notes on the sibling lane PRs that implement fixes for issues audited above.
+Verdicts in §6 are about **main (`e6385ab`)** and stand; this addendum records
+what the in-flight PRs/comments change, without crediting unmerged work to main.
+
+- **#249 / journal — D's PR #253 (in flight, not merged).** #253 establishes
+  the `verify()` contract (11-key schema incl. `duplicate_action_ids`), fixes
+  the exact-dict test, and fixes the `safety.py` dangling-symlink
+  *destination* (`check_operation` `exists()`→`exists() or is_symlink()`),
+  with policy + end-to-end regressions. Its full-suite line (4,570 passed /
+  3 failed) is consistent with §4 minus the journal fix. **Residual not
+  covered by #253:** its `safety_journal.py` change is the `verify()`
+  docstring only — `JournalLog._append` still opens without
+  `O_NOFOLLOW`/symlink refusal (§2.2 repro), a third symlink surface in the
+  same BUG-B11 area. Integration has flagged this to D on #253/#249 rather
+  than editing D files; D to confirm or fix. #249 stays open until D/Z rule
+  on that residual (and HR-D-2/HR-D-3 in #253 cover the `bugs.md` BUG-B11 row
+  and the §5 zero-owner paths respectively).
+- **#242 / deferred judgment — O's PR #254 + coordinator comments.**
+  #254 implements bounded deferred retry in flight (cursor retained,
+  `deferred_parts` evidence, 3 attempts / 300 s). Coordinator notes the
+  integrated tree overlaps O's `hands/core.py`, and asks for budget-exhausted
+  retries (`judge_no_budget` after `judge_deferred`), Stop/expiry during
+  backoff, concurrent independent routes, and real `SessionJudge` inventory
+  tests — and that C's strict-xfail fixture (one call/day, no refill, normal
+  session expiry) **cannot honestly resume**, so the xfail in §4 needs C to
+  replenish budget or assert bounded deferral before it can pass. That
+  fixture flaw is in addition to, not instead of, the real main defect
+  (cursor advances before verdict, any hold stops the session). #242 remains
+  REAL on main; resolution belongs to combined review of #254 (+C fixture).
+- **#240 / AT-SPI one-shot — H's PR #255 + coordinator comment.** #255 makes
+  the one-shot fail closed (cap/NULL/failed-read/escape → explicit
+  `incomplete`, pointer/VLM refusal) and finishes #218 watcher review items.
+  Coordinator's combined-review note finds a remaining gap in that patch:
+  when the focused window cannot be uniquely selected (no/multiple
+  candidates) the frame can still look complete and the pixel/VLM path can
+  proceed without a sensitive-element map; the integrated tree marks that
+  `window-unresolved` and tests pixel refusal. #240 remains REAL on main and
+  is **not fully discharged by #255 alone** per that comment. H's reported
+  36 full-suite failures were in a bare-venv env missing declared deps and
+  reproduce on base there — an environment artefact distinct from §4's
+  locked-env baseline (integration did not rerun H's env).
+- **#238/#241 + errand #250 — I's PR #262 + coordinator comment.** #262 (in
+  flight) implements exact-text-or-`PromptRefused`, one 60 s total deadline,
+  honest empty/cut-off replies, and quota-state fixes on the I side of #241.
+  It also resolves the §4/§8 "unverified flake" remark: I identified the
+  intermittent provider-concurrency fault (a DB check without its lock;
+  16/150 failures on main under Python 3.14 → 0/150 with the fix) — a
+  *different* test from the deterministic errand exact-key failures, which
+  #262 confirms still await Z's answer on #250. Coordinator's combined note
+  adds the direct `httpcore` dependency declaration and symlink-safe
+  quota-state handling (Z, #261). I's Python 3.14 baseline (main: 4,532
+  passed / 38 failed on a machine lacking `_ctypes`; with the fix: same 38)
+  is an environment artefact and does not contradict §4's locked
+  Python 3.11 numbers; I's reported combined tree (with #246/#247/#252/
+  #253/#254/#255 merged in: 4,822 passed / 3 failed on 3.11) is consistent
+  with the journal failure being removed by #253-in-combination, leaving
+  exec-bit + errand ×2 — integration did not rerun that combined tree.
+- **#203 / voice — A's PR #246 + coordinator comment.** Independent review
+  there (67 passed on voice/journal-schema suites, silence-detail change
+  only, thresholds untouched) is consistent with §6's "#203 FIXED (code)".
+  The outstanding ask (focused full-peak vs steady-peak regression) is A's,
+  not integration's; no integration action.
+- **#217-adjacent / alive Worker — E's PR #247 + coordinator comments.**
+  The concurrent-duplicate, R2 `put_once` fallback, and acceptance
+  side-effect findings are E's to address (coordinator's follow-up reports
+  fixes in the integrated tree, CPython doubles only). §6 #217 (D1 emulator
+  unverified here, live Worker unverified) is unchanged; no integration edit.
+
+Net effect on §9: handoffs #248–#251 stand. #249 narrows to the `_append`
+residual once #253 lands; #250 still awaits Z; #248/#251 untouched by the
+sibling PRs. Coordinator should merge #253/#254/#255/#262 (with the gaps
+above) together with the #248 mode restorations, then re-baseline.
