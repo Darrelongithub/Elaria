@@ -50,7 +50,7 @@ from .disclosure import (
     detect_company_command,
     is_instruction,
 )
-from .gemini_client import GeminiClient
+from .gemini_client import GeminiClient, RateLimitError
 from .honesty import denies, honest_reply, limits_note, no_path_request
 from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
@@ -5480,7 +5480,8 @@ class Daemon:
             prompt = self.showoff.build_guest_prompt(text)
             prompt, gen_config = build_chat_prompt(
                 prompt, daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    "Mention the time only when it matters to the answer."))
             connectivity = await self._connectivity_snapshot()
             if connectivity.is_offline:
                 reply = ("I'm offline, so the demo is text-only right now — "
@@ -5777,7 +5778,8 @@ class Daemon:
                     via=result.get("via"), ms=(time.monotonic() - started) * 1000,
                     after_call=before, questions=int(reply.rstrip().endswith("?")),
                     ok=bool(reply) and result.get("via") not in (
-                        "local-timeout-fallback", "local-no-path", "local-refused"))
+                        "local-timeout-fallback", "local-no-path", "local-refused",
+                        "local-rate-limited"))
             except Exception as exc:        # a lost log line must not lose the answer
                 print(f"[assistd] task log failed: {exc}", flush=True)
 
@@ -6028,7 +6030,8 @@ class Daemon:
                 character=(None if unparsed_command else
                            character_note(self.governor.profile, decision, wit=wit)),
                 daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    "Mention the time only when it matters to the answer."))
             # For offline we still queue the full prompt (system + body) so
             # replay on reconnect is faithful
             if connectivity.is_offline:
@@ -6075,6 +6078,15 @@ class Daemon:
                         reason=f"deadline:{getattr(exc, 'reason', 'total')}",
                         original_len=None, replacement=reply, turn=route_text)
                     await self.broadcast({"event": "live.timeout", "text": text[:40]})
+                except RateLimitError as exc:
+                    # Said, not raised: a raw 429 is silence to someone talking.
+                    log_event("reply.rate_limited", level="warn", verdict="refused",
+                              detail=str(exc)[:200])
+                    reply = ("Gemini's free limit is used up for the moment, so I can't "
+                             "answer that one. Try again in a minute.")
+                    if self.desk.enabled:
+                        reply += " Files, sound and reminders still work."
+                    via = "local-rate-limited"
                 if unparsed_command and reply is not None:
                     via = "gemini-unparsed-command"
                 # Bug 8: a successful generation is delivered VERBATIM — but an

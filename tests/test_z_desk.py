@@ -376,3 +376,18 @@ def test_running_code_check_says_when_a_restart_is_due(monkeypatch):
     assert "restart" in cli._running_code_check(Config())["detail"]
     monkeypatch.setattr(cli, "call", lambda *a, **k: {"uptime_s": 0.0})
     assert "restart" not in cli._running_code_check(Config())["detail"]
+
+
+def test_a_full_rate_limit_is_said_in_words(config, running_daemon):
+    from assistant.gemini_client import RateLimitError
+    from assistant.ipc import call
+
+    daemon, _server = running_daemon
+
+    async def full(*_a, **_k):
+        raise RateLimitError("429 RESOURCE_EXHAUSTED {'error': …}")
+
+    daemon._generate = full
+    out = call(config.socket_path, "ask", {"text": "tell me about owls"}, timeout=10.0)
+    assert out["via"] == "local-rate-limited" and "429" not in out["reply"]
+    assert call(config.socket_path, "tasks", {}, timeout=5.0)["tasks"][0]["ok"] == 0
