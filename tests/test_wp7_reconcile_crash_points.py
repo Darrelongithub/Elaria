@@ -393,3 +393,14 @@ def test_manifest_file_is_owner_only(tmp_path):
     art = tmp_path / "a.wav"
     man.append(ManifestRecord(artifact=str(art), state=FLIPPED, sha256="ab" * 32))
     assert os.stat(man.path).st_mode & 0o777 == 0o600
+
+
+def test_a_vanished_remote_copy_stops_trim_and_purge(tmp_path):
+    """BUG-C4: the local copy is not moved or deleted on last week's evidence."""
+    for state, when in ((FLIPPED, NOW), (TRASHED, NOW - timedelta(days=60))):
+        man = _man(tmp_path / state)
+        art = str(tmp_path / f"{state}.bin")
+        man.append(ManifestRecord(artifact=art, state=state, ts=_iso(when)))
+        plan = plan_reconcile(
+            man, now=NOW, verify_remote=lambda _path: Verification("remote", False, "absent"))
+        assert not plan.actions and any("does not confirm" in p for p in plan.problems)

@@ -207,15 +207,17 @@ def _deployment_drift_checks(repo_root: Path, home: Path, environ: dict, *,
                                  f"sound check skipped: {exc}", warn_only=True))
 
     # Hyprland binds are appended, not copied: check load-bearing markers.
-    for hypr_cfg in (config_home / "hypr" / "hyprland.conf",
-                     config_home / "hypr" / "hyprland.lua"):
+    # Hyprland reads the Lua file when both exist, so it is the one checked.
+    # Escape-to-cancel is not required: bound globally it takes Escape from every app.
+    for hypr_cfg in (config_home / "hypr" / "hyprland.lua",
+                     config_home / "hypr" / "hyprland.conf"):
         if hypr_cfg.exists():
             try:
                 text = hypr_cfg.read_text()
             except OSError:
                 break
             missing = [m for m in ("assist ptt start", "assist ptt stop",
-                                   "assist ptt cancel", "assist halt")
+                                   "assist halt")
                        if m not in text]
             checks.append(_check(
                 "hyprland binds", not missing,
@@ -672,6 +674,7 @@ def run_doctor(config) -> dict:
         f"{voice.get('dormant_local_voice', {}).get('enable_with', '')} to un-dormant; "
         f"endgame switch: {voice.get('switch_back')}"),
         warn_only=bool(voice["available"]) and bool(identity.get("allowed", True))))
+    checks.append(_running_code_check(config))
     # VB-10: a player or recorder that outlived its daemon holds the sink and the
     # microphone, and the symptom is "the hotkey does nothing". Name the pids.
     from .proc import audio_child_names, orphaned_audio_children
@@ -1643,6 +1646,22 @@ def _mode_command(args, config) -> int:
         store.close()
     print(json.dumps(out, indent=2))
     return 0
+
+
+def _running_code_check(config) -> dict:
+    """Is the running daemon older than the code on disk? Then fixes aren't live."""
+    name = "running code"
+    try:
+        status = call(config.socket_path, "status", timeout=3.0)
+        started = time.time() - float(status["uptime_s"])
+    except Exception:
+        return _check(name, True, "daemon not running — nothing to compare", warn_only=True)
+    newest = max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py"))
+    if newest <= started:
+        return _check(name, True, "the running daemon started after the last code change")
+    return _check(name, False,
+                  "the running daemon started before the last code change, so it is still "
+                  "the old Elaria — systemctl --user restart assistant", warn_only=True)
 
 
 def _voice_command(args, config) -> int:

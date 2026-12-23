@@ -346,3 +346,33 @@ def test_what_is_spoken_is_short_and_sayable():
     assert aloud("Downloads: 3 files.\n- Code: 1\n- Music: 2") == (
         "Downloads: 3 files. The rest is on screen.")
     assert aloud("Two lines.\nBoth kept.\n(From a_b.pdf.)") == "Two lines.\nBoth kept."
+
+
+def test_one_shared_word_does_not_hide_a_guess(tmp_path):
+    """BUG-A5."""
+    from assistant.embeddings import make_embedder
+    from assistant.memory import Memory
+
+    store = Store(tmp_path / "t.db")
+    stamp = datetime.now().astimezone().isoformat()
+    store.add_fact(ts=stamp, kind="preference", text="drinks black coffee every morning")
+    store.add_fact(ts=stamp, kind="preference", text="revises physics in the morning library",
+                   source="inferred", confidence=0.8)
+    store.add_fact(ts=stamp, kind="preference", text="drinks coffee every evening",
+                   source="inferred", confidence=0.8)
+    found = [h.text for h in Memory(store, make_embedder(load_config())).recall("morning coffee")]
+    assert "revises physics in the morning library" in found
+    assert "drinks coffee every evening" not in found
+    store.close()
+
+
+def test_running_code_check_says_when_a_restart_is_due(monkeypatch):
+    from assistant import cli
+
+    class Config:
+        socket_path = "x"
+
+    monkeypatch.setattr(cli, "call", lambda *a, **k: {"uptime_s": 10 ** 9})
+    assert "restart" in cli._running_code_check(Config())["detail"]
+    monkeypatch.setattr(cli, "call", lambda *a, **k: {"uptime_s": 0.0})
+    assert "restart" not in cli._running_code_check(Config())["detail"]

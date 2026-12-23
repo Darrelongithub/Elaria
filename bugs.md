@@ -23,7 +23,7 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 |---|---|---|---|
 | BUG-A3 | `provider_router.py`, `daemon.py` | Router instances overwrite each other's quota state; `material()` skips 429 cooldowns; `personality()` leaks reservations; `assist cost` wrong at cap exhaustion | OPEN |
 | BUG-A4 | `config.py`, `cost.py`, `provider_router.py` | TOML `inf`/`nan` crashes validation and grants unlimited provider quota (`rpd=inf`) | OPEN |
-| BUG-A5 | `memory.py` | `recall()` suppresses unrelated inferred facts sharing one query word; `forget()` leaves namespace rows active | OPEN |
+| BUG-A5 | `memory.py` | `recall()` suppresses unrelated inferred facts sharing one query word; `forget()` leaves namespace rows active | FIXED 2026-12-24 for `recall()`; the namespace half of `forget()` stays OPEN but nothing in the daemon creates a namespace |
 | BUG-A6 | `errand.py` | Structured/batch reads bypass `max_read_bytes`; `content.analyze` bypasses ProviderRouter + deadline; no in-flight step timeout | OPEN |
 | BUG-A7 | `errand.py` | Pause/resume/cancel + restart lifecycle strands errands; failed errands can still promote facts | OPEN |
 | BUG-A8 | `gemini_client.py`, `config.py` | SDK batch transcription/`generate_voice()` bypass daily cap (mock-masked); verification/runtime files created world-readable (I5) | OPEN |
@@ -38,18 +38,18 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-C1 | `reach/egress.py` | robots.txt 3xx treated as "no rules" → fetch proceeds against a redirected `Disallow:` (fail-open) | FIXED in [REACH-WIRE](reports/RPT-REACH-WIRE.md) (fixture-tested) |
 | BUG-C2 | `alive_sync.py`, `alive/envelope.py` | Signed envelopes deduped by filename, not envelope ID — rename-copy replays an instruction into `awaiting_approval` | OPEN |
 | BUG-C3 | `alive/webhook.py`, `heartbeat.py` | Monthly WhatsApp service-message cap counts only stranger turns; owner acks uncounted (runbook invariant unenforced) | OPEN |
-| BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | OPEN |
+| BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | FIXED 2026-12-24 — trim and purge both reconfirm the remote by hash first |
 
 ## P2 — edge-case wrong
 
 | ID | Where | Failure | Status |
 |---|---|---|---|
 | BUG-A10 | `config.py` vs `nus_pointer.py` | `[nus_pointer] ttl_ms` read but absent from DEFAULTS/example → `validate_config()` fails | OPEN |
-| BUG-A11 | `planner_llm.py` | Greedy `\[.*\]` regex discards valid JSON batches with trailing `]` text | OPEN |
+| BUG-A11 | `planner_llm.py` | Greedy `\[.*\]` regex discards valid JSON batches with trailing `]` text | FIXED earlier (row was stale) |
 | BUG-A12 | `provider_router.py`, `cost.py` | Personality calls ledgered `is_user_turn=False`, `cost_usd=0.0`; provider rpm/tpm/tpd caps parsed, never enforced | OPEN |
 | BUG-B11 | `safety_journal.py`, `safety.py` | `JournalLog.verify()` overwrites duplicate action IDs; overwrite of dangling symlinks allowed | OPEN |
 | BUG-B12 | `hands/core.py`, test AST check | AST safety test misses `from subprocess import …`/subpackages; single-step mismatches double-counted to halt | OPEN |
-| BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | OPEN |
+| BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | FIXED earlier (row was stale) |
 | BUG-C6 | `alive/mirror.py`, `concierge.py` | Free/busy answers count past-due commitments (also leaks coarse past counts to strangers) | OPEN |
 
 ## SUSPECTS (static only — needs ruling or hardware repro; not asserted)

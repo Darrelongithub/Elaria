@@ -142,7 +142,12 @@ def plan_reconcile(manifest: StorageManifest, *, now,
                 f"completing the flip"))
 
         elif state == FLIPPED:
-            # Crash point 2: the flip landed, the trim never ran.
+            # Crash point 2: the flip landed, the trim never ran. The remote copy
+            # may have gone since (BUG-C4), so it is confirmed again first.
+            missing = _remote_unconfirmed(verify_remote, artifact)
+            if missing:
+                plan.problems.append(f"{state}: {missing}; trim deferred")
+                continue
             plan.actions.append(ReconcileAction(
                 artifact, FLIPPED, TRASHED,
                 "flip is durable; trim was interrupted and is safe to re-run"))
@@ -163,6 +168,10 @@ def plan_reconcile(manifest: StorageManifest, *, now,
                 plan.problems.append(f"{state}: unreadable timestamp; purge deferred")
                 continue
             if elapsed >= grace_days:
+                missing = _remote_unconfirmed(verify_remote, artifact)
+                if missing:
+                    plan.problems.append(f"{state}: {missing}; purge deferred")
+                    continue
                 plan.actions.append(ReconcileAction(
                     artifact, TRASHED, PURGED,
                     f"grace elapsed ({elapsed}d >= {grace_days}d)",
@@ -171,6 +180,21 @@ def plan_reconcile(manifest: StorageManifest, *, now,
             # silence is the copy-count invariant holding, not a missed action.
 
     return plan
+
+
+def _remote_unconfirmed(verify_remote, artifact: str) -> str:
+    """'' when the remote copy is confirmed by hash right now, else why not.
+
+    Without a verifier this only plans, as before; every real run supplies one.
+    """
+    if verify_remote is None:
+        return ""
+    try:
+        backend, ok, method = _read_verdict(verify_remote(artifact))
+    except OSError:
+        return "remote verification failed"
+    return "" if ok and method == "hash" else (
+        f"{backend} does not confirm the artifact ({method})")
 
 
 def reconcile(manifest: StorageManifest, plan: ReconcilePlan, *, now=None,
