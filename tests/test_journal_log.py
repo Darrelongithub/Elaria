@@ -23,6 +23,7 @@ from assistant.safety_journal import (
     GovernedAction,
     JournalCorrupt,
     JournalLog,
+    JournalPathRefused,
     JournalStateError,
     deny_beats_consent,
 )
@@ -219,6 +220,67 @@ def test_unsupported_version_line_fails_closed(journal):
         json.dumps({"v": 999, "kind": "action"}) + "\n", encoding="utf-8")
     with pytest.raises(JournalCorrupt):
         list(journal.records())
+
+
+# -- 3b · symlinked journal path (BUG-B11 journal-path surface, #249 §2) ------
+#
+# _append used O_APPEND|O_CREAT with no O_NOFOLLOW, so a symlink at the
+# journal path was FOLLOWED: a dangling link was created as its target and
+# journaled bytes appended to an arbitrary file (reproduced by the
+# integration agent). Contract: the path is refused, named error, before
+# anything can follow it — reads refuse too.
+
+def test_dangling_symlink_journal_path_fails_closed(journal):
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    target = journal.path.parent / "elsewhere.txt"
+    journal.path.symlink_to(target)          # dangling: target does not exist
+
+    with pytest.raises(JournalPathRefused, match="symlink"), \
+            journal.governed("D", "test.symlink"):
+        pass                                 # pragma: no cover - never reached
+
+    assert journal.path.is_symlink()         # link left in place, not swapped
+    assert not target.exists()               # target NEVER created by the journal
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.verify()                     # a planted link is not "empty clean"
+
+
+def test_live_symlink_journal_path_refused_target_untouched(journal):
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    target = journal.path.parent / "real.txt"
+    target.write_text("precious\n", encoding="utf-8")
+    os.chmod(target, 0o644)                  # loose on purpose — must NOT be tightened
+    journal.path.symlink_to(target)
+
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.begin("D", "test.symlink")
+
+    assert journal.path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "precious\n"  # no journal bytes appended
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o644      # chmod never followed the link
+
+
+def test_records_refuse_a_well_formed_journal_behind_a_symlink(journal):
+    """Refusal wins over content: a parseable, clean journal at the
+    target must still be refused — reading through the link would feed
+    chosen bytes in as journal records."""
+    journal.path.parent.mkdir(parents=True, exist_ok=True)
+    real = journal.path.parent / "real.jsonl"
+    action = {"v": JOURNAL_VERSION, "kind": "action", "id": "act_x",
+              "ts": "2026-12-22T00:00:00+00:00", "actor": "D",
+              "action": "test.planted", "correlation_id": "corr_x"}
+    observation = {"v": JOURNAL_VERSION, "kind": "observation", "id": "obs_x",
+                   "action_id": "act_x", "ts": "2026-12-22T00:00:01+00:00",
+                   "actor": "D", "correlation_id": "corr_x",
+                   "outcome": OUTCOME_OK, "detail": {}}
+    real.write_text(json.dumps(action) + "\n" + json.dumps(observation) + "\n",
+                    encoding="utf-8")
+    journal.path.symlink_to(real)
+
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        list(journal.records())
+    with pytest.raises(JournalPathRefused, match="symlink"):
+        journal.verify()
 
 
 def test_clean_journal_verifies_with_numbers(journal):

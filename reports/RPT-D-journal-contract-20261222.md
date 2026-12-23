@@ -181,3 +181,58 @@ cross-owner change.
   flake did not reappear and was not hunted.
 - HR-D-2/HR-D-3 are requests, not completed handoffs — their owners must
   land the OWNERS.yaml/bugs.md edits.
+
+## H. PR #253 REVIEW RESPONSE (integration comment, 2026-12-23T18:03:21Z)
+
+Comment (integration agent, from #252 §2.2 / #249): `JournalLog._append`
+opens `O_APPEND|O_CREAT|O_WRONLY` with no `O_NOFOLLOW`/symlink refusal,
+so a dangling symlink at the journal path is followed — `governed()`
+creates/writes the symlink target (reproduced). Question: in scope for
+BUG-B11's second half as D defines it, or a separate D issue?
+
+**D's ruling:** the ORIGINAL BUG-B11(2) text
+(`reports/BUGHUNT-B-20261126.md`) names `check_operation()` — that
+surface is fixed in `437e9db`. The journal-path write is a **distinct
+surface of the same dangling-symlink-overwrite class**, tracked by
+#249 §2 — same owner, same file, same fail-closed doctrine. D takes it
+in scope of this PR rather than a separate issue; it is NOT conflated
+with the check_operation half (the bug row may read "both halves +
+journal-path surface" once verified).
+
+**Fixed this round (`safety_journal.py`):**
+- New named error `JournalPathRefused` (fail closed, as #249 requested).
+- `_append`: `_refuse_symlink()` pre-check runs BEFORE the chmod-tighten
+  step and the open (all three follow links — chmod would tighten the
+  TARGET, open(O_CREAT) would create/append through it); the open now
+  carries `O_NOFOLLOW` so a link planted between check and open still
+  fails at syscall time (BH-A1: enforcement at the syscall, not at check
+  time); `ELOOP` translates to `JournalPathRefused`.
+- `records()`: refuses a symlinked path before the `exists()` short
+  circuit — a planted dangling link must read as REFUSED, never as an
+  "empty (clean)" journal; a live link must not feed chosen bytes in as
+  records. Refusal wins over well-formed content (pinned by test).
+
+**Regression tests (D-owned, `tests/test_journal_log.py`, §3b):**
+- `test_dangling_symlink_journal_path_fails_closed` — governed() raises,
+  target NEVER created, symlink intact, verify() refuses (not "empty ok").
+- `test_live_symlink_journal_path_refused_target_untouched` — target
+  bytes unchanged AND mode stays 0644 (proves chmod never followed).
+- `test_records_refuse_a_well_formed_journal_behind_a_symlink` — a
+  parseable clean journal behind the link is still refused.
+
+**Before/after evidence (same temp-dir repro as #249):**
+- base `e6385ab`: `begin()` SUCCEEDED — symlink target created and a
+  full action record written into it (verbatim repro of the report).
+- fixed: `JournalPathRefused: journal path ... is a symlink — refusing
+  to use it (fail closed)`; `target exists: False`, symlink intact.
+
+**Also noted:** #249 §1 asked for exact-match strength preserved —
+done (the dict pin is still `==`, gained the one key, not weakened to
+subset matching).
+
+Test evidence after this round: journal_log 24/24 (3 new); D-set 184;
+JournalLog consumers (reach/nus/phone/bug_a1/bug_a2) 99; full suite
+**4573 passed, 3 failed (same pre-existing 3), 8 skipped**; ruff clean
+on touched files. Read-side `records()` refusal is pre-check only (no
+`O_NOFOLLOW` on the read open) — deliberate: reads cause no write harm,
+and the named refusal is the contract; write side carries both.

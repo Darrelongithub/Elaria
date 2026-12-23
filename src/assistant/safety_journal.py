@@ -42,6 +42,7 @@ for Z (HR-D-1), never a direct edit of ``store.py``.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import uuid
@@ -78,6 +79,18 @@ class JournalCorrupt(RuntimeError):
 
 class JournalStateError(RuntimeError):
     """The exactly-one-observation-per-action invariant would be broken."""
+
+
+class JournalPathRefused(RuntimeError):
+    """The journal path is a symlink — fail closed, never write through it.
+
+    Raised before any open/chmod can follow the link (BUG-B11 journal-path
+    surface, #249 §2): ``exists()``/``chmod``/``open(O_CREAT)`` all follow
+    symlinks, so a dangling link would otherwise be *created as its target*
+    and journaled bytes appended to an arbitrary file; a live link's target
+    would be tightened and appended to. The journal is a file we create
+    under a 0700 directory — a symlink at that path is not our journal.
+    """
 
 
 class Denied(Exception):
@@ -185,6 +198,20 @@ class JournalLog:
         self.path = Path(path) if path is not None else default_journal_path()
 
     # -- writing -------------------------------------------------------------
+    def _refuse_symlink(self) -> None:
+        """Fail closed if the journal path itself is a symlink (BUG-B11).
+
+        The named half of the refusal contract: deterministic, raised
+        before anything can follow the link. ``_append`` additionally
+        opens with ``O_NOFOLLOW`` so a link planted between this check
+        and the open still fails at syscall time (BH-A1: the rule holds
+        at the syscall, not when the check ran).
+        """
+        if self.path.is_symlink():
+            raise JournalPathRefused(
+                f"journal path {self.path} is a symlink — refusing to use "
+                "it (fail closed)")
+
     def _append(self, record: dict) -> dict:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,10 +219,22 @@ class JournalLog:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
+        # Refuse a symlink BEFORE the tighten step and the open: both
+        # follow links (chmod would tighten the TARGET; open(O_CREAT)
+        # would create/append through it — #249 §2, reproduced).
+        self._refuse_symlink()
         # Tighten a pre-existing loose journal rather than refuse to run.
         if self.path.exists() and (self.path.stat().st_mode & 0o077):
             os.chmod(self.path, 0o600)
-        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.path, flags, 0o600)
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                raise JournalPathRefused(
+                    f"journal path {self.path} became a symlink — refusing "
+                    "to write through it (fail closed)") from exc
+            raise
         try:
             os.write(fd, line.encode("utf-8") + b"\n")
             os.fsync(fd)
@@ -337,6 +376,11 @@ class JournalLog:
 
     # -- reading / verification ------------------------------------------------
     def records(self) -> Iterator[dict]:
+        # Refuse a symlinked journal path before the exists() short-circuit:
+        # a planted dangling link must read as REFUSED, never as an
+        # "empty" (clean) journal, and a live link must not feed chosen
+        # bytes in as journal records (#249 §2).
+        self._refuse_symlink()
         if not self.path.exists():
             return
         with self.path.open("r", encoding="utf-8") as handle:
