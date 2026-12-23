@@ -135,6 +135,28 @@ def test_never_overwrite_sends_conflicts(tmp_path):
     assert decision.action == "conflict"
 
 
+def test_dangling_symlink_destination_is_conflict_not_free_space(tmp_path):
+    """BUG-B11 (policy half): Path.exists() follows symlinks, so a broken
+    link at the destination reported "nothing here" and check_operation
+    answered "within policy" — the move would then clobber the directory
+    entry. An existing entry of ANY kind (file, dir, link — broken or not)
+    is an existing destination: conflict, never overwrite, link untouched.
+    """
+    import os
+    src = tmp_path / "a.txt"
+    src.write_text("incoming")
+    old = time.time() - 7200
+    os.utime(src, (old, old))
+    dst = tmp_path / "b.txt"
+    dst.symlink_to(tmp_path / "no-such-target.txt")   # dangling on purpose
+
+    decision = check_operation("move", src, dst, protected=[])
+
+    assert not decision.allowed and decision.action == "conflict"
+    assert "dangling symlink" in decision.reason
+    assert dst.is_symlink() and not dst.exists()      # victim untouched
+
+
 def test_recently_modified_guard(tmp_path):
     fresh = tmp_path / "fresh.txt"
     fresh.write_text("just now")

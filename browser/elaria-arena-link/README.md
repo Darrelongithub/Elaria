@@ -312,6 +312,151 @@ confirmed without focus/keyboard theft; draft guard, STOP,
 navigation, expiry, and uncertain-send paths all observed. Anything
 not observed stays `UNVERIFIED` and fails closed.
 
+## Owner controls and pilot gate
+
+Configure the daemon's private `config.toml` with `[relay] transport` set to
+`"browser_mcp"` and an explicit `browser_mcp_server` command, or to
+`"extension"` with an `extension_socket` path. `[judge]` requires an exact
+`provider`, `model`, `max_calls_per_day`, and `timeout_seconds`; the named
+provider/model must also have an enabled and verified quota row and the
+provider's credential configured through its normal private credential path.
+No relay or judge is enabled by default. Restart the daemon after changing
+configuration; do not put credentials in the setup JSON, repository, or chat.
+The selected judge provider receives the owner's instruction text and each
+message it judges; verify that provider's data-use policy first. A local fake
+provider test is not evidence of real model quality.
+
+With `[relay]` and `[judge]` configured, an authenticated local owner can
+list **candidates** without designating them or sending a message:
+
+```sh
+assist relay discover --session-id fresh-session
+```
+
+Discovery may be stale and does not prove the tab, window, profile, or site
+selectors. Confirm each destination visibly. The extension fallback does not
+currently implement tab discovery; use its visible controls. Window-scoped
+automatic participation remains unavailable when the host cannot prove it.
+
+Autonomous arming through the daemon requires a new owner attestation for the
+exact backend and target tab IDs, origins, and conversation keys. This is the
+owner's statement that the supervised pilot below was completed; it is **not**
+independent verification, and it must not be claimed before the drills are
+actually performed. Automatic addition of untested tabs is refused. Create a
+private JSON file with the following shape (all values here are examples; the
+false flags deliberately prevent arming):
+
+```json
+{
+  "session_id": "fresh-session",
+  "ttl_seconds": 600,
+  "targets": [
+    {"tab_id": 101, "origin": "https://arena.ai", "conversation_key": "example-a"},
+    {"tab_id": 202, "origin": "https://arena.ai", "conversation_key": "example-b"}
+  ],
+  "routes": [["example-a", "example-b"]],
+  "instructions": {"instruction_id": "owner-plan", "text": "Owner's routing instructions", "clauses": []},
+  "pilot_evidence": {
+    "owner_attested": false,
+    "backend": "browser_mcp",
+    "targets": [
+      {"tab_id": 101, "origin": "https://arena.ai", "conversation_key": "example-a"},
+      {"tab_id": 202, "origin": "https://arena.ai", "conversation_key": "example-b"}
+    ],
+    "mapping_ready": false,
+    "background_readonly_passed": false,
+    "draft_preservation_passed": false,
+    "supervised_send_passed": false,
+    "stop_drill_passed": false,
+    "navigation_drill_passed": false,
+    "uncertain_send_drill_passed": false,
+    "session_stopped": false,
+    "uncertain_pending": false
+  }
+}
+```
+
+The pilot target list must exactly match the designated targets, including any
+window/profile fields. Set positive flags only after observing each drill on
+the selected backend and tabs. The daemon also checks routes, judgment
+configuration, bindings, and outstanding recovery state; an attestation does
+not override any of those checks. Once the owner has deliberately completed
+those checks and approves autonomous forwarding, the commands are:
+
+```sh
+chmod 600 /path/to/relay.json
+assist relay arm --file /path/to/relay.json --confirm
+assist relay status --session-id fresh-session
+assist relay stop fresh-session
+```
+
+Arming can cause messages to be forwarded automatically. If its response is
+lost or times out, **do not retry blindly**: check status and recovery first.
+The JSON file must be an owner-private regular file, not a symlink or hard link.
+
+## Owner recovery after interruption
+
+The local owner can inspect persisted relay metadata without connecting a
+browser or sending anything:
+
+```sh
+assist relay recovery
+assist relay recovery --session-id SESSION
+```
+
+After stopping any relay still running in this daemon, the owner may freeze a
+previous session and classify interrupted attempts:
+
+```sh
+assist relay freeze SESSION --confirm
+```
+
+Inspect each destination independently. For an incomplete fan-out, the
+owner may then acknowledge manual review using the `fanout_id` returned by
+recovery:
+
+```sh
+assist relay review SESSION FANOUT_ID --confirm
+```
+
+This acknowledgement is **not proof of delivery**, does not clear uncertain
+receipts, and does not send or resume any part. A fresh relay refuses to arm
+while a recorded incomplete fan-out remains unreviewed. `not_recorded` means
+only that this store has no batch record; it does not prove a message was not
+sent elsewhere. A metadata-only freeze cannot guarantee an immediate Stop in
+a separate browser worker, and a busy dispatch guard makes freeze incomplete.
+Do not retry an uncertain send blindly. Records created before fan-out
+checkpointing have less information. The private metadata includes conversation
+identifiers and unsalted hashes, so protect it as sensitive data.
+
+Recovery returns at most 20 fan-outs, batches, and destinations per page.
+Follow the `fanouts_next_offset`, `batches_next_offset`, and per-fanout
+`destinations_next_offset` values with `--fanout-offset`, `--batch-offset`,
+and `--fanout-id FANOUT_ID --destination-offset`, respectively. Offsets are
+snapshot hints and can change as data changes. Once a stopped fan-out is
+explicitly reviewed, the owner can move it into durable archive and inspect it:
+
+```sh
+assist relay archive SESSION FANOUT_ID --confirm
+assist relay recovery --session-id SESSION --archived
+```
+
+Archiving preserves the record and delivery ledger in the private SQLite
+database; it is not a deletion, proof of delivery, or permission to retry.
+Archived records no longer count toward the 10,000 active-fan-out cap. The
+database can still grow, and no automatic deletion is performed. If a page is
+too large, reduce `--limit` and select an individual fan-out. Freeze, review,
+and archive can refuse while a coordinator still holds the store lease; wait
+for it to drain and retry the owner action, not the message delivery.
+
+A separate whole-coordinator lease prevents cooperating processes using the
+same SQLite path from arming simultaneously; it is retained while polling or
+a delivery is still in flight. This does not coordinate a different database,
+an external browser tool, an uncooperative client, or browser work delayed
+outside the process. The database and persistent `.coordinator.lock` and
+`.dispatch.lock` files must remain in the same owner-private directory; never
+delete or replace them while a process might be using them.
+
 ## Not in scope here
 
 No credentials/cookies/profile copies, no remote-debugging exposure,

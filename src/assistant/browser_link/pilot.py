@@ -127,3 +127,51 @@ def authorize_long_send(evidence: PilotEvidence, text_len: int) -> dict:
     if capacity is None:
         return {"authorized": False, "reason": "single_draft_capacity_unverified"}
     return {"authorized": False, "reason": "text_exceeds_verified_single_draft_capacity"}
+
+
+def validate_pilot_attestation(raw: object, *, backend: str, targets: object) -> None:
+    """Require a scoped, explicit owner attestation before autonomous arming.
+
+    This checks the shape and scope of an owner's claim; it cannot independently
+    verify that the drills were performed, the site remains unchanged, or the
+    browser profile is trustworthy. It never grants window identity or send
+    authority by itself.
+    """
+    flags = {
+        "mapping_ready", "background_readonly_passed", "draft_preservation_passed",
+        "supervised_send_passed", "stop_drill_passed", "navigation_drill_passed",
+        "uncertain_send_drill_passed", "session_stopped", "uncertain_pending",
+    }
+    optional = {"single_draft_capacity_chars", "continuation_verified"}
+    if (type(raw) is not dict or raw.get("owner_attested") is not True
+            or raw.get("backend") != backend or backend not in {"browser_mcp", "extension"}
+            or not flags.issubset(raw)
+            or set(raw) - flags - optional - {"owner_attested", "backend", "targets"}):
+        raise ValueError("complete scoped owner pilot attestation is required")
+    if type(targets) not in (list, tuple) or not targets or type(raw.get("targets")) is not list:
+        raise ValueError("pilot targets are required")
+
+    def target_key(target):
+        if type(target) is not dict or set(target) - {
+                "tab_id", "origin", "conversation_key", "window_id", "profile_id"}:
+            raise ValueError("invalid pilot target")
+        tab_id, origin, key = target.get("tab_id"), target.get("origin"), target.get("conversation_key")
+        window, profile = target.get("window_id"), target.get("profile_id")
+        if (type(tab_id) is not int or tab_id < 0 or type(origin) is not str or not origin
+                or type(key) is not str or not key
+                or (window is not None and type(window) not in (int, str))
+                or (profile is not None and type(profile) not in (int, str))):
+            raise ValueError("invalid pilot target")
+        return (tab_id, origin, key, window, profile)
+
+    expected = [target_key(target) for target in targets]
+    attested = [target_key(target) for target in raw["targets"]]
+    if len(expected) != len(set(expected)) or len(attested) != len(set(attested)) or set(expected) != set(attested):
+        raise ValueError("pilot attestation does not match designated tabs")
+    values = {key: raw[key] for key in flags | optional if key in raw}
+    try:
+        evidence = PilotEvidence(**values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid pilot evidence") from exc
+    if next_authorized_step(evidence)["step"] != "pilot_complete_for_single_draft":
+        raise ValueError("pilot drills are incomplete or recovery is pending")

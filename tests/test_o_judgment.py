@@ -42,6 +42,9 @@ class ScriptedJudge:
         self.contexts.append(context)
         return self.fn(context)
 
+    def deferred_parts(self, context):
+        return 1
+
 
 def world(*, engine, clauses=BUILD_CLAUSES, policy_kw=None, instructions=None):
     clock = Clock()
@@ -829,3 +832,142 @@ def test_z_transport_judgment_integration():
     tick = app.poll_once()
     assert (tick.status, tick.detail) == ("paused", "owner_input_required")
     assert page_b.click_count == 0
+
+
+def _deferred_judge():
+    decisions = iter((JudgmentDecision("hold", reason_code="judge_deferred"),
+                      JudgmentDecision("relay", reason_code="judge_relay")))
+    return ScriptedJudge(lambda _ctx: next(decisions))
+
+
+def test_deferred_judgment_revalidates_and_reuses_the_original_proposal():
+    judge = _deferred_judge()
+    _, transport, app, _ = world(engine=judge)
+    row = transport.append(11, text="Build passed")
+    assert app.poll_once().detail == "judge_deferred"
+    proposal = next(iter(app.core.proposals))
+    assert app.cursors[0] < row["node_id"] and app.core.count == 1
+    assert app.status()["deferred_judgments"] == 1
+    assert app.poll_once().status == "processed"
+    assert [part[3] for part in transport.sent_portions] == ["Build passed"]
+    assert list(app.core.proposals) == [proposal] and app.core.count == 1
+    assert judge.contexts[0] == judge.contexts[1]
+    assert app.poll_once().status in ("idle", "processed")
+    assert len(transport.sent_portions) == 1
+
+
+@pytest.mark.parametrize("change", ["text", "message_id", "streaming", "delete", "insert"])
+def test_deferred_judgment_never_sends_if_source_changes(change):
+    judge = _deferred_judge()
+    _, transport, app, _ = world(engine=judge)
+    row = transport.append(11, text="Build passed")
+    assert app.poll_once().detail == "judge_deferred"
+    if change == "delete":
+        transport.pages[11]["messages"].clear()
+    elif change == "insert":
+        row["node_id"] += 1
+    elif change == "streaming":
+        row.update(complete=False, completion_state="streaming", state="streaming")
+    else:
+        row[change] += " changed"
+    tick = app.poll_once()
+    assert tick.status == "paused"
+    assert not transport.sent_portions and not app.active
+    assert len(judge.contexts) == 1
+
+
+@pytest.mark.parametrize("kind", ["stop", "expire", "transport_stop"])
+def test_deferred_judgment_cannot_outlive_stop_or_expiry(kind):
+    judge = _deferred_judge()
+    clock, transport, app, _ = world(engine=judge)
+    transport.append(11, text="Build passed")
+    assert app.poll_once().detail == "judge_deferred"
+    if kind == "stop":
+        app.stop()
+    elif kind == "expire":
+        clock.advance(601)
+    else:
+        transport.stop(app.session_id)
+    assert app.poll_once().status in ("stopped", "paused", "expired")
+    assert len(judge.contexts) == 1 and not transport.sent_portions
+
+
+def test_deferred_judgment_backoff_limits_retries_without_blocking_other_routes():
+    def judge(ctx):
+        if ctx.source_conversation_key == "conv-a":
+            return JudgmentDecision("hold", reason_code="judge_deferred")
+        return JudgmentDecision("relay")
+    engine = ScriptedJudge(judge)
+    clock, transport, app, _ = world(engine=engine)
+    transport.append(11, text="Build a")
+    transport.append(22, text="Build b")
+    assert app.poll_once().detail == "judge_deferred"
+    assert [p[3] for p in transport.sent_portions] == ["Build b"]
+    assert app.poll_once().detail == "judge_deferred"
+    calls = len(engine.contexts)
+    for _ in range(10):
+        assert app.poll_once().detail == "judge_deferred"
+    assert len(engine.contexts) == calls
+    clock.advance(1)
+    assert app.poll_once().detail == "judge_deferred"
+    assert len(engine.contexts) == calls + 1
+
+
+def test_deferred_judgment_expires_before_remembered_part_evidence():
+    engine = ScriptedJudge(lambda _ctx: JudgmentDecision("hold", reason_code="judge_deferred"))
+    clock, transport, app, _ = world(engine=engine)
+    transport.append(11, text="Build status")
+    assert app.poll_once().detail == "judge_deferred"
+    clock.advance(541)
+    assert app.poll_once().detail == "judge_deferred_expired"
+    assert not transport.sent_portions and not app.active
+
+
+def test_source_changed_during_judgment_is_not_sent():
+    holder = {}
+
+    def decide(_context):
+        holder["row"]["text"] = "modified during judgment"
+        return JudgmentDecision("relay")
+
+    engine = ScriptedJudge(decide)
+    _, transport, app, _ = world(engine=engine)
+    holder["row"] = transport.append(11, text="original build status")
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "source_changed_before_send")
+    assert not transport.sent_portions
+
+
+@pytest.mark.parametrize('progress', [0, None, True, -1, '1'])
+def test_deferred_without_proven_positive_progress_fails_closed(progress):
+    engine = ScriptedJudge(lambda _ctx: JudgmentDecision('hold', reason_code='judge_deferred'))
+    engine.deferred_parts = lambda _ctx: progress
+    _, transport, app, _ = world(engine=engine)
+    transport.append(11, text='build is ready')
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ('paused', 'deferred_progress_invalid')
+    assert not app.active and not transport.sent_portions
+
+
+def test_evicted_deferred_progress_never_restarts_judgment_or_sends():
+    engine = ScriptedJudge(lambda _ctx: JudgmentDecision('hold', reason_code='judge_deferred'))
+    _, transport, app, _ = world(engine=engine)
+    transport.append(11, text='build is ready')
+    assert app.poll_once().detail == 'judge_deferred'
+    assert len(engine.contexts) == 1
+    engine.deferred_parts = lambda _ctx: 0
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ('paused', 'deferred_progress_invalid')
+    assert len(engine.contexts) == 1 and not transport.sent_portions
+
+
+def test_deferred_progress_regression_fails_closed_before_rejudgment():
+    engine = ScriptedJudge(lambda _ctx: JudgmentDecision('hold', reason_code='judge_deferred'))
+    engine.deferred_parts = lambda _ctx: 3
+    _, transport, app, _ = world(engine=engine)
+    transport.append(11, text='build is ready')
+    assert app.poll_once().detail == 'judge_deferred'
+    engine.deferred_parts = lambda _ctx: 2
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ('paused', 'deferred_progress_regressed')
+    assert len(engine.contexts) == 1 and not transport.sent_portions

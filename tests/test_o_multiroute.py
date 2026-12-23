@@ -98,7 +98,7 @@ def test_more_than_two_conversations_require_explicit_routes():
     (("conv-a", "conv-z"),),                                # undesignated dest
     (("conv-z", "conv-a"),),                                # undesignated source
     (("conv-a", "conv-a"),),                                # self route
-    (("conv-a", "conv-b"), ("conv-a", "conv-c")),           # duplicate source
+    (("conv-a", "conv-b"), ("conv-a", "conv-b")),           # duplicate pair
 ])
 def test_invalid_routes_refused(routes):
     clock = Clock()
@@ -666,9 +666,11 @@ def test_combined_c_sessionjudge_interop_and_route_wiring():
                          max_messages=500, max_per_minute=120)
     app = OwnerScopedRelay.start(transport, "c-interop-session", (TA, TB), policy,
                                  owner_armed=True, clock=clock)
-    app.add_target(TD, route_to="conv-a")
+    with pytest.raises(PermissionError, match="refused"):
+        app.add_target(TD, route_to="conv-a")
     transport.append(44, role="assistant", text="held by fixed C routes")
-    assert app.poll_once().status == "paused"
+    assert app.poll_once().status == "stopped"
+    assert app.status()["judgment_routes"][-1]["state"] == "refused"
     assert delivered(transport, 11) == []
 
     # Coordinated capability: engine accepts arm-authorized routes.
@@ -692,3 +694,183 @@ def test_combined_c_sessionjudge_interop_and_route_wiring():
     transport2.append(44, role="assistant", text="wired through add_route")
     assert app2.poll_once().status == "processed"
     assert delivered(transport2, 11) == ["wired through add_route"]
+
+
+def test_false_route_result_is_accepted_only_if_inventory_proves_existing():
+    class ExistingRouteJudge(_RouteRecordingJudge):
+        def routes(self):
+            return (("conv-d", "conv-a"),)
+
+        def add_route(self, source_key, destination_key):
+            return False  # already there, not a refusal
+
+    transport, app = _judge_world(ExistingRouteJudge())
+    app.add_target(TD, route_to="conv-a")
+    route = next(r for r in app.status()["judgment_routes"] if r["source"] == "conv-d")
+    assert route["state"] == "accepted"
+    transport.append(44, text="new tab reports progress")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == ["new tab reports progress"]
+
+
+def test_false_route_result_without_inventory_stops_instead_of_claiming_success():
+    class RefusingJudge(_RouteRecordingJudge):
+        def add_route(self, source_key, destination_key):
+            return False
+
+    transport, app = _judge_world(RefusingJudge())
+    with pytest.raises(PermissionError, match="refused"):
+        app.add_target(TD, route_to="conv-a")
+    assert app.status()["state"] == "STOPPED"
+    route = next(r for r in app.status()["judgment_routes"] if r["source"] == "conv-d")
+    assert route["state"] == "unverified"
+    assert delivered(transport, 11) == []
+
+
+def test_explicit_fanout_routes_deliver_once_to_each_designated_destination():
+    routes = (("conv-a", "conv-b"), ("conv-a", "conv-c"))
+    _, transport, app = world3(routes=routes)
+    transport.append(11, text="Build update for both")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 22) == ["Build update for both"]
+    assert delivered(transport, 33) == ["Build update for both"]
+    assert app.core.count == 1 and len(app.core.sent) == 2
+    assert app.status()["route_count"] == 2
+    app.poll_once()
+    assert delivered(transport, 22) == ["Build update for both"]
+    assert delivered(transport, 33) == ["Build update for both"]
+
+
+def test_fanout_deferred_second_route_resumes_without_resending_first():
+    from assistant.hands.core import JudgmentDecision
+
+    class Judge:
+        def __init__(self):
+            self.contexts = []
+            self.deferred = False
+
+        def decide(self, context):
+            self.contexts.append(context)
+            if context.other_conversation_key == "conv-c" and not self.deferred:
+                self.deferred = True
+                return JudgmentDecision("hold", reason_code="judge_deferred")
+            return JudgmentDecision("relay")
+
+        def deferred_parts(self, context):
+            return 1
+
+    engine = Judge()
+    instructions = OwnerInstructions("fanout", "relay progress", ())
+    policy = RelayPolicy(ttl_seconds=600, owner_instructions=instructions, judgment_engine=engine)
+    _, transport, app = world3(routes=(("conv-a", "conv-b"), ("conv-a", "conv-c")),
+                               policy=policy)
+    transport.append(11, text="Build update")
+    assert app.poll_once().detail == "judge_deferred"
+    assert delivered(transport, 22) == ["Build update"]
+    assert delivered(transport, 33) == []
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 22) == ["Build update"]
+    assert delivered(transport, 33) == ["Build update"]
+    assert [ctx.other_conversation_key for ctx in engine.contexts] == ["conv-b", "conv-c", "conv-c"]
+    assert app.core.count == 1 and len(app.core.sent) == 2
+
+
+def test_fanout_source_edit_after_first_send_stops_remaining_destinations():
+    routes = (("conv-a", "conv-b"), ("conv-a", "conv-c"))
+    _, transport, app = world3(routes=routes)
+    row = transport.append(11, text="Original build update")
+    send = transport.send
+
+    def mutate_after_send(*args, **kwargs):
+        result = send(*args, **kwargs)
+        row["text"] = "Changed after first delivery"
+        return result
+
+    transport.send = mutate_after_send
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "fanout_message_changed")
+    assert delivered(transport, 22) == ["Original build update"]
+    assert delivered(transport, 33) == []
+    assert not app.active
+
+
+def test_added_target_may_receive_from_a_source_with_an_existing_route():
+    _, transport, app = world3(extra_pages=((44, "conv-d"),))
+    app.add_target(TD, route_from="conv-a")
+    transport.append(11, text="Build update to b and d")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 22) == ["Build update to b and d"]
+    assert delivered(transport, 44) == ["Build update to b and d"]
+
+
+def test_auto_join_adds_a_route_from_an_already_routed_source():
+    clock = Clock()
+    transport = FakeScopedTransport(clock)
+    for tab, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")):
+        transport.add_page(tab, key, window_id="win-1")
+    policy = RelayPolicy(ttl_seconds=600, default_action="relay",
+                         authorized_window_id="win-1", auto_add_authorized=True,
+                         auto_route_to="conv-a", auto_route_from="conv-a")
+    app = OwnerScopedRelay.start(transport, "auto-fanout", (TA, TB), policy,
+                                 owner_armed=True, clock=clock)
+    assert app.sync_authorized_tabs()["added"] == [{"tab_id": 33, "conversation_key": "conv-c"}]
+    transport.append(11, text="shared progress")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 22) == ["shared progress"]
+    assert delivered(transport, 33) == ["shared progress"]
+
+
+def test_deferred_fanout_route_change_stops_without_late_delivery():
+    from assistant.hands.core import JudgmentDecision
+
+    class Judge:
+        def decide(self, context):
+            if context.other_conversation_key == "conv-c":
+                return JudgmentDecision("hold", reason_code="judge_deferred")
+            return JudgmentDecision("relay")
+
+        def deferred_parts(self, context):
+            return 1
+
+    policy = RelayPolicy(ttl_seconds=600, owner_instructions=OwnerInstructions("job", "relay", ()),
+                         judgment_engine=Judge())
+    _, transport, app = world3(routes=(("conv-a", "conv-b"), ("conv-a", "conv-c")),
+                               policy=policy, extra_pages=((44, "conv-d"),))
+    transport.append(11, text="progress")
+    assert app.poll_once().detail == "judge_deferred"
+    assert app.cursors[0] == 0
+    with pytest.raises(PermissionError, match="deferred"):
+        app.add_target(TD, route_from="conv-a")
+    assert not app.active
+    assert delivered(transport, 22) == ["progress"]
+    assert delivered(transport, 33) == delivered(transport, 44) == []
+
+
+def test_fanout_uncertain_second_send_never_retries_or_advances_source():
+    _, transport, app = world3(routes=(("conv-a", "conv-b"), ("conv-a", "conv-c")))
+    send = transport.send
+
+    def send_with_lost_ack(binding, *args, **kwargs):
+        transport.fail_send = 1 if binding.tab_id == 33 else None
+        return send(binding, *args, **kwargs)
+
+    transport.send = send_with_lost_ack
+    transport.append(11, text="progress")
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "send_not_confirmed")
+    assert app.cursors[0] == 0 and not app.active
+    assert delivered(transport, 22) == ["progress"]
+    assert delivered(transport, 33) == ["progress"]  # click happened, ACK was lost
+    app.poll_once()
+    assert delivered(transport, 22) == ["progress"]
+    assert delivered(transport, 33) == ["progress"]
+
+
+def test_removing_only_routed_target_never_invents_two_tab_mutual_routes():
+    _, transport, app = world3(routes=(("conv-a", "conv-c"),))
+    app.remove_target("conv-c")
+    assert app.status()["route_count"] == 0
+    transport.append(11, text="must not reach b")
+    transport.append(22, text="must not reach a")
+    assert app.poll_once().status == "processed"
+    assert delivered(transport, 11) == delivered(transport, 22) == []

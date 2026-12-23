@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from assistant.browser_link.storage import SQLiteSessionStorage
 from assistant.config import Config, validate_config
 from assistant.daemon import Daemon
 from assistant.ipc import IpcPrincipal
@@ -204,9 +205,19 @@ def make_daemon(*, settings=None, transport="fake", uid=None, relay_settings=Non
     return daemon, principal
 
 
+def pilot_for(targets):
+    return {"owner_attested": True, "backend": "browser_mcp", "targets": targets,
+            "mapping_ready": True, "background_readonly_passed": True,
+            "draft_preservation_passed": True, "supervised_send_passed": True,
+            "stop_drill_passed": True, "navigation_drill_passed": True,
+            "uncertain_send_drill_passed": True,
+            "session_stopped": False, "uncertain_pending": False}
+
+
 def arm_params(**over):
     params = {
         "session_id": "s1",
+        "ttl_seconds": 600,
         "targets": [
             {"tab_id": 101, "origin": "https://arena.example", "conversation_key": "conv-a"},
             {"tab_id": 202, "origin": "https://arena.example", "conversation_key": "conv-b"},
@@ -612,8 +623,9 @@ def _browser_link_stubs(*, explode=False):
             self.client = client
 
     class ScopedTabTransport:
-        def __init__(self, host):
+        def __init__(self, host, **kwargs):
             calls["transports"] += 1
+            calls["storage"] = kwargs.get("storage")
             self.host = host
 
     class DaemonChannel:
@@ -638,10 +650,11 @@ def _browser_link_stubs(*, explode=False):
     return calls, mods
 
 
-def test_transport_construction_browser_mcp_cached():
+def test_transport_construction_browser_mcp_cached(tmp_path):
     calls, mods = _browser_link_stubs()
     daemon, _p = make_daemon(transport=None, relay_settings={
         "transport": "browser_mcp", "browser_mcp_server": "node server.js --flag"})
+    daemon.config.state_dir = tmp_path
     with _StubModuleCtx(mods):
         t1 = daemon._get_relay_transport()
         t2 = daemon._get_relay_transport()
@@ -649,10 +662,11 @@ def test_transport_construction_browser_mcp_cached():
     assert calls["argv"] == ["node", "server.js", "--flag"]
 
 
-def test_transport_construction_extension_connects():
+def test_transport_construction_extension_connects(tmp_path):
     calls, mods = _browser_link_stubs()
     daemon, _p = make_daemon(transport=None, relay_settings={
         "transport": "extension", "extension_socket": "/tmp/elaria-link.sock"})
+    daemon.config.state_dir = tmp_path
     with _StubModuleCtx(mods):
         daemon._get_relay_transport()
     assert calls["path"] == "/tmp/elaria-link.sock" and calls["connects"] == 1
@@ -697,8 +711,7 @@ def test_real_coordinator_transport_integration():
     import inspect as _inspect
 
     try:
-        from assistant.hands.core import (ConversationTarget, OwnerScopedRelay,
-                                          RelayPolicy)
+        from assistant.hands.core import OwnerScopedRelay, RelayPolicy
         capable = ("routes" in _inspect.signature(OwnerScopedRelay.start).parameters
                    and hasattr(OwnerScopedRelay, "sync_authorized_tabs")
                    and hasattr(OwnerScopedRelay, "poll_once"))
@@ -737,13 +750,17 @@ def test_real_coordinator_transport_integration():
         return server, transport, page_a, page_b, tab_a, tab_b
 
     def params_for(tab_a, tab_b):
-        return arm_params(
-            ttl_seconds=600,
-            targets=[
-                {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
-                {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
-            ],
-        )
+        targets = [
+            {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
+            {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
+        ]
+        pilot = {"owner_attested": True, "backend": "browser_mcp", "targets": targets,
+                 "mapping_ready": True, "background_readonly_passed": True,
+                 "draft_preservation_passed": True, "supervised_send_passed": True,
+                 "stop_drill_passed": True, "navigation_drill_passed": True,
+                 "uncertain_send_drill_passed": True,
+                 "session_stopped": False, "uncertain_pending": False}
+        return arm_params(ttl_seconds=600, targets=targets, pilot_evidence=pilot)
 
     server, transport, page_a, page_b, tab_a, tab_b = build_world()
     daemon, _p = make_daemon(
@@ -919,13 +936,11 @@ def _real_world():
     page_b = FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b")
     tab_a = server.add_tab(page_a)
     tab_b = server.add_tab(page_b)
-    params = arm_params(
-        ttl_seconds=600,
-        targets=[
-            {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
-            {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
-        ],
-    )
+    targets = [
+        {"tab_id": tab_a, "origin": ARENA, "conversation_key": "conv-a"},
+        {"tab_id": tab_b, "origin": ARENA, "conversation_key": "conv-b"},
+    ]
+    params = arm_params(ttl_seconds=600, targets=targets, pilot_evidence=pilot_for(targets))
     return server, transport, page_a, page_b, judge_mod, params
 
 
@@ -1141,3 +1156,367 @@ def test_stop_latches_immediately_and_stops_off_loop():
             assert daemon.relay_transport.stopped == ["s1"]
 
     asyncio.run(main())
+
+
+def test_relay_status_surfaces_route_and_delivery_evidence():
+    relay = FakeRelay()
+    relay.status = lambda: {
+        "state": "ARMED", "reason": "armed", "deferred_judgments": 1,
+        "judgment_routes": [{"source": "a", "destination": "b", "state": "refused"}],
+        "message_text": "must not be exposed",
+    }
+    daemon, _p = make_daemon()
+    daemon.relay_transport.status = lambda sid: {
+        "session_id": sid,
+        "attempts": {"confirmed": 2, "refused": 1, "uncertain": 1, "dispatched": 0},
+    }
+
+    async def main():
+        with StubModules(make_fake_owner_judge(),
+                         make_fake_hands_core(relay_factory=lambda policy: relay)):
+            assert (await daemon._relay_arm(arm_params()))["ok"]
+            result = await daemon._relay_status({"session_id": "s1"})
+            entry = result["sessions"][0]
+            assert entry["coordinator"]["judgment_routes"][0]["state"] == "refused"
+            assert entry["coordinator"]["deferred_judgments"] == 1
+            assert entry["delivery_attempts"] == {
+                "confirmed": 2, "refused": 1, "uncertain": 1, "dispatched": 0}
+            assert "must not be exposed" not in str(result)
+            await daemon._relay_stop({"session_id": "s1"})
+
+    asyncio.run(main())
+
+
+def test_configured_daemon_uses_durable_relay_storage(tmp_path):
+    calls, mods = _browser_link_stubs()
+    daemon, _p = make_daemon(transport=None, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "node server.js"})
+    daemon.config.state_dir = tmp_path / "private-state"
+    with _StubModuleCtx(mods):
+        daemon._get_relay_transport()
+    assert isinstance(calls["storage"], SQLiteSessionStorage)
+    calls["storage"].set("probe", {"saved": True})
+    reopened = SQLiteSessionStorage(daemon.config.state_dir / "browser-relay.sqlite3")
+    assert reopened.get("probe") == {"saved": True}
+
+
+def test_constructed_relay_without_durable_storage_fails_closed():
+    _calls, mods = _browser_link_stubs()
+    daemon, _p = make_daemon(transport=None, relay_settings={
+        "transport": "browser_mcp", "browser_mcp_server": "node server.js"})
+    with _StubModuleCtx(mods), pytest.raises(PermissionError, match="durable storage"):
+        daemon._get_relay_transport()
+
+
+def test_recovery_ipc_is_owner_only_and_never_connects_browser(tmp_path):
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import FakeBrowserMcpServer, FakeClock, FakeMcpPage, designate
+
+    state_dir = tmp_path / "state"
+    storage = SQLiteSessionStorage(state_dir / "browser-relay.sqlite3")
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage()
+    transport = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock(), storage=storage)
+    binding = designate(transport, server.add_tab(page))
+    transport.send(binding, "private content", attempt_id="delivered")
+    daemon, _ = make_daemon(transport=None)
+    daemon.config.state_dir = state_dir
+
+    async def exercise():
+        result = await daemon.handle("relay.recovery", {"session_id": "s1"})
+        assert result["ok"] and result["batches"][0]["state"] == "confirmed"
+        assert "private content" not in str(result)
+        assert daemon.relay_transport is None
+        assert not (await daemon.handle("relay.freeze", {"session_id": "s1"}))["ok"]
+        frozen = await daemon.handle("relay.freeze", {"session_id": "s1", "confirm": True})
+        assert frozen["ok"] and frozen["browser_stop_not_guaranteed"]
+        assert frozen["automatic_retry_safe"] is False
+        assert SQLiteSessionStorage(state_dir / "browser-relay.sqlite3").get("state")["stopped"]["s1"] == "owner_recovery"
+        assert page.clicks == 1
+        daemon._ipc_principal.set(None)
+        with pytest.raises(PermissionError):
+            await daemon.handle("relay.recovery", {})
+        with pytest.raises(PermissionError):
+            await daemon.handle("relay.freeze", {"session_id": "s1", "confirm": True})
+
+    asyncio.run(exercise())
+
+
+def test_recovery_freeze_refuses_live_session_and_missing_store(tmp_path):
+    daemon, _ = make_daemon(transport=None)
+    daemon.config.state_dir = tmp_path / "state"
+
+    async def exercise():
+        missing = await daemon._relay_recovery({})
+        assert missing["ok"] is False and not daemon.config.state_dir.exists()
+        daemon._relay_sessions["s1"] = {"state": "running"}
+        result = await daemon._relay_freeze({"session_id": "s1", "confirm": True})
+        assert result == {"ok": False, "error": "stop the active relay first"}
+
+    asyncio.run(exercise())
+
+
+def test_owner_recovery_review_requires_freeze_and_confirmation(tmp_path):
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import FakeBrowserMcpServer, FakeClock, FakeMcpPage, designate
+
+    state_dir = tmp_path / "state"
+    server = FakeBrowserMcpServer()
+    a = FakeMcpPage()
+    b = FakeMcpPage(path="/chat/conv-2", conversation_key="conv-2")
+    t = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock(),
+                           storage=SQLiteSessionStorage(state_dir / "browser-relay.sqlite3"))
+    source = designate(t, server.add_tab(a))
+    target = designate(t, server.add_tab(b), key="conv-2")
+    t.reserve_fanout("s1", source.binding_id, 1, "a" * 64, "b" * 64,
+                     ((target.binding_id, "attempt-1"),))
+    daemon, _ = make_daemon(transport=None)
+    daemon.config.state_dir = state_dir
+
+    async def exercise():
+        review = {"session_id": "s1", "fanout_id": "attempt-1", "confirm": True}
+        assert not (await daemon.handle("relay.review", review))["ok"]
+        assert not (await daemon.handle("relay.review", {**review, "confirm": False}))["ok"]
+        assert (await daemon.handle("relay.freeze", {"session_id": "s1", "confirm": True}))["ok"]
+        result = await daemon.handle("relay.review", review)
+        assert result["ok"] and result["owner_reviewed"] is True
+        assert result["delivery_proven"] is False and result["automatic_retry_safe"] is False
+        inventory = await daemon.handle("relay.recovery", {"session_id": "s1"})
+        [record] = inventory["fanouts"]
+        assert record["owner_reviewed"] is True
+        assert record["destinations"][0]["state"] == "not_recorded"
+        archive = {"session_id": "s1", "fanout_id": "attempt-1", "confirm": True}
+        assert not (await daemon.handle("relay.archive", {**archive, "confirm": False}))["ok"]
+        archived = await daemon.handle("relay.archive", archive)
+        assert archived["ok"] and archived["delivery_proven_by_archive"] is False
+        old = await daemon.handle("relay.recovery", {"session_id": "s1", "archived": True})
+        assert old["fanouts"][0]["fanout_id"] == "attempt-1"
+        assert old["fanouts"][0]["owner_reviewed"] is True
+        assert a.clicks == b.clicks == 0
+        daemon._ipc_principal.set(None)
+        with pytest.raises(PermissionError):
+            await daemon.handle("relay.review", review)
+        with pytest.raises(PermissionError):
+            await daemon.handle("relay.archive", archive)
+
+    asyncio.run(exercise())
+
+
+def test_recovery_freeze_can_review_released_bindings(tmp_path):
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import FakeBrowserMcpServer, FakeClock, FakeMcpPage, designate
+
+    state_dir = tmp_path / "state"
+    server = FakeBrowserMcpServer()
+    a = FakeMcpPage()
+    b = FakeMcpPage(path="/chat/conv-2", conversation_key="conv-2")
+    t = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock(),
+                           storage=SQLiteSessionStorage(state_dir / "browser-relay.sqlite3"))
+    source = designate(t, server.add_tab(a))
+    target = designate(t, server.add_tab(b), key="conv-2")
+    t.reserve_fanout("s1", source.binding_id, 1, "a" * 64, "b" * 64,
+                     ((target.binding_id, "attempt-1"),))
+    t.release_binding(source)
+    t.release_binding(target)
+    daemon, _ = make_daemon(transport=None)
+    daemon.config.state_dir = state_dir
+
+    async def exercise():
+        assert (await daemon.handle("relay.freeze", {"session_id": "s1", "confirm": True}))["ok"]
+        assert (await daemon.handle("relay.review", {
+            "session_id": "s1", "fanout_id": "attempt-1", "confirm": True}))["ok"]
+        assert not (await daemon.handle("relay.freeze", {
+            "session_id": "typo", "confirm": True}))["ok"]
+
+    asyncio.run(exercise())
+
+
+def test_autonomous_real_browser_arming_requires_scoped_pilot_attestation():
+    import copy
+
+    server, transport, a, b, judge_mod, params = _real_world()
+    daemon, _ = make_daemon(transport=transport)
+    invalid = []
+    missing = copy.deepcopy(params)
+    missing.pop("pilot_evidence")
+    invalid.append(missing)
+    for key, value in (("mapping_ready", False), ("supervised_send_passed", "true"),
+                       ("uncertain_pending", True), ("owner_attested", 1),
+                       ("backend", "extension")):
+        case = copy.deepcopy(params)
+        case["pilot_evidence"][key] = value
+        invalid.append(case)
+    case = copy.deepcopy(params)
+    case["pilot_evidence"]["targets"] = copy.deepcopy(params["targets"])
+    case["pilot_evidence"]["targets"][0]["conversation_key"] = "different"
+    invalid.append(case)
+    case = copy.deepcopy(params)
+    case["pilot_evidence"]["targets"] = copy.deepcopy(params["targets"])
+    case["pilot_evidence"]["targets"][0]["tab_id"] = True
+    invalid.append(case)
+    case = copy.deepcopy(params)
+    case["auto_add_authorized"] = True
+    invalid.append(case)
+
+    async def exercise():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            for case in invalid:
+                result = await daemon._relay_arm(case)
+                assert result["ok"] is False and "pilot_required" in result["error"]
+                assert transport.status("s1")["state"] == "UNBOUND"
+                assert a.clicks == b.clicks == 0
+            assert (await daemon._relay_arm(params))["ok"] is True
+            await daemon._relay_stop({"session_id": "s1"})
+
+    asyncio.run(exercise())
+
+
+def test_autonomous_arming_refuses_unknown_real_browser_host():
+    from assistant.browser_link import ScopedTabTransport
+
+    daemon, _ = make_daemon(transport=ScopedTabTransport(object()))
+    result = asyncio.run(daemon._relay_arm(arm_params()))
+    assert result["ok"] is False and "unverified browser transport" in result["error"]
+
+
+def test_relay_discovery_is_owner_only_candidate_metadata_without_binding():
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import FakeBrowserMcpServer, FakeClock, FakeMcpPage
+
+    server = FakeBrowserMcpServer()
+    page = FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a",
+                       title="private title must not appear")
+    tab_id = server.add_tab(page)
+    t = ScopedTabTransport(BrowserMcpHost(server), clock=FakeClock())
+    daemon, _ = make_daemon(transport=t)
+
+    async def exercise():
+        out = await daemon.handle("relay.discover", {"session_id": "s1"})
+        assert out["ok"] and out["candidate_only"] and out["identity_may_be_stale"]
+        assert out["tabs"] == [{"tab_id": tab_id, "origin": page.origin,
+                                "conversation_key": "conv-a", "window_known": False,
+                                "window_id": None}]
+        assert "private title must not appear" not in str(out)
+        assert t.status("s1")["state"] == "UNBOUND" and page.clicks == 0
+        assert not (await daemon.handle("relay.discover", {
+            "session_id": "s1", "limit": True}))["ok"]
+        t.stop("s1", "owner_stop")
+        assert not (await daemon.handle("relay.discover", {"session_id": "s1"}))["ok"]
+        daemon._ipc_principal.set(None)
+        with pytest.raises(PermissionError):
+            await daemon.handle("relay.discover", {"session_id": "s2"})
+
+    asyncio.run(exercise())
+
+
+def test_owner_can_stop_during_blocked_relay_startup():
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    daemon, _ = make_daemon()
+    hands = make_fake_hands_core()
+    original = hands.OwnerScopedRelay.start
+
+    def slow_start(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    hands.OwnerScopedRelay.start = slow_start
+
+    async def exercise():
+        with StubModules(make_fake_owner_judge(), hands):
+            task = asyncio.create_task(daemon._relay_arm(arm_params()))
+            assert await asyncio.to_thread(entered.wait, 5)
+            try:
+                status = await daemon._relay_status({"session_id": "s1"})
+                assert status["sessions"][0]["state"] == "starting"
+                assert (await daemon._relay_arm(arm_params()))["ok"] is False
+                stopped = await daemon._relay_stop({"session_id": "s1"})
+                assert stopped["ok"] is True
+            finally:
+                release.set()
+            result = await task
+            assert result["ok"] is False and "stopped during startup" in result["error"]
+            assert hands.starts[0]["relay"].stopped_with == "owner_stop"
+            assert not daemon._relay_sessions
+
+    asyncio.run(exercise())
+
+
+def test_arm_requires_explicit_finite_ttl():
+    import copy
+
+    for ttl in (None, True, 0, -1, float("inf")):
+        params = copy.deepcopy(arm_params())
+        if ttl is None:
+            params.pop("ttl_seconds")
+        else:
+            params["ttl_seconds"] = ttl
+        daemon, _ = make_daemon()
+        with StubModules(make_fake_owner_judge(), make_fake_hands_core()):
+            result = asyncio.run(daemon._relay_arm(params))
+        assert result["ok"] is False and "ttl_seconds" in result["error"]
+
+
+def test_owner_socket_arm_gate_and_discovery_use_kernel_principal(tmp_path):
+    from assistant import ipc
+
+    server, transport, a, b, judge_mod, params = _real_world()
+    daemon, _ = make_daemon(transport=transport)
+    daemon._ipc_method = ContextVar("socket-method", default=None)
+    daemon._ipc_principal.set(None)
+    socket_path = tmp_path / "owner.sock"
+
+    async def exercise():
+        with StubModules(judge_mod, sys.modules.get("assistant.hands.core")):
+            listener = await ipc.serve(socket_path, daemon.handle)
+            try:
+                discovery = await asyncio.to_thread(ipc.call, socket_path, "relay.discover",
+                                                    {"session_id": "s1", "uid": -1})
+                assert discovery["ok"] and len(discovery["tabs"]) == 2
+                invalid = dict(params)
+                invalid.pop("pilot_evidence")
+                invalid["uid"] = os.getuid()  # claimed UID is never authorization
+                refusal = await asyncio.to_thread(ipc.call, socket_path, "relay.arm", invalid)
+                assert refusal["ok"] is False and "pilot_required" in refusal["error"]
+                armed = await asyncio.to_thread(ipc.call, socket_path, "relay.arm", params)
+                assert armed["ok"] is True
+                status = await asyncio.to_thread(ipc.call, socket_path, "relay.status",
+                                                 {"session_id": "s1"})
+                assert status["sessions"][0]["pilot_status"] == "owner_attested_not_independently_verified"
+                stopped = await asyncio.to_thread(ipc.call, socket_path, "relay.stop",
+                                                  {"session_id": "s1"})
+                assert stopped["ok"] is True
+                assert a.clicks == b.clicks == 0
+            finally:
+                listener.close()
+                await listener.wait_closed()
+
+    asyncio.run(exercise())
+
+
+def test_relay_status_survives_concurrent_session_removal():
+    import threading
+
+    daemon, _ = make_daemon()
+    entered, resume = threading.Event(), threading.Event()
+    def slow_status(session_id):
+        entered.set()
+        assert resume.wait(5)
+        return {"session_id": session_id, "attempts": {
+            "confirmed": 0, "refused": 0, "uncertain": 0, "dispatched": 0}}
+    daemon.relay_transport.status = slow_status
+    daemon._relay_sessions["s1"] = {"transport": daemon.relay_transport, "relay": None,
+                                     "state": "starting", "task": None}
+
+    async def exercise():
+        task = asyncio.create_task(daemon._relay_status({}))
+        assert await asyncio.to_thread(entered.wait, 5)
+        try:
+            daemon._relay_sessions.clear()
+        finally:
+            resume.set()
+        assert (await task)["sessions"][0]["session_id"] == "s1"
+
+    asyncio.run(exercise())

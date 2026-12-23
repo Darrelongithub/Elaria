@@ -25,3 +25,6 @@ wake-clips/
 *.pcm
 
 node_modules/
+
+# Local Cloudflare Worker state and generated bundles.
+.wrangler/

@@ -106,6 +106,12 @@ def test_bug_hw2_screen_tree_unchanged(capture_tree):
 def test_bug_hw2_rejected_windows_are_journaled(capture_tree, journal_stream, rects, counts):
     frame = capture_tree(*(Node(rect, name='Private title') for rect in rects))
     assert frame.elements == ()
+    assert frame.incomplete == 'window-unresolved'
+    assert observation.ground(frame, {
+        'kind': 'bbox', 'x': .5, 'y': .5, 'w': .1, 'h': .1,
+        'confidence': .9, 'label': 'button', 'frame_id': frame.frame_id,
+        'snapshot_id': frame.snapshot_id,
+    }) is None
     line = journal_stream.getvalue()
     assert f'observation.atspi.windows - - rejected {counts}' in line
     assert 'Private title' not in line
@@ -166,7 +172,8 @@ def test_bug_hw2_rejection_counts_do_not_discard_unique_valid_window(capture_tre
 
 
 def test_bug_hw2_missing_window_is_journaled(capture_tree, journal_stream):
-    assert capture_tree().elements == ()
+    frame = capture_tree()
+    assert frame.elements == () and frame.incomplete == 'window-unresolved'
     assert '"no_pid_windows": 1' in journal_stream.getvalue()
 
 
@@ -400,23 +407,6 @@ def test_hw2c_at_cap_tree_is_complete_and_still_refuses_the_password(capture_tre
     assert observation.ground(frame, over_password) is None
 
 
-@pytest.mark.parametrize('windows', [
-    (),                                                    # no candidate
-    (Node((0, 0, 309, 166), name='Private size'),),        # no candidate
-    (Node((0, 0, 300, 166)), Node((0, 0, 300, 166))),      # multiple candidates
-], ids=['no-window', 'size-mismatch', 'ambiguous'])
-def test_hw2c_unresolved_window_refuses_the_pixel_lane(
-        capture_tree, journal_stream, windows):
-    """Combined review of #255: no uniquely-selected window means no element
-    map, so the frame is window-unresolved and the pixel/VLM lane refuses
-    instead of grounding with a vacuous overlap check."""
-    frame = capture_tree(*windows)
-    assert frame.elements == ()
-    assert frame.incomplete == 'window-unresolved'
-    _assert_refuses_everywhere(frame)
-    assert 'incomplete window-unresolved' in journal_stream.getvalue()
-
-
 def test_bug_hw2b_sensitive_subtree_is_geometry_only_and_still_refused(capture_tree):
     label = Node((0, 0, 54, 20), name='Field', role='label',
                  window_rect=(212, 108, 54, 20))
@@ -470,3 +460,27 @@ def test_watch_build_1_password_never_reads_content(
             frame, observation.semantic_target(frame, 'Overlapping button')) is None
     else:
         assert tombstones == []
+
+
+def test_incomplete_tree_reason_never_leaks_arbitrary_helper_text(journal_stream):
+    error = observation.IncompleteTree('private secret from malformed helper output')
+    assert error.reason == str(error) == 'read-error'
+    assert 'private secret' not in journal_stream.getvalue()
+
+
+
+@pytest.mark.parametrize('windows', [
+    (),                                                    # no candidate
+    (Node((0, 0, 309, 166), name='Private size'),),        # no candidate
+    (Node((0, 0, 300, 166)), Node((0, 0, 300, 166))),      # multiple candidates
+], ids=['no-window', 'size-mismatch', 'ambiguous'])
+def test_hw2c_unresolved_window_refuses_the_pixel_lane(
+        capture_tree, journal_stream, windows):
+    """Combined review of #255: no uniquely-selected window means no element
+    map, so the frame is window-unresolved and the pixel/VLM lane refuses
+    instead of grounding with a vacuous overlap check."""
+    frame = capture_tree(*windows)
+    assert frame.elements == ()
+    assert frame.incomplete == 'window-unresolved'
+    _assert_refuses_everywhere(frame)
+    assert 'incomplete window-unresolved' in journal_stream.getvalue()

@@ -42,8 +42,10 @@ for Z (HR-D-1), never a direct edit of ``store.py``.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -78,6 +80,18 @@ class JournalCorrupt(RuntimeError):
 
 class JournalStateError(RuntimeError):
     """The exactly-one-observation-per-action invariant would be broken."""
+
+
+class JournalPathRefused(RuntimeError):
+    """The journal path is a symlink — fail closed, never write through it.
+
+    Raised before any open/chmod can follow the link (BUG-B11 journal-path
+    surface, #249 §2): ``exists()``/``chmod``/``open(O_CREAT)`` all follow
+    symlinks, so a dangling link would otherwise be *created as its target*
+    and journaled bytes appended to an arbitrary file; a live link's target
+    would be tightened and appended to. The journal is a file we create
+    under a 0700 directory — a symlink at that path is not our journal.
+    """
 
 
 class Denied(Exception):
@@ -185,6 +199,26 @@ class JournalLog:
         self.path = Path(path) if path is not None else default_journal_path()
 
     # -- writing -------------------------------------------------------------
+    def _open_journal(self, flags: int) -> int:
+        """Open the final path without following a link; validate the inode."""
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise JournalPathRefused("safe journal opening is unavailable")
+        try:
+            fd = os.open(self.path, flags | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise JournalPathRefused("journal path is a symlink") from exc
+            raise
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1):
+                raise JournalPathRefused("journal must be an owner-owned regular file with one link")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
     def _append(self, record: dict) -> dict:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,12 +226,15 @@ class JournalLog:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
-        # Tighten a pre-existing loose journal rather than refuse to run.
-        if self.path.exists() and (self.path.stat().st_mode & 0o077):
-            os.chmod(self.path, 0o600)
-        fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = self._open_journal(os.O_APPEND | os.O_CREAT | os.O_WRONLY)
         try:
-            os.write(fd, line.encode("utf-8") + b"\n")
+            # Tighten the opened inode, not a path that can be swapped after
+            # a pre-check. Never chmod or write through a symlink.
+            if os.fstat(fd).st_mode & 0o077:
+                os.fchmod(fd, 0o600)
+            data = line.encode("utf-8") + b"\n"
+            if os.write(fd, data) != len(data):
+                raise OSError("short journal write")
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -337,9 +374,11 @@ class JournalLog:
 
     # -- reading / verification ------------------------------------------------
     def records(self) -> Iterator[dict]:
-        if not self.path.exists():
+        try:
+            fd = self._open_journal(os.O_RDONLY)
+        except FileNotFoundError:
             return
-        with self.path.open("r", encoding="utf-8") as handle:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
             for line_no, line in enumerate(handle, start=1):
                 stripped = line.strip()
                 if not stripped:
@@ -383,10 +422,22 @@ class JournalLog:
         """Structural check of the whole journal. Binary, with numbers.
 
         Violations found: observations with an unknown action, actions with a
-        duplicate observation, unknown/missing outcomes, or unpaired actions.
-        ``ok`` is True only when there are zero violations AND every action
-        has exactly one observation. An empty journal verifies clean with
-        zero records — and says so, rather than implying coverage.
+        duplicate observation, unknown/missing outcomes, unpaired actions,
+        and duplicate action IDs (BUG-B11: an append-only journal of uuid4
+        IDs cannot legitimately hold the same ID twice — a repeat is
+        corruption or tampering, counted and failed closed, never a silent
+        overwrite of the first record's counts). ``ok`` is True only when
+        there are zero violations AND every action has exactly one
+        observation.
+
+        Counting is identity-based: ``actions`` counts distinct action IDs,
+        ``duplicate_action_ids`` counts every action record whose ID was
+        already seen (so actions + duplicate_action_ids = total action
+        records), and an observation pairs with its ID however many times
+        that ID appears — matching ``observe()``/``outstanding()``/
+        ``pairs()``, which all resolve by ID. An empty journal verifies
+        clean with zero records — and says so, rather than implying
+        coverage.
         """
         actions: dict[str, int] = {}
         observations = 0

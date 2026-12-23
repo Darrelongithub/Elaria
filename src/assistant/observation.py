@@ -34,8 +34,10 @@ class IncompleteTree(RuntimeError):
     """
 
     def __init__(self, reason):
-        super().__init__(reason)
-        self.reason = str(reason or "read-error")
+        allowed = {"node-cap", "child-cap", "visit-cap", "read-error",
+                   "tree-escape", "window-unresolved"}
+        self.reason = reason if type(reason) is str and reason in allowed else "read-error"
+        super().__init__(self.reason)
 
 
 @dataclass(frozen=True)
@@ -230,18 +232,14 @@ def _elements():
     if result['rejections']:
         journal_log.log_event("observation.atspi.windows", level="warn", verdict="rejected",
                               detail=json.dumps(result['rejections'], sort_keys=True))
-    reason = result.get('incomplete')
-    if isinstance(reason, str) and reason:
+    if 'incomplete' in result:
+        reason = result['incomplete']
         # The helper hit a cap or an unreadable node and discarded its rows.
         # Never hand a partial element list to grounding.
         raise IncompleteTree(reason)
     rows = result['rows']
     if not rows:
-        # Combined review of #255: when the focused window cannot be uniquely
-        # selected (no candidate or multiple candidates) the walk never runs,
-        # so there is no sensitive-element map at all. The frame must not read
-        # as complete — the pixel/VLM lane would otherwise ground blind with a
-        # vacuous overlap check.
+        # Without an element map, the pixel lane cannot rule out sensitive UI.
         raise IncompleteTree('window-unresolved')
     return tuple(Element(str(i), name, role, tuple(rect), sensitive)
                  for i, (name, role, rect, sensitive) in enumerate(rows))

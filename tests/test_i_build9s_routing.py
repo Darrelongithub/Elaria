@@ -540,7 +540,8 @@ def test_cloudflare_adapter_env_gated_host_locked_and_billed_in_neurons(monkeypa
             self.content = b"{}"
             self._payload = payload or {
                 "id": "cf-fixture",
-                "choices": [{"message": {"content": "raw fixture material"}}],
+                "choices": [{"message": {"content": "raw fixture material"},
+                             "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
 
         def json(self):

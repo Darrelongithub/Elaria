@@ -932,3 +932,16 @@ def test_store_clear_drops_everything_for_the_halt_path():
     assert store.window_count() == 0
     assert store.total_nodes() == 0
     assert store.view() == ()
+
+
+def test_desktop_disappearing_after_a_live_tree_goes_dark():
+    button = Node(Role.BUTTON, name="Cancel", rect=(10, 10, 80, 30))
+    atspi = Atspi(_app(_frame(children=[button])))
+    session, lines, clock = _child(atspi)
+    _settle(session, clock)
+    assert _deltas(lines, "nodes")[-1]["state"] == "live"
+    atspi.get_desktop = lambda _index: None
+    clock.advance(obs.ATSPI_PROBE_S)
+    assert session.tick() is False
+    assert session.lost == "atspi-error"
+    assert _deltas(lines, "stale")[-1]["reason"] == "atspi-error"

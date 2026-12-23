@@ -64,6 +64,16 @@ EST_TEMPLATE_COST_KES_CENTS = 52
 #: Meta 24-hour customer service window in seconds (86,400 s).
 SERVICE_WINDOW_SECONDS = 24 * 3600
 
+#: Meta Graph API error codes indicating account/token/policy restriction
+#: (terminal: stop sending, journal, wait for the owner). Moved here from
+#: ``transport`` so the Cloudflare transport can share them without importing
+#: the SQLite-backed transport module into a Worker; ``transport`` re-exports
+#: both names for existing callers/tests.
+PLATFORM_BLOCKED_CODES = frozenset({10, 190, 200, 368, 130497, 131031})
+OUTSIDE_WINDOW_CODE = 131047
+#: Meta rejected the request for rate reasons; safe to try again later.
+RATE_LIMIT_CODES = frozenset({4, 80007, 130429, 131056})
+
 
 class AliveConfigError(RuntimeError):
     """Refused to (start|use) config that breaks a hard rule."""

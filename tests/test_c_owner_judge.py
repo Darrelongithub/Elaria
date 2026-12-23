@@ -465,7 +465,8 @@ def fake_http(monkeypatch, bodies):
 
         def post(self, url, *, headers, json):
             bodies.append(json["messages"][0]["content"])
-            answer = {"choices": [{"message": {"content": says("relay")(bodies[-1])}}]}
+            answer = {"choices": [{"message": {"content": says("relay")(bodies[-1])},
+                                    "finish_reason": "stop"}]}
             return SimpleNamespace(status_code=200, content=b"", headers={}, json=lambda: answer)
 
     monkeypatch.setattr("httpx.Client", FakeClient)
@@ -558,7 +559,7 @@ def test_a_message_bigger_than_todays_budget_is_deferred_not_refused(world):
     world.build(max_calls_per_day=2).arm()
     text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
     assert len(_split_message(text, world.judge.part_room(world.rules))) == 3
-    assert world.hear(text)[0] == "paused"
+    assert world.hear(text)[0] == "waiting"
     assert world.judge.last_reason == "judge_deferred"
     assert world.sent == [] and len(world.prompts) == 2
     assert world.judge.status(world.rules)["pending_parts"] == 1
@@ -879,10 +880,11 @@ def test_without_arm_time_authorization_a_new_tab_cannot_be_relayed(world):
         pytest.skip("this tree has O's two-tab coordinator only; run the O overlay to exercise it")
     world.build()
     tabs, relay, engine = multi_route_session(world, allow_new_routes=False)
-    relay.add_target(ConversationTarget(44, "https://arena.ai", "conv-d"), route_to="conv-a")
+    with pytest.raises(PermissionError, match="refused"):
+        relay.add_target(ConversationTarget(44, "https://arena.ai", "conv-d"), route_to="conv-a")
     assert ("conv-d", "conv-a") not in engine.routes()
     tabs.append(44, role="assistant", text="From a tab the owner did not authorize here.")
-    assert relay.poll_once().status == "paused"
+    assert relay.poll_once().status == "stopped"
     assert delivered(tabs, 11) == [] and world.prompts == []
 
 
@@ -972,16 +974,26 @@ def test_parts_are_reachable_through_arming_and_the_coordinator(world):
     assert world.judge.status(world.rules)["pending_parts"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "O stops the session on any hold and has already advanced the cursor, so judge_deferred is "
-    "never re-presented; HR-C-9 asks O for a bounded retry of the same source message"))
-def test_the_coordinator_presents_a_deferred_message_again(world):
+def test_the_coordinator_presents_a_deferred_message_again(world, monkeypatch):
     world.build(max_calls_per_day=1).arm().allow_long_sends()
     text = "".join(f"line {index:03d}: the cart totals are checked.\n" for index in range(140))
-    assert world.hear(text)[0] == "paused"
+    assert world.hear(text) == ("waiting", "judge_deferred")
     assert world.judge.last_reason == "judge_deferred" and world.sent == []
-    # A coordinator that keeps the message instead of stopping would look at it again.
+    assert world.relay.core.count == 1
+    proposal = next(iter(world.relay.core.proposals))
+    # Budget is actually exhausted: the next poll must wait, not invent
+    # an immediately available call or stop the session.
+    assert world.relay.poll_once().status == "waiting"
+    assert len(world.prompts) == 1 and world.relay.active
+    # Simulate a replenished budget; one part per retry is still enforced.
+    monkeypatch.setattr(world.judge, "calls_today", lambda: 0)
+    world.clock.advance(1)
+    assert world.relay.poll_once().status == "waiting"
+    world.clock.advance(2)
     assert world.relay.poll_once().status == "processed"
+    assert world.sent == [text]
+    assert len(world.prompts) == 3 and world.relay.core.count == 1
+    assert list(world.relay.core.proposals) == [proposal]
 
 
 def test_a_clause_for_an_undesignated_conversation_cannot_arm(world):
@@ -1093,3 +1105,61 @@ def test_status_states_the_choices_and_the_reason(world):
         "max_parts": MAX_MESSAGE_PARTS, "pending_parts": 0, "calls_today": 0,
         "timeout_seconds": 5.0,
         "problem": None, "last_reason": "claims_owner"}
+
+
+def test_explicit_fanout_judges_each_destination_independently(world):
+    world.build()
+    instructions = OwnerInstructions("fanout-shop", RULES, ())
+    routes = (("conv-a", "conv-b"), ("conv-a", "conv-c"))
+    policy = owner_judgment_policy(world.judge, instructions, OWNER, routes, ttl_seconds=600)
+    clock = Clock()
+    tabs = FakeScopedTransport(clock)
+    for tab, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")):
+        tabs.add_page(tab, key)
+    targets = tuple(ConversationTarget(tab, "https://arena.ai", key)
+                    for tab, key in ((11, "conv-a"), (22, "conv-b"), (33, "conv-c")))
+    relay = OwnerScopedRelay.start(tabs, "fanout-session", targets, policy,
+                                   owner_armed=True, clock=clock, routes=routes)
+    tabs.append(11, text="The build checks are green.")
+    assert relay.poll_once().status == "processed"
+    assert delivered(tabs, 22) == ["The build checks are green."]
+    assert delivered(tabs, 33) == ["The build checks are green."]
+    assert len(world.prompts) == 2 and relay.core.count == 1
+
+
+def test_daemon_real_judge_with_synthetic_browser_and_provider(world):
+    """Full local wiring only; no real provider or browser semantics verified."""
+    import asyncio
+
+    from assistant.browser_link import BrowserMcpHost, ScopedTabTransport
+    from test_z_browser_mcp import ARENA, FakeBrowserMcpServer, FakeMcpPage
+    from test_z_judge_wiring import make_daemon, pilot_for
+
+    server = FakeBrowserMcpServer()
+    a = FakeMcpPage(path="/chat/conv-a", conversation_key="conv-a")
+    b = FakeMcpPage(path="/chat/conv-b", conversation_key="conv-b")
+    tabs = [server.add_tab(a), server.add_tab(b)]
+    transport = ScopedTabTransport(BrowserMcpHost(server))
+    daemon, _ = make_daemon(
+        settings={"provider": "groq", "model": "judge-model", "max_calls_per_day": 50,
+                  "timeout_seconds": 5.0}, transport=transport,
+        relay_settings={"poll_interval_seconds": 60})
+    daemon.provider_router = world.router
+    targets = [{"tab_id": tab, "origin": ARENA, "conversation_key": key}
+               for tab, key in zip(tabs, ("conv-a", "conv-b"))]
+    params = {"session_id": "synthetic-judge", "ttl_seconds": 600, "targets": targets,
+              "instructions": {"instruction_id": "shop", "text": RULES, "clauses": []},
+              "routes": [["conv-a", "conv-b"]], "pilot_evidence": pilot_for(targets)}
+
+    async def exercise():
+        armed = await daemon._relay_arm(params)
+        assert armed["ok"] is True
+        assert armed["pilot_status"] == "owner_attested_not_independently_verified"
+        await asyncio.sleep(0.05)  # allow the initial empty poll to finish
+        a.seed("assistant", "Implementation progress: tests are green.")
+        relay = daemon._relay_sessions["synthetic-judge"]["relay"]
+        tick = await asyncio.to_thread(relay.poll_once)
+        assert tick.status == "processed" and b.clicks == 1 and len(world.prompts) == 1
+        assert (await daemon._relay_stop({"session_id": "synthetic-judge"}))["ok"]
+
+    asyncio.run(exercise())

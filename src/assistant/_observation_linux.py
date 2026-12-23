@@ -108,11 +108,17 @@ def atspi():
     incomplete = None
     escaped = False
     try:
-        for i in range(desktop.get_child_count()):
+        desktop_count = desktop.get_child_count()
+        if desktop_count < 0:
+            raise RuntimeError("unreadable desktop")
+        for i in range(desktop_count):
             app = desktop.get_child_at_index(i)
             if app.get_process_id() != pid:
                 continue
-            for j in range(app.get_child_count()):
+            app_count = app.get_child_count()
+            if app_count < 0:
+                raise RuntimeError("unreadable application")
+            for j in range(app_count):
                 window = app.get_child_at_index(j)
                 if not window.get_state_set().contains(Atspi.StateType.ACTIVE):
                     reasons['inactive'] += 1
@@ -137,6 +143,10 @@ def atspi():
             reasons['ambiguous'] = len(candidates)
         elif not candidates and not reasons:
             reasons['no_pid_windows'] = 1
+        if len(candidates) != 1:
+            # No unambiguous window means no tree was inspected. An empty
+            # list is not evidence that pixel targets avoid sensitive UI.
+            incomplete = 'window-unresolved'
         if len(candidates) == 1:
             window, screen_rect, dx, dy = candidates[0]
             screen_x, screen_y, window_width, window_height = screen_rect
@@ -971,12 +981,16 @@ class AtspiSource:
         if self._last_probe is None or now - self._last_probe >= ATSPI_PROBE_S:
             self._last_probe = now
             try:
-                # None means "no desktop yet" — windows simply stay
-                # unresolved while the child keeps watching. A READ that
-                # raises, or a failed count, is a dead bus: go dark.
+                # A desktop that was available and then vanishes may
+                # indicate a dead bus; a previously live tree must go dark.
                 desktop = self._atspi.get_desktop(0)
-                if desktop is not None and desktop.get_child_count() < 0:
+                if desktop is None:
+                    if self._desktop is not None:
+                        raise RuntimeError("desktop disappeared")
+                elif desktop.get_child_count() < 0:
                     raise RuntimeError("unreadable desktop")
+                else:
+                    self._desktop = desktop
             except Exception:
                 self._session.lose_source("atspi-error")
 

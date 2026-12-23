@@ -39,18 +39,20 @@ Window designation: Browser MCP tab descriptors carry windowId at
 the extension layer, but ``tab list`` does not print it. When the
 owner designates a window and a tab's window cannot be established
 from the tool surface, operations fail closed
-(``window_identity_unavailable``); the parser captures a window id
-if a future version prints one. Tabs are additionally scoped by
-browser profile selection. See reports/RPT-Z-browser-mcp-20261222.md
+(``window_identity_unavailable``). Textual listings are not a trusted
+window identity channel: titles and URLs are page-controlled. A future
+integration needs a structured, fresh, authenticated identity source. See reports/RPT-Z-browser-mcp-20261222.md
 for the full provenance/security survey.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import re
+import threading
 from typing import Protocol
 
 from .contract import (
@@ -159,6 +161,20 @@ def _origin_and_key(
     return origin, key
 
 
+
+def _serialized_operation(method):
+    """Keep selected-tab operations atomic across threads sharing this host.
+
+    Stop intentionally does not take this lock, so it can latch while a
+    browser operation is blocked; sends recheck the latch before clicking.
+    """
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._operation_lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class BrowserMcpHost:
     """BrowserHost + TabManagingHost over a Browser MCP client."""
 
@@ -181,6 +197,7 @@ class BrowserMcpHost:
         readback_max_units: int = READBACK_MAX_UTF16_UNITS,
     ) -> None:
         self._client = client
+        self._operation_lock = threading.RLock()
         self._composer_selectors = tuple(composer_selectors)
         self._send_selectors = tuple(send_selectors)
         self._message_selectors = tuple(message_selectors)
@@ -197,7 +214,6 @@ class BrowserMcpHost:
         self._stopped_sessions: set[str] = set()
         self._tab_sessions: dict[int, str] = {}
         self._designated_window: int | None = None
-        self._tab_windows: dict[int, int] = {}
 
     # -- error mapping -----------------------------------------------------
 
@@ -437,11 +453,10 @@ class BrowserMcpHost:
     def _check_window(self, tab_id: int) -> None:
         if self._designated_window is None:
             return
-        known = self._tab_windows.get(tab_id)
-        if known is None:
-            raise HostError("window_identity_unavailable")
-        if known != self._designated_window:
-            raise HostError("wrong_window")
+        # The pinned MCP's textual tab list exposes no authoritative
+        # window ID. Never infer one from page-controlled title/URL text
+        # or reuse a cached value after a tab may have moved.
+        raise HostError("window_identity_unavailable")
 
     def _select(self, tab_id: int) -> None:
         self._check_tab_id(tab_id)
@@ -449,12 +464,13 @@ class BrowserMcpHost:
 
     def _tab_op(self, tab_id: int, job: dict) -> object:
         self._check_latch(tab_id)
-        self._select(tab_id)
         self._check_window(tab_id)
+        self._select(tab_id)
         return self._eval(job)
 
     # -- BrowserHost surface -------------------------------------------------
 
+    @_serialized_operation
     def probe(self, tab_id: int) -> dict:
         self._check_tab_id(tab_id)
         obj = self._tab_op(tab_id, {"op": "probe"})
@@ -483,6 +499,7 @@ class BrowserMcpHost:
             "messageNodeCount": obj.get("messageNodeCount") if _is_int(obj.get("messageNodeCount")) else 0,
         }
 
+    @_serialized_operation
     def tab_origin(self, tab_id: int) -> str | None:
         self._check_tab_id(tab_id)
         origin = self._tab_op(tab_id, {"op": "origin"})
@@ -490,6 +507,7 @@ class BrowserMcpHost:
             return None
         return origin
 
+    @_serialized_operation
     def read_messages(self, tab_id: int, after_node_id: int, limit: int) -> list[dict]:
         self._check_tab_id(tab_id)
         if not _is_int(after_node_id) or after_node_id < 0 or not _is_int(limit) or limit < 1:
@@ -594,6 +612,7 @@ class BrowserMcpHost:
             return "", True
         return text, False
 
+    @_serialized_operation
     def compose_and_send(
         self, tab_id: int, text: str, attempt_id: str, identity: dict
     ) -> dict:
@@ -653,12 +672,18 @@ class BrowserMcpHost:
             raise AckLost("send_outcome_unknown") from exc
         return {"clicked": True, "reason": "ok"}
 
+    @_serialized_operation
     def register_binding(self, binding: dict) -> None:
         tab_id = binding.get("tabId", binding.get("tab_id"))
         session_id = binding.get("sessionId", binding.get("session_id"))
         if _is_int(tab_id):
             self._check_window(tab_id)
             if isinstance(session_id, str):
+                if session_id in self._stopped_sessions:
+                    raise HostError("session_stopped")
+                prior = self._tab_sessions.get(tab_id)
+                if prior is not None and prior != session_id and prior not in self._stopped_sessions:
+                    raise HostError("tab_already_bound")
                 self._tab_sessions[tab_id] = session_id
 
     def stop_session(self, session_id: str) -> None:
@@ -670,11 +695,13 @@ class BrowserMcpHost:
     def designated_window(self) -> int | None:
         return self._designated_window
 
+    @_serialized_operation
     def designate_window(self, window_id: int | None) -> None:
         if window_id is not None and (not _is_int(window_id) or window_id < 0):
             raise HostError("invalid_window_id")
         self._designated_window = window_id
 
+    @_serialized_operation
     def list_tabs(self) -> list[TabInfo]:
         out = self._call("tab list")
         _echo, printed = self._step_lines(out)
@@ -683,8 +710,6 @@ class BrowserMcpHost:
             info = self._parse_tab_line(line)
             if info is not None:
                 tabs.append(info)
-                if info.window_id is not None:
-                    self._tab_windows[info.tab_id] = info.window_id
         return tabs
 
     def _parse_tab_line(self, line: str) -> TabInfo | None:
@@ -708,9 +733,6 @@ class BrowserMcpHost:
             rest = rest[1:].strip()
         marks: list[str] = []
         window_id: int | None = None
-        wm = re.search(r"window (\d+)", rest)
-        if wm:
-            window_id = int(wm.group(1))
         mm = re.search(r"\(([^)]*)\)\s*$", rest)
         if mm:
             mark_text = mm.group(1)
@@ -736,6 +758,7 @@ class BrowserMcpHost:
             yours="yours" in marks,
         )
 
+    @_serialized_operation
     def list_browsers(self) -> list[BrowserInfo]:
         out = self._call("browser list")
         _echo, printed = self._step_lines(out)
@@ -770,6 +793,7 @@ class BrowserMcpHost:
             )
         return infos
 
+    @_serialized_operation
     def open_tab(self, url: str | None = None, *, browser: str | None = None) -> TabInfo:
         commands = "tab new"
         if url is not None:
@@ -815,6 +839,7 @@ class BrowserMcpHost:
             yours=True,
         )
 
+    @_serialized_operation
     def select_tab(self, tab_id: int) -> None:
         self._select(tab_id)
 
@@ -824,10 +849,10 @@ class BrowserMcpHost:
         if callable(close):
             close()
 
+    @_serialized_operation
     def close_tab(self, tab_id: int) -> None:
         """Close a tab this session opened (engine-enforced: tabs the
         session did not open stay open and the call errors)."""
         self._check_tab_id(tab_id)
         self._call(f"tab close {tab_id}")
-        self._tab_windows.pop(tab_id, None)
         self._tab_sessions.pop(tab_id, None)
