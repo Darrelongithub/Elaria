@@ -25,6 +25,21 @@ SECRET = re.compile('|'.join((*SECRET_PATTERNS, r'\b(?:card|otp|ssn|seed|recover
 Rect = tuple[float, float, float, float]
 
 
+class IncompleteTree(RuntimeError):
+    """The one-shot helper could not read the accessibility tree completely.
+
+    Carries a fixed reason code (``node-cap``, ``child-cap``, ``visit-cap``,
+    ``read-error``, ``tree-escape``, ...) — never content. Raised instead of
+    returning partial rows, so pointing fails closed (issue #240).
+    """
+
+    def __init__(self, reason):
+        allowed = {"node-cap", "child-cap", "visit-cap", "read-error",
+                   "tree-escape", "window-unresolved"}
+        self.reason = reason if type(reason) is str and reason in allowed else "read-error"
+        super().__init__(self.reason)
+
+
 @dataclass(frozen=True)
 class Output:
     name: str
@@ -52,6 +67,11 @@ class Frame:
     captured_at: float
     elements: tuple[Element, ...]
     focus: str
+    #: Why the accessibility tree could not be read completely ("" = complete).
+    #: Fixed reason codes only, never content. Any non-empty value makes
+    #: ``ground`` refuse every target: a partial tree must not become a
+    #: partial target map (issue #240).
+    incomplete: str = ""
 
     def capture_pixel(self, x: float, y: float) -> tuple[float, float]:
         ox, oy, ow, oh = self.output.bounds
@@ -116,7 +136,14 @@ def _sensitive(element: Element) -> bool:
 
 
 def ground(frame: Frame, target: dict) -> Resolution | None:
-    """Pure validator. Do not promote image guesses to verified controls."""
+    """Pure validator. Do not promote image guesses to verified controls.
+
+    A frame whose accessibility tree was incomplete refuses every target —
+    element and pixel alike: with part of the tree unseen, the sensitive-
+    overlap check cannot be trusted (issue #240).
+    """
+    if frame.incomplete:
+        return None
     if (target.get('frame_id'), target.get('snapshot_id')) != (frame.frame_id, frame.snapshot_id):
         return None
     c = target.get('confidence')
@@ -157,6 +184,8 @@ def ground(frame: Frame, target: dict) -> Resolution | None:
 
 def semantic_target(frame: Frame, name: str) -> dict | None:
     """Resolve exact names, collapsing contained label duplicates into controls."""
+    if frame.incomplete:
+        return None
     matches = [e for e in frame.elements if e.name.casefold().strip() == name.casefold().strip()]
     if not matches:
         return None
@@ -203,6 +232,11 @@ def _elements():
     if result['rejections']:
         journal_log.log_event("observation.atspi.windows", level="warn", verdict="rejected",
                               detail=json.dumps(result['rejections'], sort_keys=True))
+    if 'incomplete' in result:
+        reason = result['incomplete']
+        # The helper hit a cap or an unreadable node and discarded its rows.
+        # Never hand a partial element list to grounding.
+        raise IncompleteTree(reason)
     return tuple(Element(str(i), name, role, tuple(rect), sensitive)
                  for i, (name, role, rect, sensitive) in enumerate(result['rows']))
 
@@ -228,12 +262,21 @@ def _screenshot(output: Output, monitor_count: int):
 def capture(*, desktop=_desktop, screenshot=_screenshot, elements=_elements):
     """Capture once after caller authorization. Bytes are ephemeral, not in Frame."""
     focus, output, count = desktop()
+    incomplete = ''
     try:
         snapshot = elements()
+    except IncompleteTree as exc:
+        # The helper read the tree but could not complete it (cap, null or
+        # failed node). The rows it discarded are gone; the frame must say so.
+        journal_log.log_event("observation.atspi.snapshot", level="warn",
+                              verdict="incomplete", detail=exc.reason)
+        snapshot, incomplete = (), exc.reason
     except (OSError, subprocess.SubprocessError) as exc:
+        # A failed helper is a failed read: same fail-closed frame, with the
+        # exception TYPE only in the journal (never its message/args).
         journal_log.log_event("observation.atspi.snapshot", level="warn", verdict="unavailable",
                               detail=type(exc).__name__)
-        snapshot = ()
+        snapshot, incomplete = (), 'read-error'
     pixels = screenshot(output, count)
     if desktop() != (focus, output, count):
         raise ValueError('focus or output changed during observation')
@@ -245,4 +288,5 @@ def capture(*, desktop=_desktop, screenshot=_screenshot, elements=_elements):
     if (width, height) != tuple(round(v * output.scale) for v in output.bounds[2:]):
         raise ValueError('capture does not match output geometry')
     return Frame(uuid.uuid4().hex, uuid.uuid4().hex, hashlib.sha256(pixels).hexdigest(),
-                 width, height, output, time.monotonic(), snapshot, focus), pixels
+                 width, height, output, time.monotonic(), snapshot, focus,
+                 incomplete=incomplete), pixels

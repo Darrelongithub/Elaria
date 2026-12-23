@@ -48,6 +48,14 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
     root.mkdir(exist_ok=True)
     return [
         ["doctor", "--json"],
+        ["relay", "arm", "--file", str(tmp_path / "missing-relay.json"), "--confirm"],
+        ["relay", "status"],
+        ["relay", "discover", "--session-id", "session-1"],
+        ["relay", "stop", "session-1"],
+        ["relay", "recovery"],
+        ["relay", "freeze", "session-1", "--confirm"],
+        ["relay", "review", "session-1", "fanout-1", "--confirm"],
+        ["relay", "archive", "session-1", "fanout-1", "--confirm"],
         ["status"],
         ["cost"],
         ["talk", "hello"],
@@ -223,3 +231,57 @@ def test_every_parser_leaf_has_a_smoke_invocation(tmp_path):
     assert not missing, (
         "subcommand(s) with no smoke entry in "
         "tests/test_bug7_cli_smoke.py::_smoke_table: " + ", ".join(missing))
+
+
+def test_relay_cli_owner_setup_and_unknown_outcome(tmp_path, monkeypatch, capsys):
+    import json
+
+    from assistant import cli
+    from assistant.ipc import DaemonOutcomeUnknown
+
+    setup = tmp_path / "relay.json"
+    setup.write_text(json.dumps({"session_id": "s-test", "targets": []}))
+    setup.chmod(0o600)
+    calls = []
+
+    def call(_socket, method, params, timeout):
+        calls.append((method, params, timeout))
+        if method == "relay.arm":
+            raise DaemonOutcomeUnknown("lost acknowledgment")
+        return {"ok": True, "sessions": []}
+
+    monkeypatch.setattr(cli, "call", call)
+    assert cli.main(["relay", "arm", "--file", str(setup), "--confirm"]) == 1
+    assert "do not retry blindly" in capsys.readouterr().err
+    assert len(calls) == 1 and calls[0][0] == "relay.arm"
+    assert cli.main(["relay", "status", "--session-id", "s-test"]) == 0
+    assert calls[-1][0:2] == ("relay.status", {"session_id": "s-test"})
+    setup.chmod(0o644)
+    assert cli.main(["relay", "arm", "--file", str(setup), "--confirm"]) == 2
+    assert len(calls) == 2
+    link = tmp_path / "link.json"
+    link.symlink_to(setup)
+    assert cli.main(["relay", "arm", "--file", str(link), "--confirm"]) == 1
+    assert len(calls) == 2
+
+
+def test_relay_arm_rejects_ipc_frame_that_would_exceed_server_limit(tmp_path, monkeypatch, capsys):
+    import json
+
+    from assistant import cli
+    setup = tmp_path / "relay.json"
+    setup.write_text(json.dumps({"instructions": "x" * 70_000}))
+    setup.chmod(0o600)
+    calls = []
+    monkeypatch.setattr(cli, "call", lambda *args, **kwargs: calls.append(args))
+    assert cli.main(["relay", "arm", "--file", str(setup), "--confirm"]) == 2
+    assert "frame limit" in capsys.readouterr().err and not calls
+
+
+def test_relay_cli_returns_failure_on_daemon_refusal(monkeypatch, capsys):
+    from assistant import cli
+
+    monkeypatch.setattr(cli, "call", lambda *args, **kwargs: {
+        "ok": False, "error": "pilot_required"})
+    assert cli.main(["relay", "status"]) == 1
+    assert "pilot_required" in capsys.readouterr().out

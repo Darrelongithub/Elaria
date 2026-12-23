@@ -474,7 +474,7 @@ def test_http_material_adapter_is_host_locked_redirect_closed_and_key_gated(
 
         def json(self):
             return {"id": "fixture-id", "choices": [
-                {"message": {"content": "raw fixture material"}}],
+                {"message": {"content": "raw fixture material"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
 
     class FakeClient:

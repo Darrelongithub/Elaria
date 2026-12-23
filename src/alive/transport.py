@@ -46,6 +46,9 @@ from .config import (
     EST_TEMPLATE_COST_KES_CENTS,
     EST_TEMPLATE_COST_USD,
     GRAPH_API_VERSION,
+    OUTSIDE_WINDOW_CODE,
+    PLATFORM_BLOCKED_CODES,
+    RATE_LIMIT_CODES,
     SERVICE_WINDOW_SECONDS,
     AliveConfig,
     AliveConfigError,
@@ -103,11 +106,9 @@ class PlatformBlocked(TransportError):
     """
 
 
-#: Meta Graph API error codes indicating account/token/policy restriction (terminal).
-PLATFORM_BLOCKED_CODES = frozenset({10, 190, 200, 368, 130497, 131031})
-OUTSIDE_WINDOW_CODE = 131047
-#: Meta rejected the request for rate reasons; safe to try again later.
-RATE_LIMIT_CODES = frozenset({4, 80007, 130429, 131056})
+# PLATFORM_BLOCKED_CODES / OUTSIDE_WINDOW_CODE / RATE_LIMIT_CODES now live in
+# ``alive.config`` (single source of truth, shared with the Cloudflare
+# transport) and are re-exported above for existing callers.
 
 
 def assert_egress_allowed(url: str) -> str:

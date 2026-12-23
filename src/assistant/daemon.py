@@ -1279,6 +1279,11 @@ class Daemon:
             "relay.arm": self._relay_arm,
             "relay.stop": self._relay_stop,
             "relay.status": self._relay_status,
+            "relay.discover": self._relay_discover,
+            "relay.recovery": self._relay_recovery,
+            "relay.freeze": self._relay_freeze,
+            "relay.review": self._relay_review,
+            "relay.archive": self._relay_archive,
         }
 
     def _require_ipc_owner(self) -> IpcPrincipal:
@@ -1303,6 +1308,16 @@ class Daemon:
     # inside the owner-designated window.
 
     def _get_relay_transport(self):
+        # Discovery and arm both construct the host in worker threads. Keep
+        # a single instance; an accidental second client can control the same
+        # browser even though only one is retained on the daemon.
+        import threading
+
+        lock = self.__dict__.setdefault("_relay_transport_init_lock", threading.Lock())
+        with lock:
+            return self._get_relay_transport_locked()
+
+    def _get_relay_transport_locked(self):
         """The production browser transport, built once from [relay]
         config and cached on `self.relay_transport` (an embedder- or
         test-injected transport always wins). Construction spawns
@@ -1320,6 +1335,7 @@ class Daemon:
             except Exception:
                 section = {}
         kind = section.get("transport")
+        host = None
         try:
             if kind == "browser_mcp":
                 import shlex
@@ -1351,10 +1367,26 @@ class Daemon:
                 raise PermissionError(
                     "the judge cannot run: relay transport not configured"
                     " (judge_unavailable)")
-            transport = ScopedTabTransport(host)
-        except PermissionError:
-            raise
+            # Persist only scoped relay metadata and receipts (not page
+            # text), so an interrupted send survives a daemon restart.
+            state_dir = getattr(self.config, "state_dir", None)
+            if state_dir is None:
+                raise PermissionError("relay durable storage is not configured")
+            from .browser_link.storage import SQLiteSessionStorage
+            from .config import ensure_private_dir
+
+            directory = ensure_private_dir(state_dir)
+            storage = SQLiteSessionStorage(directory / "browser-relay.sqlite3")
+            transport = ScopedTabTransport(host, storage=storage)
         except Exception as exc:
+            close = getattr(host, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            if isinstance(exc, PermissionError):
+                raise
             raise PermissionError(
                 "the judge cannot run: relay transport construction failed"
                 f" ({type(exc).__name__}) (judge_unavailable)") from None
@@ -1447,7 +1479,31 @@ class Daemon:
         if type(session_id) is not str or not session_id:
             raise ValueError("session_id is required")
         self._require_ipc_owner()
+        ttl = params.get("ttl_seconds")
+        if type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError("an explicit positive ttl_seconds is required")
         transport = self._get_relay_transport()
+        # The real browser adapters still use pilot-dependent site facts.
+        # Require fresh, owner-authenticated attestation for exactly these
+        # designated tabs; fixture transports never confer such evidence.
+        from .browser_link.transport import ScopedTabTransport
+        if isinstance(transport, ScopedTabTransport):
+            from .browser_link.browser_mcp_host import BrowserMcpHost
+            from .browser_link.native_host import DaemonChannel
+            from .browser_link.pilot import validate_pilot_attestation
+
+            host = getattr(transport, "_host", None)
+            backend = ("browser_mcp" if type(host) is BrowserMcpHost else
+                       "extension" if type(host) is DaemonChannel else None)
+            if backend is None:
+                raise PermissionError("unverified browser transport (pilot_required)")
+            if params.get("auto_add_authorized") is True:
+                raise PermissionError("new tabs require their own owner pilot attestation (pilot_required)")
+            try:
+                validate_pilot_attestation(params.get("pilot_evidence"), backend=backend,
+                                           targets=params.get("targets"))
+            except (TypeError, ValueError) as exc:
+                raise PermissionError(f"{exc} (pilot_required)") from None
         interval = self._relay_poll_interval()
         judge = self._build_owner_judge()
         try:
@@ -1553,11 +1609,48 @@ class Daemon:
             return {"ok": False,
                     "error": "the judge cannot run: relay unavailable"
                              " (judge_unavailable)"}
-        relay = await asyncio.to_thread(
+        # Publish startup before launching blocking designation/baselining so
+        # status and Stop can see it, and concurrent arms cannot overwrite it.
+        starting = {"relay": None, "transport": transport, "session_id": session_id,
+                    "task": None, "stop_event": asyncio.Event(), "state": "starting"}
+        sessions[session_id] = starting
+        startup = asyncio.create_task(asyncio.to_thread(
             OwnerScopedRelay.start, transport, session_id, targets, policy,
-            owner_armed=True, routes=routes)
+            owner_armed=True, routes=routes))
+        try:
+            relay = await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            # A worker thread cannot be cancelled. Latch immediately and have
+            # a detached task stop any relay it eventually returns.
+            starting["stop_event"].set()
+            latch = getattr(transport, "latch_stop", None)
+            if callable(latch):
+                latch(session_id, "owner_stop")
+            async def clean_startup():
+                try:
+                    late = await startup
+                    await asyncio.to_thread(late.stop, "owner_stop")
+                except Exception:
+                    pass
+                if sessions.get(session_id) is starting:
+                    sessions.pop(session_id, None)
+            asyncio.create_task(clean_startup())
+            raise
+        except Exception as exc:
+            if sessions.get(session_id) is starting:
+                sessions.pop(session_id, None)
+            if isinstance(exc, (PermissionError, ValueError)):
+                return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": f"relay startup failed ({type(exc).__name__})"}
+        if sessions.get(session_id) is not starting or starting["stop_event"].is_set():
+            await asyncio.to_thread(relay.stop, "owner_stop")
+            return {"ok": False, "error": "relay stopped during startup"}
+        from .browser_link.transport import ScopedTabTransport
+        pilot_status = ("owner_attested_not_independently_verified"
+                        if isinstance(transport, ScopedTabTransport) else "fixture_or_injected")
         entry = {
             "relay": relay,
+            "pilot_status": pilot_status,
             "transport": transport,
             "session_id": session_id,
             "task": None,
@@ -1580,7 +1673,7 @@ class Daemon:
             background.add(task)
             task.add_done_callback(background.discard)
         return {"ok": True, "session_id": session_id, "state": "armed",
-                "targets": len(targets)}
+                "targets": len(targets), "pilot_status": pilot_status}
 
     async def _relay_loop(self, session_id):
         """Drive one armed relay: poll (+ authorized-tab sync when the
@@ -1672,6 +1765,13 @@ class Daemon:
                 pass
         if entry.get("state") == "running":
             entry["state"] = "stopped"
+        # Unexpected coordinator exceptions or terminal ticks may not have
+        # latched the underlying transport. Stop it before the store-wide
+        # lease is released, and retain status for the owner.
+        if not stop_event.is_set():
+            terminal_state = entry.get("state")
+            await self._stop_relay_entry(entry, reason="owner_stop", drain_timeout=5.0)
+            entry["state"] = terminal_state
         entry["task"] = None
 
     async def _stop_relay_entry(self, entry, reason="owner_stop", *,
@@ -1747,7 +1847,7 @@ class Daemon:
             if event is not None:
                 event.set()
             task = entry.get("task")
-            if task is not None and not task.done():
+            if task is not None and task is not asyncio.current_task() and not task.done():
                 task.cancel()
                 try:
                     await asyncio.wait_for(
@@ -1792,28 +1892,232 @@ class Daemon:
         await self._stop_relay_entry(entry, reason="owner_stop")
         return {"ok": True, "session_id": session_id, "state": "stopped"}
 
+    async def _relay_discover(self, params):
+        """Owner-initiated listing of candidates, never designation or send."""
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        offset = params.get("offset", 0) if isinstance(params, dict) else 0
+        limit = params.get("limit", 20) if isinstance(params, dict) else 20
+        if (type(session_id) is not str or not session_id or len(session_id) > 128
+                or type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= 20):
+            return {"ok": False, "error": "invalid discovery parameters"}
+        try:
+            transport = await asyncio.to_thread(self._get_relay_transport)
+            entries = await asyncio.to_thread(transport.list_tabs, session_id)
+            if type(entries) not in (list, tuple) or len(entries) > 4096:
+                raise ValueError("malformed tab inventory")
+            rows = []
+            for entry in entries[offset:offset + limit]:
+                tab_id = getattr(entry, "tab_id", None)
+                if type(tab_id) is not int or tab_id < 0:
+                    raise ValueError("malformed tab identity")
+                origin = getattr(entry, "origin", None)
+                key = getattr(entry, "conversation_key", None)
+                window = getattr(entry, "window_id", None)
+                known = getattr(entry, "window_known", False) is True
+                rows.append({
+                    "tab_id": tab_id,
+                    "origin": origin if type(origin) is str and len(origin) <= 512 else None,
+                    "conversation_key": key if type(key) is str and len(key) <= 128 else None,
+                    "window_known": known and type(window) is int and window >= 0,
+                    "window_id": window if known and type(window) is int and window >= 0 else None,
+                })
+        except Exception as exc:
+            return {"ok": False, "error": f"tab discovery unavailable ({type(exc).__name__})"}
+        return {"ok": True, "tabs": rows, "total": len(entries),
+                "next_offset": offset + limit if offset + limit < len(entries) else None,
+                "candidate_only": True, "identity_may_be_stale": True}
+
+    def _relay_recovery_transport(self):
+        """Open persisted metadata without starting or connecting a browser."""
+        transport = getattr(self, "relay_transport", None)
+        if transport is not None:
+            if not callable(getattr(transport, "recovery_inventory", None)):
+                raise RuntimeError("relay recovery unavailable for this transport")
+            return transport
+        state_dir = getattr(getattr(self, "config", None), "state_dir", None)
+        if state_dir is None:
+            raise RuntimeError("relay durable storage is not configured")
+        from pathlib import Path
+        from .browser_link.storage import SQLiteSessionStorage
+        from .browser_link.transport import ScopedTabTransport
+
+        path = Path(state_dir) / "browser-relay.sqlite3"
+        if not path.exists():
+            raise RuntimeError("no durable relay metadata exists")
+        # No browser client is created: inventory and local durable stop
+        # use metadata only. This cannot notify a separate browser worker.
+        return ScopedTabTransport(object(), storage=SQLiteSessionStorage(path))
+
+    async def _relay_recovery(self, params):
+        self._require_ipc_owner()
+        if not isinstance(params, dict):
+            return {"ok": False, "error": "params must be an object"}
+        session_id = params.get("session_id")
+        if session_id is not None and (type(session_id) is not str or
+                                       not session_id or len(session_id) > 128):
+            return {"ok": False, "error": "invalid session_id"}
+        try:
+            transport = await asyncio.to_thread(self._relay_recovery_transport)
+            inventory = await asyncio.to_thread(
+                transport.recovery_inventory, session_id,
+                fanout_offset=params.get("fanout_offset", 0),
+                batch_offset=params.get("batch_offset", 0),
+                fanout_id=params.get("fanout_id"),
+                destination_offset=params.get("destination_offset", 0),
+                limit=params.get("limit", 20), archived=params.get("archived", False))
+        except Exception as exc:
+            return {"ok": False, "error": f"recovery inventory unavailable ({type(exc).__name__})"}
+        result = {"ok": True, **inventory}
+        # Count limits alone do not bound long legacy identifiers. Avoid
+        # oversized IPC replies and tell the owner how to narrow the page.
+        if len(json.dumps(result).encode("utf-8")) > 60_000:
+            return {"ok": False, "error": "recovery page too large; reduce limit and select a fanout"}
+        return result
+
+    async def _relay_freeze(self, params):
+        """Owner-requested durable Stop and interrupted-send classification.
+
+        This never retries, clears uncertainty, or authorizes another send.
+        A separate browser worker may not receive an immediate Stop signal.
+        """
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        if type(session_id) is not str or not session_id or len(session_id) > 128:
+            return {"ok": False, "error": "session_id is required"}
+        if params.get("confirm") is not True:
+            return {"ok": False, "error": "explicit confirmation is required"}
+        if session_id in (getattr(self, "_relay_sessions", None) or {}):
+            return {"ok": False, "error": "stop the active relay first"}
+        try:
+            transport = await asyncio.to_thread(self._relay_recovery_transport)
+            # Do not silently create a stopped session for a typo.
+            snapshot = await asyncio.to_thread(transport.status, session_id)
+            if snapshot.get("state") == "UNBOUND":
+                # Bindings can be explicitly released while the durable
+                # fan-out/receipt history still needs owner review.
+                prior = await asyncio.to_thread(transport.recovery_inventory, session_id)
+                if not prior.get("fanouts") and not prior.get("batches"):
+                    return {"ok": False, "error": "unknown relay session"}
+            await asyncio.to_thread(transport.stop, session_id, "owner_recovery")
+            def classify_frozen():
+                # Stop is latched before waiting; classification must not race
+                # a still-running coordinator in this or another process.
+                transport.acquire_coordinator_lease(session_id)
+                try:
+                    recovered = transport.recover_inflight(session_id)
+                    return recovered, transport.recovery_inventory(session_id)
+                finally:
+                    transport.release_coordinator_lease(session_id)
+            recovered, inventory = await asyncio.to_thread(classify_frozen)
+        except Exception as exc:
+            return {"ok": False, "error": f"recovery freeze incomplete ({type(exc).__name__})",
+                    "stop_may_have_applied": True}
+        result = {"ok": True, "session_id": session_id, "state": "stopped",
+                  "recovered_attempts": recovered[:20],
+                  "recovered_attempts_total": len(recovered), **inventory,
+                  "browser_stop_not_guaranteed": True}
+        if len(json.dumps(result).encode("utf-8")) > 60_000:
+            return {"ok": True, "session_id": session_id, "state": "stopped",
+                    "recovered_attempts_total": len(recovered),
+                    "inventory_omitted": "page too large; use recovery with a smaller limit",
+                    "browser_stop_not_guaranteed": True}
+        return result
+
+    async def _relay_review(self, params):
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        fanout_id = params.get("fanout_id") if isinstance(params, dict) else None
+        if (type(session_id) is not str or not session_id or len(session_id) > 128
+                or type(fanout_id) is not str or not fanout_id or len(fanout_id) > 128):
+            return {"ok": False, "error": "session_id and fanout_id are required"}
+        if params.get("confirm") is not True:
+            return {"ok": False, "error": "explicit confirmation is required"}
+        if session_id in (getattr(self, "_relay_sessions", None) or {}):
+            return {"ok": False, "error": "stop the active relay first"}
+        try:
+            transport = await asyncio.to_thread(self._relay_recovery_transport)
+            await asyncio.to_thread(transport.review_fanout, session_id, fanout_id)
+        except Exception as exc:
+            return {"ok": False, "error": f"review not recorded ({type(exc).__name__})"}
+        return {"ok": True, "session_id": session_id, "fanout_id": fanout_id,
+                "owner_reviewed": True, "delivery_proven": False,
+                "automatic_retry_safe": False}
+
+    async def _relay_archive(self, params):
+        self._require_ipc_owner()
+        session_id = params.get("session_id") if isinstance(params, dict) else None
+        fanout_id = params.get("fanout_id") if isinstance(params, dict) else None
+        if (type(session_id) is not str or not session_id or len(session_id) > 128
+                or type(fanout_id) is not str or not fanout_id or len(fanout_id) > 128):
+            return {"ok": False, "error": "session_id and fanout_id are required"}
+        if params.get("confirm") is not True:
+            return {"ok": False, "error": "explicit confirmation is required"}
+        if session_id in (getattr(self, "_relay_sessions", None) or {}):
+            return {"ok": False, "error": "stop the active relay first"}
+        try:
+            transport = await asyncio.to_thread(self._relay_recovery_transport)
+            await asyncio.to_thread(transport.archive_fanout, session_id, fanout_id)
+        except Exception as exc:
+            return {"ok": False, "error": f"archive not completed ({type(exc).__name__})"}
+        return {"ok": True, "session_id": session_id, "fanout_id": fanout_id,
+                "archived": True, "delivery_proven_by_archive": False,
+                "automatic_retry_safe": False}
+
     async def _relay_status(self, params):
         self._require_ipc_owner()
         wanted = params.get("session_id") if isinstance(params, dict) else None
         sessions = getattr(self, "_relay_sessions", None) or {}
         out = []
-        for session_id, entry in sessions.items():
+        # Status awaits off-loop snapshots; a concurrent Stop may remove an
+        # entry while those awaits run. Iterate a stable list, not the dict.
+        for session_id, entry in list(sessions.items()):
             if wanted is not None and session_id != wanted:
                 continue
             if isinstance(entry, dict):
                 relay = entry.get("relay")
                 task = entry.get("task")
+                coordinator = None
+                delivery = None
+                status_fn = getattr(relay, "status", None)
+                if callable(status_fn):
+                    try:
+                        snapshot = await asyncio.wait_for(asyncio.to_thread(status_fn), timeout=2.0)
+                        if isinstance(snapshot, dict):
+                            coordinator = {key: snapshot.get(key) for key in (
+                                "state", "reason", "judgment_routes", "deferred_judgments")}
+                    except Exception:
+                        pass  # unknown is never reported as a working route
+                transport = entry.get("transport")
+                transport_status = getattr(transport, "status", None)
+                if callable(transport_status):
+                    try:
+                        snapshot = await asyncio.wait_for(
+                            asyncio.to_thread(transport_status, session_id), timeout=2.0)
+                        if isinstance(snapshot, dict) and snapshot.get("session_id") == session_id:
+                            attempts = snapshot.get("attempts")
+                            if isinstance(attempts, dict) and all(
+                                    type(attempts.get(key)) is int and attempts[key] >= 0
+                                    for key in ("confirmed", "refused", "uncertain", "dispatched")):
+                                delivery = {key: attempts[key] for key in (
+                                    "confirmed", "refused", "uncertain", "dispatched")}
+                    except Exception:
+                        pass  # unavailable status must not be guessed
                 out.append({
                     "session_id": session_id,
                     "state": entry.get("state", "armed"),
                     "targets": len(getattr(relay, "bindings", ()) or ()),
                     "loop_running": bool(task is not None and not task.done()),
+                    "coordinator": coordinator,
+                    "delivery_attempts": delivery,
                     "last_tick": entry.get("last_tick"),
                     "last_sync": entry.get("last_sync"),
                     "last_sync_error": entry.get("last_sync_error"),
                     "last_deferred": entry.get("last_deferred"),
                     "latch_error": entry.get("latch_error"),
                     "allow_multipart": entry.get("allow_multipart") is True,
+                    "pilot_status": entry.get("pilot_status", "unknown"),
                     "error": entry.get("error"),
                     "poll_interval_seconds": entry.get("interval"),
                 })
@@ -1823,6 +2127,8 @@ class Daemon:
                     "state": "armed",
                     "targets": len(getattr(entry, "bindings", ()) or ()),
                     "loop_running": False,
+                    "coordinator": None,
+                    "delivery_attempts": None,
                     "last_tick": None,
                     "last_sync": None,
                     "last_sync_error": None,

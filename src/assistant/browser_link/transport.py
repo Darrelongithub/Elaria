@@ -14,20 +14,24 @@ the host seam's probe/read/compose operations in the designated tab.
 from __future__ import annotations
 
 import copy
+import functools
 import threading
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
+
+from .storage import DispatchGuardBusy
 
 from .contract import (
     AUDIT_RING,
     MAX_DEADLINE_SECONDS,
     MAX_MESSAGE_CHARS,
-    MAX_TOTAL_CHARS,
-    PORTION_CHARS,
     MAX_READ_BATCH,
-    READBACK_MAX_UTF16_UNITS,
+    MAX_TOTAL_CHARS,
     MAX_TTL_SECONDS,
     POLL_INTERVAL_SECONDS,
+    PORTION_CHARS,
+    READBACK_MAX_UTF16_UNITS,
     AckLost,
     BindOutcome,
     BrowserHost,
@@ -87,6 +91,69 @@ class _Attempt:
     dispatch_evidence: str = ""
 
 
+def _exclusive_delivery(*, recovery=False):
+    """Serialize delivery/recovery while leaving Stop independently responsive."""
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapped(self, *args, **kwargs):
+            binding = None if recovery else (args[0] if args else kwargs.get("binding"))
+            attempt = None if recovery else (kwargs.get("attempt_id") or
+                                               (args[1] if len(args) > 1 and
+                                                method.__name__ == "reconcile" else ""))
+            if not self._delivery_lock.acquire(blocking=False):
+                if recovery:
+                    raise HostError("send_in_progress")
+                return SendOutcome(SendState.REFUSED, "send_in_progress", attempt)
+            try:
+                try:
+                    guard_fn = getattr(self._storage, "dispatch_guard", None)
+                    guard = guard_fn() if callable(guard_fn) else nullcontext()
+                    guard.__enter__()
+                except DispatchGuardBusy:
+                    if recovery:
+                        raise HostError("send_in_progress") from None
+                    return SendOutcome(SendState.REFUSED, "send_in_progress", attempt)
+                except Exception as exc:
+                    if recovery:
+                        raise HostError("dispatch_guard_unavailable") from exc
+                    session = getattr(binding, "session_id", None)
+                    if session:
+                        self.latch_stop(session, "dispatch_guard_unavailable")
+                        try:
+                            state = self._load()
+                            self._audit(state, "stop", session_id=session,
+                                        reason="dispatch_guard_unavailable")
+                            self._save(state)
+                        except Exception:
+                            # Storage may itself be broken; the local latch
+                            # still prevents this transport from dispatching.
+                            pass
+                    return SendOutcome(SendState.STOPPED, "dispatch_guard_unavailable", attempt)
+                try:
+                    return method(self, *args, **kwargs)
+                finally:
+                    guard.__exit__(None, None, None)
+            finally:
+                try:
+                    self._finish_pending_coordinator_release()
+                finally:
+                    self._delivery_lock.release()
+        return wrapped
+    return decorate
+
+
+def _exclusive_frozen_admin(method):
+    """No coordinator may still mutate fan-outs during owner review/archive."""
+    @functools.wraps(method)
+    def wrapped(self, session_id, *args, **kwargs):
+        self.acquire_coordinator_lease(session_id)
+        try:
+            return method(self, session_id, *args, **kwargs)
+        finally:
+            self.release_coordinator_lease(session_id)
+    return wrapped
+
+
 class ScopedTabTransport:
     """Policy owner for designated-tab reads/sends.
 
@@ -113,8 +180,17 @@ class ScopedTabTransport:
         # notification completes (which may block, e.g. a fallback
         # channel waiting on an in-flight request).
         self._state_lock = threading.RLock()
+        self._delivery_lock = threading.Lock()
+        self._coordinator_lock = threading.Lock()
+        self._coordinator_guard = None
+        self._coordinator_session = None
+        self._coordinator_release_pending = False
+        self._coordinator_activities = 0
         self._local_stop_lock = threading.Lock()
         self._local_stopped: dict[str, str] = {}
+        # Hide a receipt while its storage write is in flight. Stop must
+        # remain nonblocking even when storage is slow.
+        self._pending_confirmations: dict[str, dict] = {}
         # NOTE: there are deliberately NO transport-level evidence
         # overrides. Long-message evidence exists only per registered
         # destination binding (register_long_message_evidence registry)
@@ -123,12 +199,71 @@ class ScopedTabTransport:
         # derived from that registry; dispatch never consults them,
         # so no global flag can authorize a send to any tab.
 
+    def acquire_coordinator_lease(self, session_id: str) -> None:
+        """Reserve this store for one coordinator, before its restart checks."""
+        if type(session_id) is not str or not session_id or len(session_id) > 128:
+            raise ValueError("invalid session_id")
+        with self._coordinator_lock:
+            if self._coordinator_guard is not None:
+                raise HostError("coordinator_in_progress")
+            factory = getattr(self._storage, "coordinator_guard", None)
+            guard = factory() if callable(factory) else nullcontext()
+            try:
+                guard.__enter__()
+            except DispatchGuardBusy as exc:
+                raise HostError("coordinator_in_progress") from exc
+            except Exception as exc:
+                raise HostError("coordinator_guard_unavailable") from exc
+            self._coordinator_guard = guard
+            self._coordinator_session = session_id
+            self._coordinator_release_pending = False
+
+    def _finish_pending_coordinator_release(self) -> None:
+        # Caller holds the delivery lock, preventing a send/recovery from
+        # starting before the coordinator guard has been released.
+        with self._coordinator_lock:
+            if (self._coordinator_release_pending and self._coordinator_guard is not None
+                    and self._coordinator_activities == 0):
+                self._coordinator_guard.__exit__(None, None, None)
+                self._coordinator_guard = None
+                self._coordinator_session = None
+                self._coordinator_release_pending = False
+
+    def begin_coordinator_activity(self, session_id: str) -> None:
+        with self._coordinator_lock:
+            if (self._coordinator_session != session_id or self._coordinator_guard is None
+                    or self._coordinator_release_pending):
+                raise HostError("coordinator_stopped")
+            self._coordinator_activities += 1
+
+    def end_coordinator_activity(self, session_id: str) -> None:
+        with self._coordinator_lock:
+            if self._coordinator_session != session_id or self._coordinator_activities < 1:
+                raise HostError("coordinator_activity_mismatch")
+            self._coordinator_activities -= 1
+        self._try_finish_coordinator_release()
+
+    def _try_finish_coordinator_release(self) -> None:
+        if self._delivery_lock.acquire(blocking=False):
+            try:
+                self._finish_pending_coordinator_release()
+            finally:
+                self._delivery_lock.release()
+
+    def release_coordinator_lease(self, session_id: str) -> None:
+        """Release after durable Stop; defer while a dispatch is in flight."""
+        with self._coordinator_lock:
+            if self._coordinator_session != session_id or self._coordinator_guard is None:
+                return
+            self._coordinator_release_pending = True
+        self._try_finish_coordinator_release()
+
     # -- storage ---------------------------------------------------------------
 
     @staticmethod
     def _normalize_state(raw) -> dict:
         state = copy.deepcopy(raw) if isinstance(raw, dict) else {}
-        for key in ("bindings", "batches", "stopped", "ledger", "long_evidence"):
+        for key in ("bindings", "batches", "stopped", "ledger", "long_evidence", "fanouts", "fanout_reviews", "archived_fanouts"):
             if not isinstance(state.get(key), dict):
                 state[key] = {}
         if not isinstance(state.get("audit"), list):
@@ -156,13 +291,30 @@ class ScopedTabTransport:
             self._local_stopped[session_id] = reason
             return True
 
-    def _load(self) -> dict:
+    def _load(self, *, include_pending: bool = False) -> dict:
         state = _StateSnapshot(
             self._normalize_state(self._storage.get("state")))
         state._base = copy.deepcopy(dict(state))
         state._pending_audit_rows = []
-        for session_id, reason in self._local_stopped_snapshot().items():
-            state["stopped"].setdefault(session_id, reason)
+        with self._local_stop_lock:
+            for session_id, reason in self._local_stopped.items():
+                state["stopped"].setdefault(session_id, reason)
+            if not include_pending:
+                for attempt_id, entry in state["ledger"].items():
+                    if not isinstance(entry, dict):
+                        continue
+                    prior = self._pending_confirmations.get(attempt_id)
+                    if prior is not None:
+                        state["ledger"][attempt_id] = copy.deepcopy(prior)
+                        # A later save of this snapshot must not interpret
+                        # the hidden provisional receipt as an edit.
+                        state._base["ledger"][attempt_id] = copy.deepcopy(prior)
+                    elif entry.get("receipt_pending") is True:
+                        # A new process cannot know whether this provisional
+                        # receipt raced Stop or an interrupted write.
+                        entry["state"] = "uncertain"
+                        entry["reason"] = "receipt_interrupted"
+                        entry["node_id"] = None
         return state
 
     @staticmethod
@@ -478,7 +630,8 @@ class ScopedTabTransport:
              for row in (getattr(snapshot, "_pending_audit_rows", None) or [])]
             if snapshot is not None else None)
         allow_deletions = base is not None
-        with self._state_lock:
+        transaction = getattr(self._storage, "transaction", None)
+        with self._state_lock, (transaction() if callable(transaction) else nullcontext()):
             while True:
                 current = self._normalize_state(self._storage.get("state"))
                 effective_base = current if base is None else base
@@ -505,6 +658,20 @@ class ScopedTabTransport:
                     current["long_evidence"], effective_base["long_evidence"],
                     candidate["long_evidence"],
                     allow_deletions=allow_deletions)
+                merged["fanouts"] = self._merge_mapping(
+                    current["fanouts"], effective_base["fanouts"],
+                    candidate["fanouts"], allow_deletions=False)
+                merged["fanout_reviews"] = self._merge_mapping(
+                    current["fanout_reviews"], effective_base["fanout_reviews"],
+                    candidate["fanout_reviews"], allow_deletions=False)
+                merged["archived_fanouts"] = self._merge_mapping(
+                    current["archived_fanouts"], effective_base["archived_fanouts"],
+                    candidate["archived_fanouts"], allow_deletions=False)
+                # A stale pre-archive snapshot may never resurrect an
+                # archived record or overwrite its immutable history.
+                for fanout_id in merged["archived_fanouts"]:
+                    merged["fanouts"].pop(fanout_id, None)
+                    merged["fanout_reviews"].pop(fanout_id, None)
                 if pending_audit is None:
                     pending_audit = self._appended_audit_rows(
                         effective_base["audit"], candidate["audit"])
@@ -589,7 +756,8 @@ class ScopedTabTransport:
 
     def batch_status(self, attempt_id: str) -> dict:
         """Protocol-level completion: complete only when `confirmed`."""
-        batch = self._load()["batches"].get(attempt_id)
+        state = self._load()
+        batch = state["batches"].get(attempt_id)
         if batch is None:
             return {
                 "known": False,
@@ -599,6 +767,11 @@ class ScopedTabTransport:
                 "parts_confirmed": 0,
                 "parts_total": 0,
             }
+        # A batch receipt cannot be stronger than its individual receipts.
+        # This also masks any interrupted provisional receipt on restart.
+        batch = copy.deepcopy(batch)
+        if batch["state"] == "confirmed":
+            self._refresh_batch(state, batch)
         return {
             "known": True,
             "attempt_id": attempt_id,
@@ -608,6 +781,267 @@ class ScopedTabTransport:
             "parts_total": batch["parts_total"],
             "session_id": batch["session_id"],
         }
+
+    def reserve_fanout(self, session_id: str, source_binding_id: str,
+                       source_node_id: int, message_hash: str, text_digest: str,
+                       destinations: tuple[tuple[str, str], ...]) -> None:
+        """Write immutable privacy-safe fan-out intent before any destination send.
+
+        Durable receipt states remain authoritative; this record preserves the
+        routes and proposal identities even if the coordinator dies between
+        destinations. It never stores message text or authorizes a send.
+        """
+        import re
+
+        if (type(session_id) is not str or not session_id or
+                type(source_binding_id) is not str or not source_binding_id or
+                type(source_node_id) is not int or source_node_id <= 0 or
+                type(message_hash) is not str or
+                re.fullmatch(r"[0-9a-f]{64}", message_hash) is None or
+                type(text_digest) is not str or
+                re.fullmatch(r"[0-9a-f]{64}", text_digest) is None or
+                type(destinations) is not tuple or not 1 <= len(destinations) <= 4096):
+            raise ValueError("invalid fanout metadata")
+        state = self._load()
+        if session_id in state["stopped"]:
+            raise HostError("session_stopped")
+        source = state["bindings"].get(source_binding_id)
+        if not isinstance(source, dict) or source.get("session_id") != session_id:
+            raise ValueError("unknown fanout source")
+        targets = []
+        for pair in destinations:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("invalid fanout destination")
+            binding_id, attempt_id = pair
+            if type(binding_id) is not str or not binding_id or binding_id == source_binding_id:
+                raise ValueError("invalid fanout destination")
+            check_attempt_id(attempt_id)
+            target = state["bindings"].get(binding_id)
+            if not isinstance(target, dict) or target.get("session_id") != session_id:
+                raise ValueError("unknown fanout destination")
+            targets.append({"binding_id": binding_id, "attempt_id": attempt_id,
+                            "origin": target.get("origin"),
+                            "conversation_key": target.get("conversation_key")})
+        if len({x["binding_id"] for x in targets}) != len(targets) or len(
+                {x["attempt_id"] for x in targets}) != len(targets):
+            raise ValueError("duplicate fanout destination or attempt")
+        record_id = targets[0]["attempt_id"]
+        if record_id in state["archived_fanouts"]:
+            raise ValueError("fanout identity already archived")
+        record = {"session_id": session_id, "source_binding_id": source_binding_id,
+                  "source_origin": source.get("origin"),
+                  "source_conversation_key": source.get("conversation_key"),
+                  "source_node_id": source_node_id, "message_id_sha256": message_hash,
+                  "text_sha256": text_digest, "destinations": targets}
+        previous = state["fanouts"].get(record_id)
+        if previous is not None:
+            if previous != record:
+                raise ValueError("fanout identity collision")
+            return
+        if len(state["fanouts"]) >= 10000:
+            raise HostError("fanout_inventory_full")
+        state["fanouts"][record_id] = record
+        self._audit(state, "fanout_reserved", session_id=session_id,
+                    attempt_id=record_id, destinations=len(targets))
+        self._save(state)
+        if self._load()["fanouts"].get(record_id) != record:
+            raise HostError("fanout_reservation_unverified")
+
+    def _fanout_complete(self, state: dict, record: dict) -> bool:
+        for target in record["destinations"]:
+            batch = state["batches"].get(target["attempt_id"])
+            if (not isinstance(batch, dict) or batch.get("state") != "confirmed"
+                    or batch.get("session_id") != record["session_id"]
+                    or batch.get("binding_id") != target["binding_id"]
+                    or batch.get("text_hash") != record["text_sha256"]):
+                return False
+            batch = copy.deepcopy(batch)
+            self._refresh_batch(state, batch)
+            if batch["state"] != "confirmed":
+                return False
+        return True
+
+    def unreviewed_fanouts(self) -> list[str]:
+        """Identify incomplete historical fan-outs, without authorizing retries."""
+        state = self._load()
+        return [record_id for record_id, record in state["fanouts"].items()
+                if record_id not in state["fanout_reviews"]
+                and not self._fanout_complete(state, record)]
+
+    @_exclusive_frozen_admin
+    @_exclusive_delivery(recovery=True)
+    def review_fanout(self, session_id: str, fanout_id: str) -> None:
+        """Record explicit owner review of a frozen fan-out, not delivery proof."""
+        check_attempt_id(fanout_id)
+        state = self._load()
+        record = state["fanouts"].get(fanout_id)
+        if not isinstance(record, dict) or record.get("session_id") != session_id:
+            raise ValueError("fanout not found")
+        if session_id not in state["stopped"]:
+            raise HostError("session_not_frozen")
+        if (any(entry.get("session_id") == session_id and
+                (entry.get("state") == "dispatched" or entry.get("receipt_pending") is True)
+                for entry in state["ledger"].values())
+                or any(batch.get("session_id") == session_id and batch.get("state") == "active"
+                       for batch in state["batches"].values())):
+            raise HostError("recovery_required")
+        if fanout_id in state["fanout_reviews"]:
+            return
+        state["fanout_reviews"][fanout_id] = {"session_id": session_id, "owner_reviewed": True}
+        self._audit(state, "fanout_owner_reviewed", session_id=session_id,
+                    attempt_id=fanout_id)
+        self._save(state)
+        if self._load()["fanout_reviews"].get(fanout_id) != {
+                "session_id": session_id, "owner_reviewed": True}:
+            raise HostError("review_write_unverified")
+
+    @_exclusive_frozen_admin
+    @_exclusive_delivery(recovery=True)
+    def archive_fanout(self, session_id: str, fanout_id: str) -> None:
+        """Atomically archive one frozen, explicitly reviewed fan-out.
+
+        Archive history remains in the owner-private SQLite database. A
+        monotonic tombstone prevents stale snapshots from resurrecting it.
+        Delivery ledgers and batches are never removed or weakened.
+        """
+        check_attempt_id(fanout_id)
+        archive = getattr(self._storage, "archive_fanout", None)
+        transaction = getattr(self._storage, "transaction", None)
+        if not callable(archive) or not callable(transaction):
+            raise HostError("durable_archive_unavailable")
+        with self._state_lock, transaction():
+            state = self._load()
+            record = state["fanouts"].get(fanout_id)
+            if not isinstance(record, dict) or record.get("session_id") != session_id:
+                raise ValueError("fanout not found")
+            if session_id not in state["stopped"]:
+                raise HostError("session_not_frozen")
+            if (any(entry.get("session_id") == session_id and
+                    (entry.get("state") == "dispatched" or entry.get("receipt_pending") is True)
+                    for entry in state["ledger"].values())
+                    or any(batch.get("session_id") == session_id and batch.get("state") == "active"
+                           for batch in state["batches"].values())):
+                raise HostError("recovery_required")
+            reviewed = state["fanout_reviews"].get(fanout_id)
+            complete = self._fanout_complete(state, record)
+            # Even currently confirmed receipts can be revised by later
+            # evidence. Require a deliberate owner review before moving a
+            # record outside the active, rechecked inventory.
+            if reviewed is None:
+                raise HostError("owner_review_required")
+            payload = {"record": record, "review": reviewed,
+                       "all_confirmed_at_archive": complete}
+            archive(fanout_id, session_id, payload)
+            state["archived_fanouts"][fanout_id] = {"session_id": session_id}
+            del state["fanouts"][fanout_id]
+            state["fanout_reviews"].pop(fanout_id, None)
+            self._audit(state, "fanout_archived", session_id=session_id, attempt_id=fanout_id)
+            self._storage.set("state", dict(state))
+
+    def recovery_inventory(self, session_id: str | None = None, *,
+                           fanout_offset: int = 0, batch_offset: int = 0,
+                           fanout_id: str | None = None,
+                           destination_offset: int = 0, limit: int = 20,
+                           archived: bool = False) -> dict:
+        """Return a bounded content-free snapshot without page access.
+
+        Independent offsets page the fan-out and batch lists; destination
+        paging requires selecting one fan-out. Counts and offsets are snapshot
+        hints, not stable cursors across concurrent changes.
+        """
+        if session_id is not None and (type(session_id) is not str or not session_id):
+            raise ValueError("invalid session_id")
+        if fanout_id is not None:
+            check_attempt_id(fanout_id)
+        if (any(type(value) is not int or value < 0 for value in
+                (fanout_offset, batch_offset, destination_offset))
+                or type(limit) is not int or not 1 <= limit <= 20
+                or type(archived) is not bool
+                or (destination_offset and fanout_id is None)):
+            raise ValueError("invalid recovery pagination")
+        state = self._load()
+        archived_reviews = {}
+        if archived:
+            list_archive = getattr(self._storage, "archived_fanouts", None)
+            if not callable(list_archive):
+                raise HostError("durable_archive_unavailable")
+            archive_rows, fanouts_total = list_archive(session_id, fanout_id, fanout_offset, limit)
+            fanout_entries = []
+            for key, payload in archive_rows:
+                fanout_entries.append((key, payload["record"]))
+                archived_reviews[key] = payload.get("review") is not None
+        else:
+            all_fanouts = [(key, value) for key, value in state["fanouts"].items()
+                           if (session_id is None or value.get("session_id") == session_id)
+                           and (fanout_id is None or key == fanout_id)]
+            fanouts_total = len(all_fanouts)
+            fanout_entries = all_fanouts[fanout_offset:fanout_offset + limit]
+        batch_entries = [(key, value) for key, value in state["batches"].items()
+                         if session_id is None or value.get("session_id") == session_id]
+        result = []
+        for record_id, record in fanout_entries:
+            source = state["bindings"].get(record["source_binding_id"], {})
+            row = {"fanout_id": record_id, "session_id": record["session_id"],
+                   "source_binding_id": record["source_binding_id"],
+                   "source_origin": record.get("source_origin", source.get("origin")),
+                   "source_conversation_key": record.get("source_conversation_key", source.get("conversation_key")),
+                   "source_node_id": record["source_node_id"],
+                   "message_id_sha256": record["message_id_sha256"],
+                   "text_sha256": record["text_sha256"],
+                   "owner_reviewed": (archived_reviews.get(record_id, False) if archived
+                                      else record_id in state["fanout_reviews"]),
+                   "archived": archived,
+                   "all_confirmed": self._fanout_complete(state, record),
+                   "destinations": [], "destinations_total": len(record["destinations"]),
+                   "destinations_offset": destination_offset,
+                   "destinations_next_offset": (
+                       destination_offset + limit if destination_offset + limit < len(record["destinations"])
+                       else None)}
+            for target in record["destinations"][destination_offset:destination_offset + limit]:
+                attempt_id = target["attempt_id"]
+                batch = copy.deepcopy(state["batches"].get(attempt_id))
+                if batch is None:
+                    status, confirmed, total = "not_recorded", 0, None
+                elif (batch.get("session_id") != record["session_id"]
+                      or batch.get("binding_id") != target["binding_id"]
+                      or batch.get("text_hash") != record["text_sha256"]):
+                    status, confirmed, total = "identity_mismatch", 0, None
+                else:
+                    # Never promote an uncertain/stopped batch merely
+                    # because some part receipts are confirmed.
+                    if batch["state"] == "confirmed":
+                        self._refresh_batch(state, batch)
+                    status = batch["state"]
+                    confirmed, total = batch["parts_confirmed"], batch["parts_total"]
+                dest = state["bindings"].get(target["binding_id"], {})
+                row["destinations"].append({
+                    "binding_id": target["binding_id"],
+                    "origin": target.get("origin", dest.get("origin")),
+                    "conversation_key": target.get("conversation_key", dest.get("conversation_key")),
+                    "attempt_id": attempt_id, "state": status,
+                    "parts_confirmed": confirmed, "parts_total": total,
+                })
+            result.append(row)
+        batches = []
+        for attempt_id, original in batch_entries[batch_offset:batch_offset + limit]:
+            batch = copy.deepcopy(original)
+            if batch["state"] == "confirmed":
+                self._refresh_batch(state, batch)
+            dest = state["bindings"].get(batch["binding_id"], {})
+            batches.append({"attempt_id": attempt_id,
+                            "session_id": batch["session_id"],
+                            "binding_id": batch["binding_id"],
+                            "conversation_key": dest.get("conversation_key"),
+                            "state": batch["state"],
+                            "parts_confirmed": batch["parts_confirmed"],
+                            "parts_total": batch["parts_total"]})
+        return {"fanouts": result, "batches": batches, "snapshot_only": True,
+                "fanouts_total": fanouts_total, "batches_total": len(batch_entries),
+                "fanouts_next_offset": (fanout_offset + limit
+                                        if fanout_offset + limit < fanouts_total else None),
+                "batches_next_offset": (batch_offset + limit
+                                        if batch_offset + limit < len(batch_entries) else None),
+                "automatic_retry_safe": False}
 
     # -- tab management passthroughs (Browser MCP hosts) ----------------------
     #
@@ -1111,6 +1545,9 @@ class ScopedTabTransport:
             self._stop_locked(state, binding.session_id, "ambiguous_identity")
             self._save(state)
             return SendOutcome(SendState.UNCERTAIN, "ambiguous_readback", attempt_id)
+        # A worker-side Stop may have arrived during the scan or final
+        # probe, after the poll's earlier event drain.
+        self._drain_host_events(binding.session_id)
         return self._mark_confirmed(
             binding, attempt_id, nodes[0], reason=confirm_reason
         )
@@ -1121,6 +1558,7 @@ class ScopedTabTransport:
     def _part_attempt_id(attempt_id: str, index: int, total: int) -> str:
         return attempt_id if total == 1 else f"{attempt_id}-p{index}"
 
+    @_exclusive_delivery()
     def send(
         self,
         binding: TabBinding,
@@ -1262,6 +1700,18 @@ class ScopedTabTransport:
                     parts_total=batch["parts_total"],
                     parts_confirmed=batch["parts_confirmed"],
                 )
+            if batch["state"] == "active":
+                # This invocation acquired the whole-operation guard, so
+                # no live cooperating sender owns this batch. It may have
+                # been interrupted between portions: never automatically
+                # continue merely because the caller skipped recovery.
+                return SendOutcome(
+                    SendState.REFUSED,
+                    "batch_recovery_required",
+                    attempt_id,
+                    parts_total=batch["parts_total"],
+                    parts_confirmed=batch["parts_confirmed"],
+                )
         problem = self._validate(state, binding)
         if problem is not None:
             self._fail(state, binding, problem)
@@ -1273,7 +1723,11 @@ class ScopedTabTransport:
             for a in state["ledger"].values()
             if a["session_id"] == binding.session_id and a["state"] == "dispatched"
         ]
-        if inflight:
+        if inflight or any(
+            b["session_id"] == binding.session_id and b["state"] == "active"
+            and b["attempt_id"] != attempt_id
+            for b in state["batches"].values()
+        ):
             return SendOutcome(
                 SendState.REFUSED,
                 "send_in_progress",
@@ -1380,8 +1834,15 @@ class ScopedTabTransport:
                 message_node_id=last_node,
             )
         state = self._load()
-        state["batches"][attempt_id]["state"] = "confirmed"
-        state["batches"][attempt_id]["parts_confirmed"] = confirmed
+        live_batch = state["batches"][attempt_id]
+        self._refresh_batch(state, live_batch)
+        if live_batch["parts_confirmed"] != live_batch["parts_total"]:
+            live_batch["state"] = "uncertain"
+            self._stop_locked(state, binding.session_id, "receipt_state_changed")
+            self._save(state)
+            return SendOutcome(SendState.UNCERTAIN, "receipt_state_changed", attempt_id,
+                               part_index=len(portions) - 1, parts_total=len(portions),
+                               parts_confirmed=live_batch["parts_confirmed"])
         self._audit(
             state,
             "batch_confirmed",
@@ -1636,21 +2097,99 @@ class ScopedTabTransport:
         reconciled: bool = False,
         reason: str = "readback_found",
     ) -> SendOutcome:
-        state = self._load()
-        entry = state["ledger"][attempt_id]
-        entry["state"] = "confirmed"
-        entry["reason"] = reason
-        entry["node_id"] = node_id
-        self._audit(
-            state,
-            "send_confirmed",
-            session_id=binding.session_id,
-            attempt_id=attempt_id,
-            node_id=node_id,
-            reconciled=reconciled,
-        )
-        self._save(state)
-        return SendOutcome(SendState.CONFIRMED, reason, attempt_id, node_id)
+        # Serialize receipt commits with other storage writes, but never
+        # hold the stop lock across I/O: Stop must latch immediately.
+        with self._state_lock:
+            state = self._load()
+            entry = state["ledger"][attempt_id]
+            if entry["state"] == "confirmed":
+                return SendOutcome(SendState.CONFIRMED, entry["reason"],
+                                   attempt_id, entry["node_id"])
+            if binding.session_id in state["stopped"]:
+                return self._mark_uncertain(binding, attempt_id, "stopped_during_readback")
+            with self._local_stop_lock:
+                if binding.session_id in self._local_stopped:
+                    stopped = True
+                else:
+                    stopped = False
+                    self._pending_confirmations[attempt_id] = copy.deepcopy(entry)
+            if stopped:
+                return self._mark_uncertain(binding, attempt_id, "stopped_during_readback")
+            release_pending = True
+            try:
+                entry["state"] = "confirmed"
+                entry["reason"] = reason
+                entry["node_id"] = node_id
+                # Write a durable provisional marker before finalizing; a
+                # fresh transport treats an interrupted marker as uncertain.
+                entry["receipt_pending"] = True
+                self._save(state)
+                with self._local_stop_lock:
+                    stopped = binding.session_id in self._local_stopped
+                if not stopped:
+                    state = self._load(include_pending=True)
+                    state["ledger"][attempt_id].pop("receipt_pending", None)
+                    self._save(state)
+                    # Another transport may have conservatively recovered
+                    # the provisional row while we were writing. Never
+                    # return a confirmed receipt that storage does not hold.
+                    committed = self._load(include_pending=True)["ledger"].get(attempt_id, {})
+                    if (committed.get("state") != "confirmed"
+                            or committed.get("node_id") != node_id
+                            or committed.get("receipt_pending") is True):
+                        self.latch_stop(binding.session_id, "receipt_state_changed")
+                    # Stop may have latched inside the final storage write.
+                    with self._local_stop_lock:
+                        stopped = binding.session_id in self._local_stopped
+                        if not stopped:
+                            self._pending_confirmations.pop(attempt_id, None)
+                if stopped:
+                    state = self._load(include_pending=True)
+                    entry = state["ledger"][attempt_id]
+                    entry["state"] = "uncertain"
+                    entry["reason"] = "stopped_during_readback"
+                    entry["node_id"] = None
+                    entry.pop("receipt_pending", None)
+                    self._audit(state, "send_uncertain", session_id=binding.session_id,
+                                attempt_id=attempt_id, reason=entry["reason"])
+                    self._save(state)
+                    return SendOutcome(SendState.UNCERTAIN, entry["reason"], attempt_id)
+                state = self._load()
+                self._audit(state, "send_confirmed", session_id=binding.session_id,
+                            attempt_id=attempt_id, node_id=node_id, reconciled=reconciled)
+                self._save(state)
+                return SendOutcome(SendState.CONFIRMED, reason, attempt_id, node_id)
+            except Exception:
+                # A failing storage write may nevertheless have applied.
+                # Keep the in-process view uncertain and stop; without a
+                # transactional store we cannot assert a durable receipt.
+                self.latch_stop(binding.session_id, "storage_error")
+                with self._local_stop_lock:
+                    prior = self._pending_confirmations.get(attempt_id)
+                    if prior is not None:
+                        prior["state"] = "uncertain"
+                        prior["reason"] = "storage_error"
+                        prior["node_id"] = None
+                        release_pending = False
+                if prior is not None:
+                    try:
+                        state = self._load(include_pending=True)
+                        entry = state["ledger"][attempt_id]
+                        entry.update(state="uncertain", reason="storage_error", node_id=None)
+                        entry.pop("receipt_pending", None)
+                        self._audit(state, "send_uncertain", session_id=binding.session_id,
+                                    attempt_id=attempt_id, reason="storage_error")
+                        self._save(state)
+                    except Exception:
+                        # The local uncertain mask remains engaged. A
+                        # persistently failing store cannot establish a
+                        # crash-safe outcome; caller must stop the relay.
+                        pass
+                raise
+            finally:
+                if release_pending:
+                    with self._local_stop_lock:
+                        self._pending_confirmations.pop(attempt_id, None)
 
     def _mark_refused(
         self, binding: TabBinding, attempt_id: str, reason: str
@@ -1699,7 +2238,10 @@ class ScopedTabTransport:
         batch["parts_confirmed"] = confirmed
         if confirmed >= batch["parts_total"]:
             batch["state"] = "confirmed"
+        elif batch["state"] == "confirmed":
+            batch["state"] = "uncertain"
 
+    @_exclusive_delivery()
     def reconcile(self, binding: TabBinding, attempt_id: str) -> SendOutcome:
         """Read-only resolution of an UNCERTAIN attempt or batch."""
         state = self._load()
@@ -1710,6 +2252,12 @@ class ScopedTabTransport:
                     SendState.REFUSED, "attempt_unknown", attempt_id
                 )
             if batch["state"] == "confirmed":
+                self._refresh_batch(state, batch)
+                if batch["state"] != "confirmed":
+                    self._save(state)
+                    return SendOutcome(SendState.UNCERTAIN, "receipt_state_changed", attempt_id,
+                                       parts_total=batch["parts_total"],
+                                       parts_confirmed=batch["parts_confirmed"])
                 last = state["ledger"].get(batch["part_attempt_ids"][-1], {})
                 return SendOutcome(
                     SendState.CONFIRMED,
@@ -1800,15 +2348,22 @@ class ScopedTabTransport:
             return SendOutcome(SendState.STOPPED, latch, attempt_id)
         return SendOutcome(SendState.UNCERTAIN, "still_uncertain", attempt_id)
 
+    @_exclusive_delivery(recovery=True)
     def recover_inflight(self, session_id: str) -> list[str]:
-        """After a host restart: DISPATCHED-without-confirmation becomes
-        UNCERTAIN (possibly sent), including its logical batch."""
+        """Mark interrupted sends and orphaned active batches uncertain.
+
+        An active batch may have no dispatched part if the process died
+        between portions; that still requires explicit reconciliation.
+        """
         state = self._load()
         recovered = []
         for entry in state["ledger"].values():
-            if entry["session_id"] == session_id and entry["state"] == "dispatched":
+            if (entry["session_id"] == session_id and
+                    (entry["state"] == "dispatched" or entry.get("receipt_pending") is True)):
                 entry["state"] = "uncertain"
                 entry["reason"] = "host_restarted"
+                entry["node_id"] = None
+                entry.pop("receipt_pending", None)
                 recovered.append(entry["attempt_id"])
                 self._audit(
                     state,
@@ -1820,15 +2375,20 @@ class ScopedTabTransport:
         for batch in state["batches"].values():
             if batch["session_id"] != session_id or batch["state"] != "active":
                 continue
-            if any(pid in recovered for pid in batch["part_attempt_ids"]):
-                batch["state"] = "uncertain"
-                self._audit(
-                    state,
-                    "batch_uncertain",
-                    session_id=session_id,
-                    attempt_id=batch["attempt_id"],
-                    reason="host_restarted",
-                )
+            # Even without an in-flight part, a crash may have happened
+            # after reservation or between confirmed multipart portions.
+            # Coordinator judgments and progress are not durable, so do
+            # not silently resume or start an unrelated send after restart.
+            batch["state"] = "uncertain"
+            if not any(pid in recovered for pid in batch["part_attempt_ids"]):
+                recovered.append(batch["attempt_id"])
+            self._audit(
+                state,
+                "batch_uncertain",
+                session_id=session_id,
+                attempt_id=batch["attempt_id"],
+                reason="host_restarted",
+            )
         if recovered:
             self._save(state)
         return recovered
