@@ -84,3 +84,60 @@ def test_misheard_name_still_reaches_her(heard, rest):
                                   "tell Elijah, please", "Ellarians are odd"])
 def test_other_people_are_not_her(text):
     assert match_wake(text) is None
+
+
+def test_her_own_name_does_not_mute_her():
+    from assistant.listener import same_speech
+
+    assert same_speech("Elaria changed today.", "Alaria changed today.")[0]
+    assert not same_speech("Darrel changed today.", "Alaria changed today.")[0]
+
+
+@pytest.mark.parametrize("said,heard", [
+    ("The meeting is on Thursday.", "The meeting is on Tuesday."),
+    ("I moved the file.", "I removed the file."), ("I can send it.", "I can't send it."),
+    ("It's 6 AM.", "It's 6 PM."), ("Pay 50 now.", "Pay 15 now.")])
+def test_a_different_meaning_is_never_the_same_speech(said, heard):
+    from assistant.listener import same_speech
+
+    assert not same_speech(said, heard)[0]
+
+
+def test_a_live_session_that_never_opens_or_closes_costs_seconds(monkeypatch):
+    from assistant import gemini_client as gc
+
+    monkeypatch.setattr(gc, "LIVE_CONNECT_S", 0.05)
+    monkeypatch.setattr(gc, "LIVE_CLOSE_S", 0.05)
+
+    class Stuck:
+        def __init__(self, opens):
+            self.opens = opens
+
+        async def __aenter__(self):
+            if not self.opens:
+                await asyncio.sleep(60)
+            return "session"
+
+        async def __aexit__(self, *_):
+            await asyncio.sleep(60)
+
+    async def use(opens):
+        async with gc._live_session(Stuck(opens)) as session:
+            return session
+
+    assert asyncio.run(asyncio.wait_for(use(True), 2)) == "session"
+    with pytest.raises(gc.LiveStalled):
+        asyncio.run(asyncio.wait_for(use(False), 2))
+
+
+def test_her_voice_has_its_own_rate_limit(config, tmp_path):
+    from assistant import gemini_client as gc
+    from assistant.store import Store
+
+    store = Store(tmp_path / "r.db")
+    client = gc.GeminiClient(config, store)
+    assert gc.quota_family("gemini-3.8-live") == "voice-live"
+    assert gc.quota_family("gemini-3.5-transcribe-live") == "transcribe-live"
+    assert client._limiter._rpm("gemini-3.8-live") == gc.VOICE_LIVE_RPM
+    assert client._limiter._rpm("gemini-3.8-flash") <= 5
+    store.close()

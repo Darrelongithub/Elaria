@@ -100,13 +100,18 @@ def _sounds(word: str) -> str:
     return word[:1] + re.sub(r"(.)\1+", r"\1", re.sub(r"[aeiouyhw]", "", word[1:]))
 
 
+#: How a transcriber writes her name. Only ever accepted where the text says it.
+_HER_NAME = frozenset({"alaria", "ellaria", "hilaria", "hillaria", "ilaria", "illaria",
+                       "elariah", "elarya", "eliria", "aleria", "eleria", "olaria"})
+
+
 def _alike(a: str, b: str) -> bool:
     """Could these be the same sounds spelled two ways? ("Darrel" / "Darryl")
 
     Spelling likeness alone is not enough: "Thursday" and "Tuesday", or "moved"
     and "removed", look alike and mean different things.
     """
-    if a == b:
+    if a == b or (a == "elaria" and b in _HER_NAME):
         return True
     if a in _CRITICAL or b in _CRITICAL or min(len(a), len(b)) < 4:
         return False
