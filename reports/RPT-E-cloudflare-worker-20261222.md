@@ -106,6 +106,43 @@ no-`subprocess` guard (the import graph test proves the guard's intent).
   cannot complete until Z wires the root project (checked in-sandbox:
   hatchling parent-package tricks fail; see `cloudflare/pyproject.toml`).
 
+## Review follow-up (same day, PR #247)
+
+Independent review reproduced three issues; all fixed locally:
+
+1. **Sequence invariant** (`test_concurrent_duplicates_eight_threads`):
+   sequence numbers are pre-allocated per attempt before the acceptance
+   batch (envelope bytes contain the seq), so losing duplicates waste
+   numbers — gaps legitimate, reuse not. The test now asserts exactly one
+   stored envelope whose seq matches the seq in its R2 object name,
+   instead of `seq == 1`. All duplicate/no-double-send assertions kept.
+2. **R2 put-once race**: `R2SyncBackend.put_once` no longer falls back to an
+   unconditional put. It uses the supported atomic conditional create
+   `put(key, data, {"onlyIf": {"etagDoesNotMatch": "*"}})` (refused
+   precondition resolves null; verified against current R2 docs), and
+   fails closed with `R2ConditionalPutUnsupported` if the binding rejects
+   the options argument. `InMemoryR2Bucket` now evaluates real `onlyIf`
+   preconditions (etagMatches/etagDoesNotMatch/uploadedBefore/
+   uploadedAfter, incl. missing-key semantics). New tests: concurrent
+   conditional create admits exactly one winner; options-rejecting
+   binding writes nothing and never sees an unconditional put.
+3. **Losing-plan side effects**: every pre-seen statement in
+   `accept_batch` (counters, month counters, service window, kv,
+   draft appends/resets, never-list hits) is now gated
+   `INSERT ... SELECT ... WHERE NOT EXISTS seen` — closing the upsert
+   INSERT path that a `DO UPDATE ... WHERE` guard misses. Envelope and
+   reply inserts additionally require the durable seen fingerprint to
+   equal the plan's fingerprint, so a conflicting duplicate cannot write
+   even when the winner stored neither. New tests execute a winner then
+   a hostile conflicting plan (sentinel kv/counters/window/drafts/
+   envelope/reply) and an identical-fingerprint replay, asserting zero
+   loser side effects and exactly-once application respectively.
+
+Updated counts: Worker suite **38 passed**; combined selected run
+**376 passed, 1 skipped**. Still CPython doubles only: workerd/Pyodide
+FFI, real R2 conditional-put and D1 batch semantics remain unverified,
+and merge/deployment remain on hold per the review.
+
 ## Handoffs requested (combined review)
 
 1. **Z — packaging**: root `pyproject.toml` to package `src/alive`, and

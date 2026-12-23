@@ -44,6 +44,13 @@ class R2ObjectConflict(R2SyncError):
     win; the caller journals and leaves recovery to the sweep/operator."""
 
 
+class R2ConditionalPutUnsupported(R2SyncError):
+    """The bucket binding does not accept conditional-put options
+    (``onlyIf``), so put-once cannot be made atomic. Fail closed: the
+    caller defers (envelope stays unpushed in D1) instead of risking an
+    unconditional overwrite. Never fall back to a plain put here."""
+
+
 def _check_name(prefix: str, name: str) -> None:
     if prefix.strip("/") != prefix or "/" in prefix or not prefix:
         raise R2SyncError(f"bad prefix {prefix!r}")
@@ -130,12 +137,18 @@ class R2SyncBackend:
             if existing == data:
                 return
             raise R2ObjectConflict(f"R2 object {key} exists with different bytes")
-        put_result = None
+        # Atomic create-if-absent via the supported R2 conditional put:
+        # `onlyIf: {etagDoesNotMatch: "*"}` stores only when no object
+        # exists at the key (competing writers are serialized by R2; a
+        # refused precondition resolves null). There is NO unconditional
+        # fallback: if the binding rejects the options argument we fail
+        # closed rather than risk overwriting another writer's object.
         try:
-            put_result = await _maybe_await(
-                self._bucket.put(key, data, {"onlyIfNew": True}))
-        except TypeError:
-            put_result = await _maybe_await(self._bucket.put(key, data))
+            put_result = await _maybe_await(self._bucket.put(
+                key, data, {"onlyIf": {"etagDoesNotMatch": "*"}}))
+        except TypeError as exc:
+            raise R2ConditionalPutUnsupported(
+                f"R2 binding rejects conditional put for {key}: {exc}") from exc
         if put_result is None:
             # Conditional put refused: the object now exists — accept only
             # on exact byte equality.
@@ -196,10 +209,27 @@ class R2SyncBackend:
 # -- test/dev double ------------------------------------------------------------
 
 
+def _etag_of(data: bytes) -> str:
+    import hashlib
+    return hashlib.md5(data).hexdigest()  # R2 single-part etag is the MD5
+
+
+def _epoch_of(value) -> float:
+    from datetime import date, datetime, timezone
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day,
+                        tzinfo=timezone.utc).timestamp()
+    return float(value)
+
+
 class _InMemoryR2Object:
-    def __init__(self, key: str, data: bytes):
+    def __init__(self, key: str, data: bytes, uploaded: float = 0.0):
         self.key = key
         self.size = len(data)
+        self.etag = _etag_of(data)
+        self.uploaded = uploaded
         self._data = data
 
     async def arrayBuffer(self):
@@ -217,31 +247,69 @@ class InMemoryR2Bucket:
 
     def __init__(self, data: dict[str, bytes] | None = None):
         self.data: dict[str, bytes] = data if data is not None else {}
+        self._uploaded: dict[str, float] = {}
         self.fail_puts = 0
         self.fail_after_write_puts = 0
+
+    def _object(self, key: str):
+        return _InMemoryR2Object(key, self.data[key], self._uploaded.get(key, 0.0))
+
+    def _condition_ok(self, key: str, options) -> bool:
+        """Evaluate an R2 ``onlyIf`` precondition (real R2 semantics):
+        a failed precondition makes put() resolve null and store nothing.
+        On a missing key: etagMatches/uploadedAfter fail,
+        etagDoesNotMatch/uploadedBefore pass."""
+        if not isinstance(options, dict):
+            return True
+        only_if = options.get("onlyIf")
+        if only_if is None and options.get("onlyIfNew"):
+            only_if = {"etagDoesNotMatch": "*"}  # legacy test-double spelling
+        if not isinstance(only_if, dict):
+            return True
+        exists = key in self.data
+        etag = _etag_of(self.data[key]) if exists else None
+        uploaded = self._uploaded.get(key, 0.0)
+        for field, wanted in only_if.items():
+            if field == "etagMatches":
+                if not exists:
+                    return False
+                if wanted != "*" and str(wanted).strip('"') != etag:
+                    return False
+            elif field == "etagDoesNotMatch":
+                if exists and (wanted == "*" or str(wanted).strip('"') == etag):
+                    return False
+            elif field == "uploadedBefore":
+                if exists and not uploaded < _epoch_of(wanted):
+                    return False
+            elif field == "uploadedAfter":
+                if not exists or not uploaded > _epoch_of(wanted):
+                    return False
+        return True
 
     async def head(self, key: str):
         if key not in self.data:
             return None
-        return _InMemoryR2Object(key, self.data[key])
+        return self._object(key)
 
     async def get(self, key: str, options=None):
         if key not in self.data:
             return None
-        return _InMemoryR2Object(key, self.data[key])
+        return self._object(key)
 
     async def put(self, key: str, value, options=None):
         if self.fail_puts > 0:
             self.fail_puts -= 1
             raise OSError("injected R2 put failure (before write)")
-        if isinstance(options, dict) and options.get("onlyIfNew") and key in self.data:
+        if not self._condition_ok(key, options):
             return None
+        import time
         data = value if isinstance(value, bytes) else bytes(value)
         self.data[key] = data
+        self._uploaded[key] = time.time()
         if self.fail_after_write_puts > 0:
             self.fail_after_write_puts -= 1
             raise OSError("injected R2 put failure (after write)")
-        return _InMemoryR2Object(key, data)
+        return self._object(key)
 
     async def list(self, options=None):
         prefix = ""
@@ -266,5 +334,7 @@ class InMemoryR2Bucket:
         if isinstance(key, (list, tuple)):
             for k in key:
                 self.data.pop(k, None)
+                self._uploaded.pop(k, None)
         else:
             self.data.pop(key, None)
+            self._uploaded.pop(key, None)

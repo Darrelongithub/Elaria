@@ -34,8 +34,13 @@ import pytest
 
 from alive import envelope as envelope_mod
 from alive.cf_outbox import flush as cf_flush
-from alive.cf_r2 import InMemoryR2Bucket, R2SyncBackend
-from alive.cf_store import CFStore, SCHEMA_SQL
+from alive.cf_r2 import (
+    InMemoryR2Bucket,
+    R2ConditionalPutUnsupported,
+    R2ObjectConflict,
+    R2SyncBackend,
+)
+from alive.cf_store import CFStore, SCHEMA_SQL, AcceptancePlan
 from alive.cf_transport import CFWhatsAppTransport
 from alive.cf_worker import (
     CFDeps,
@@ -508,7 +513,9 @@ class _DirBucket:
         return _obj(key, self.data[key]) if key in self.data else None
 
     async def put(self, key, value, options=None):
-        if isinstance(options, dict) and options.get("onlyIfNew") and key in self.data:
+        only_if = options.get("onlyIf") if isinstance(options, dict) else None
+        if isinstance(only_if, dict) and only_if.get("etagDoesNotMatch") == "*" and key in self.data:
+            return None
             return None
         self.data[key] = bytes(value)
         self._persist()
@@ -584,7 +591,9 @@ class DirBucket:
     async def head(self, key): return _obj(key, self.data[key]) if key in self.data else None
     async def get(self, key, options=None): return _obj(key, self.data[key]) if key in self.data else None
     async def put(self, key, value, options=None):
-        if isinstance(options, dict) and options.get("onlyIfNew") and key in self.data:
+        only_if = options.get("onlyIf") if isinstance(options, dict) else None
+        if isinstance(only_if, dict) and only_if.get("etagDoesNotMatch") == "*" and key in self.data:
+            return None
             return None
         self.data[key] = bytes(value)
         dest = self.root / key
@@ -668,7 +677,15 @@ def test_concurrent_duplicates_eight_threads(tmp_path):
     env = make_deps(tmp_path, db_path=db_path, bucket=bucket, http=http)
     assert env.db.scalar("SELECT COUNT(*) FROM seen") == 1
     assert env.db.scalar("SELECT COUNT(*) FROM outbox WHERE state='sent'") == 1
-    assert env.db.scalar("SELECT seq FROM inbox_envelopes") == 1
+    # Sequence numbers are pre-allocated per attempt before the acceptance
+    # batch (envelope bytes contain the seq), so losing duplicates waste
+    # numbers: gaps are legitimate, reuse is not. The invariant is exactly
+    # one stored envelope whose seq matches the one in its R2 object name.
+    stored_seq = env.db.scalar("SELECT seq FROM inbox_envelopes")
+    assert stored_seq is not None and int(stored_seq) >= 1
+    (object_key,) = [k for k in bucket.data if k.startswith("inbox/")]
+    name_seq = int(object_key.split("/", 1)[1].split("_")[1])
+    assert name_seq == int(stored_seq)
 
 
 def test_concurrent_distinct_messages_unique_seqs(tmp_path):
@@ -697,6 +714,137 @@ def test_concurrent_distinct_messages_unique_seqs(tmp_path):
     env = make_deps(tmp_path, db_path=db_path, bucket=bucket, http=http)
     seqs = [r["seq"] for r in env.db.rows("SELECT seq FROM inbox_envelopes ORDER BY seq")]
     assert len(set(seqs)) == 6  # pre-allocated sequences never reused
+
+
+# --- review regressions: conditional R2 put + losing-plan side effects -----------------
+
+
+def test_put_once_concurrent_conditional_create_single_winner():
+    """Two concurrent put_once calls with different bytes under one key:
+    the atomic `onlyIf: {etagDoesNotMatch: "*"}` create admits exactly one;
+    the loser gets a conflict and the stored bytes are the winner's."""
+    bucket = InMemoryR2Bucket()
+    backend = R2SyncBackend(bucket)
+
+    async def race():
+        return await asyncio.gather(
+            backend.put_once("inbox", "x.json", b"one"),
+            backend.put_once("inbox", "x.json", b"two"),
+            return_exceptions=True)
+
+    results = run(race())
+    assert sum(r is None for r in results) == 1
+    assert sum(isinstance(r, R2ObjectConflict) for r in results) == 1
+    winner = b"one" if results[0] is None else b"two"
+    assert bucket.data["inbox/x.json"] == winner
+    # idempotent replay of the winner's bytes still succeeds
+    run(backend.put_once("inbox", "x.json", winner))
+
+
+def test_put_once_fails_closed_when_binding_rejects_options():
+    """A binding that rejects the options argument (TypeError) must fail
+    closed — never fall back to an unconditional put that could overwrite
+    a competing writer."""
+
+    class OptionsRejectingBucket:
+        def __init__(self):
+            self.data = {}
+            self.put_calls = []
+
+        async def head(self, key):
+            return None
+
+        async def get(self, key, options=None):
+            return None
+
+        async def put(self, key, value, options=None):
+            self.put_calls.append(options)
+            if options is not None:
+                raise TypeError("put: options unsupported")
+            self.data[key] = bytes(value)
+            return object()
+
+    bucket = OptionsRejectingBucket()
+    backend = R2SyncBackend(bucket)
+    with pytest.raises(R2ConditionalPutUnsupported):
+        run(backend.put_once("inbox", "x.json", b"payload"))
+    assert bucket.data == {}  # nothing written
+    assert bucket.put_calls == [{"onlyIf": {"etagDoesNotMatch": "*"}}]
+
+
+def _acceptance_plan(mid, fingerprint, *, hostile=False):
+    """A plan touching every side-effect table. The hostile twin carries
+    sentinel values that must never become durable."""
+    marker = "HOSTILE" if hostile else "winner"
+    return AcceptancePlan(
+        message_id=mid,
+        fingerprint=fingerprint,
+        now_iso=NOW.isoformat(),
+        counter_increments=[("2026-12-22", "T0", "envelopes", 7 if hostile else 1)],
+        month_increments=[("2026-12", "service_replies", 3 if hostile else 1)],
+        window=(f"hash-{marker}", f"stamp-{marker}", 9999 if hostile else 100),
+        kv_writes=[("clock_suspect", marker), ("stranger_state", marker)],
+        draft_appends=[(f"hash-{marker}", mid, 1, "2026-12-22T12:00:00Z")],
+        draft_resets=[(f"hash-{marker}", mid, "2026-12-22T12:00:00Z")],
+        never_hits=[(f"hash-{marker}", "wipe", "2026-12-22T12:00:00Z", mid)],
+        envelope=(f"{marker}.json", "AAA=", "instruction", 42 if hostile else 1),
+        reply=(OWNER, f"reply-{marker}"),
+        reply_requires_envelope=True,
+    )
+
+
+def test_losing_conflicting_plan_applies_no_side_effects(tmp_path):
+    """Review regression: a second AcceptancePlan for the same message id
+    with a different fingerprint (both requests passed the initial seen
+    lookup) must commit NOTHING — kv, counters, windows, drafts, never
+    hits, envelope and reply all stay the winner's."""
+    env = make_deps(tmp_path)
+    store = env.deps.store
+    first = run(store.accept_batch(_acceptance_plan("wamid.race", "fp-winner")))
+    assert first.created and first.envelope_created and first.reply_created
+
+    second = run(store.accept_batch(
+        _acceptance_plan("wamid.race", "fp-hostile", hostile=True)))
+    assert not second.created and not second.envelope_created
+    assert not second.reply_created
+    assert second.fingerprint == "fp-winner"
+
+    def scalar(sql, params=()):
+        return env.db.scalar(sql, params)
+
+    assert scalar("SELECT value FROM kv WHERE key='clock_suspect'") == "winner"
+    assert scalar("SELECT value FROM kv WHERE key='stranger_state'") == "winner"
+    assert scalar("SELECT n FROM counters WHERE key='envelopes'") == 1
+    assert scalar("SELECT n FROM month_counters WHERE key='service_replies'") == 1
+    assert scalar("SELECT epoch FROM service_windows WHERE sender_hash='hash-winner'") == 100
+    assert scalar("SELECT COUNT(*) FROM service_windows WHERE sender_hash='hash-HOSTILE'") == 0
+    assert scalar("SELECT COUNT(*) FROM drafts_ledger") == 1
+    assert scalar("SELECT COUNT(*) FROM drafts_ledger WHERE sender_hash='hash-HOSTILE'") == 0
+    assert scalar("SELECT COUNT(*) FROM draft_resets WHERE sender_hash='hash-HOSTILE'") == 0
+    assert scalar("SELECT COUNT(*) FROM never_list_hits WHERE sender_hash='hash-HOSTILE'") == 0
+    assert scalar("SELECT COUNT(*) FROM inbox_envelopes") == 1
+    assert scalar("SELECT name FROM inbox_envelopes") == "winner.json"
+    assert scalar("SELECT COUNT(*) FROM outbox") == 1
+    assert scalar("SELECT body FROM outbox") == "reply-winner"
+    assert scalar("SELECT fingerprint FROM seen WHERE id='wamid.race'") == "fp-winner"
+
+
+def test_duplicate_identical_plan_applies_effects_once(tmp_path):
+    """Same fingerprint replay: created=False, and the winner's counters,
+    kv, window, envelope and reply are not applied a second time."""
+    env = make_deps(tmp_path)
+    store = env.deps.store
+    plan = _acceptance_plan("wamid.dupe", "fp-same")
+    first = run(store.accept_batch(plan))
+    assert first.created
+    replay = run(store.accept_batch(plan))
+    assert not replay.created and replay.fingerprint == "fp-same"
+    assert not replay.envelope_created and not replay.reply_created
+    assert env.db.scalar("SELECT n FROM counters WHERE key='envelopes'") == 1
+    assert env.db.scalar("SELECT n FROM month_counters WHERE key='service_replies'") == 1
+    assert env.db.scalar("SELECT COUNT(*) FROM inbox_envelopes") == 1
+    assert env.db.scalar("SELECT COUNT(*) FROM outbox") == 1
+    assert env.db.scalar("SELECT COUNT(*) FROM drafts_ledger") == 1
 
 
 # --- caps & spending -------------------------------------------------------------------

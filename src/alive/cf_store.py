@@ -383,58 +383,79 @@ class CFStore:
             labels.append(label)
             statements.append(self._stmt(sql, *params))
 
+        # Every pre-seen statement is gated on the seen row NOT existing yet.
+        # The winner's batch inserts seen only at the end of this sequence,
+        # so its own statements run ungated; a losing duplicate plan (whose
+        # seen row is already durable) applies NO side effects at all — not
+        # even via the INSERT path of an upsert, which a bare
+        # `ON CONFLICT ... DO UPDATE ... WHERE` guard would let through.
+        # INSERT ... SELECT ... WHERE NOT EXISTS seen closes both paths.
         for day, tier, key, amount in plan.counter_increments:
             add("counter",
-                "INSERT INTO counters(day, tier, key, n) VALUES(?,?,?,?) "
-                "ON CONFLICT(day, tier, key) DO UPDATE SET n=n+excluded.n "
-                "WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?)",
+                "INSERT INTO counters(day, tier, key, n) "
+                "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?) "
+                "ON CONFLICT(day, tier, key) DO UPDATE SET n=n+excluded.n",
                 day, tier, key, int(amount), mid)
         for month, key, amount in plan.month_increments:
             add("month_counter",
-                "INSERT INTO month_counters(month, key, n) VALUES(?,?,?) "
-                "ON CONFLICT(month, key) DO UPDATE SET n=n+excluded.n "
-                "WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?)",
+                "INSERT INTO month_counters(month, key, n) "
+                "SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?) "
+                "ON CONFLICT(month, key) DO UPDATE SET n=n+excluded.n",
                 month, key, int(amount), mid)
         if plan.window is not None:
             sender_hash, stamp, epoch = plan.window
             add("window",
                 "INSERT INTO service_windows(sender_hash, last_inbound_at, epoch) "
-                "VALUES(?,?,?) ON CONFLICT(sender_hash) DO UPDATE SET "
+                "SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?) "
+                "ON CONFLICT(sender_hash) DO UPDATE SET "
                 "last_inbound_at=excluded.last_inbound_at, epoch=excluded.epoch "
                 "WHERE excluded.epoch > service_windows.epoch",
-                sender_hash, stamp, int(epoch))
+                sender_hash, stamp, int(epoch), mid)
         seen_kv: dict[str, str] = {}
         for key, value in plan.kv_writes:
             seen_kv[key] = value  # last write wins, one statement per key
         for key, value in seen_kv.items():
             add("kv",
-                "INSERT INTO kv(key, value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
+                "INSERT INTO kv(key, value) "
+                "SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                key, value, mid)
         for sender_hash, msg_id, turn, created in plan.draft_appends:
             add("draft_append",
                 "INSERT OR IGNORE INTO drafts_ledger(sender_hash, message_id, turn, "
-                "created_at) VALUES(?,?,?,?)", sender_hash, msg_id, turn, created)
+                "created_at) SELECT ?,?,?,? "
+                "WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?)",
+                sender_hash, msg_id, turn, created, mid)
         for sender_hash, msg_id, created in plan.draft_resets:
             add("draft_reset",
                 "INSERT OR IGNORE INTO draft_resets(sender_hash, message_id, "
-                "created_at) VALUES(?,?,?)", sender_hash, msg_id, created)
+                "created_at) SELECT ?,?,? "
+                "WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?)",
+                sender_hash, msg_id, created, mid)
         for sender_hash, category, hit_at, msg_id in plan.never_hits:
             add("never_hit",
                 "INSERT OR IGNORE INTO never_list_hits(sender_hash, category, "
-                "hit_at, message_id) VALUES(?,?,?,?)",
-                sender_hash, category, hit_at, msg_id)
+                "hit_at, message_id) SELECT ?,?,?,? "
+                "WHERE NOT EXISTS (SELECT 1 FROM seen WHERE id=?)",
+                sender_hash, category, hit_at, msg_id, mid)
         add("seen",
             "INSERT INTO seen(id, fingerprint, seen_at) VALUES(?,?,?) "
             "ON CONFLICT(id) DO NOTHING", mid, plan.fingerprint, plan.now_iso)
         if plan.envelope is not None:
             name, encoded, kind, seq = plan.envelope
             gate_sql, gate_params = plan.envelope_gate
+            # Post-seen row: guarded on THIS plan having won acceptance —
+            # the durable seen fingerprint must be this plan's fingerprint.
+            # A conflicting duplicate (different fingerprint) can therefore
+            # never write an envelope even if the winner stored none.
             add("envelope",
                 "INSERT INTO inbox_envelopes(message_id, name, envelope_b64, kind, "
                 "seq, accepted_at) SELECT ?,?,?,?,?,? "
                 "WHERE NOT EXISTS (SELECT 1 FROM inbox_envelopes WHERE message_id=?) "
+                "AND EXISTS (SELECT 1 FROM seen WHERE id=? AND fingerprint=?) "
                 f"AND ({gate_sql})",
-                mid, name, encoded, kind, int(seq), plan.now_iso, mid, *gate_params)
+                mid, name, encoded, kind, int(seq), plan.now_iso, mid, mid,
+                plan.fingerprint, *gate_params)
         if plan.reply is not None:
             recipient, body = plan.reply
             gate = ("EXISTS (SELECT 1 FROM inbox_envelopes WHERE message_id=?)" if plan.reply_requires_envelope
@@ -443,8 +464,10 @@ class CFStore:
                 "INSERT INTO outbox(message_id, recipient, body, state, attempts, "
                 "fence, lease_until, next_attempt_at, updated_at) "
                 f"SELECT ?,?,?,'pending',0,0,0,?,? WHERE {gate} "
-                "AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=?)",
-                mid, recipient, body, plan.now_iso, plan.now_iso, mid, mid)
+                "AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=?) "
+                "AND EXISTS (SELECT 1 FROM seen WHERE id=? AND fingerprint=?)",
+                mid, recipient, body, plan.now_iso, plan.now_iso, mid, mid,
+                mid, plan.fingerprint)
         if plan.reply_fallback is not None:
             recipient, body = plan.reply_fallback
             add("reply_fallback",
@@ -452,8 +475,10 @@ class CFStore:
                 "fence, lease_until, next_attempt_at, updated_at) "
                 "SELECT ?,?,?,'pending',0,0,0,?,? "
                 "WHERE NOT EXISTS (SELECT 1 FROM inbox_envelopes WHERE message_id=?) "
-                "AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=?)",
-                mid, recipient, body, plan.now_iso, plan.now_iso, mid, mid)
+                "AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=?) "
+                "AND EXISTS (SELECT 1 FROM seen WHERE id=? AND fingerprint=?)",
+                mid, recipient, body, plan.now_iso, plan.now_iso, mid, mid,
+                mid, plan.fingerprint)
         add("select",
             "SELECT s.fingerprint AS fingerprint, e.name AS envelope_name, "
             "e.pushed_at AS pushed_at, o.state AS outbox_state FROM seen s "
