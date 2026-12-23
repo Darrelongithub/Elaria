@@ -10,6 +10,7 @@ from test_o_orchestrator import Clock, FakeScopedTransport, z_world
 
 from assistant.hands.core import (
     ConversationTarget,
+    JudgmentContext,
     JudgmentDecision,
     OwnerDecisionRule,
     OwnerInstructions,
@@ -70,12 +71,12 @@ class DeferredJudge:
         return True
 
 
-def world(engine, *, targets=(A, B), routes=None, extra=(), **limits):
+def world(engine, *, targets=(A, B), routes=None, extra=(), ttl_seconds=600, **limits):
     clock = Clock()
     transport = FakeScopedTransport(clock)
     for target in targets + extra:
         transport.add_page(target.tab_id, target.conversation_key)
-    policy = RelayPolicy(ttl_seconds=600, default_action="hold", max_messages=500,
+    policy = RelayPolicy(ttl_seconds=ttl_seconds, default_action="hold", max_messages=500,
                          max_per_minute=120, owner_instructions=OwnerInstructions("deferred", "relay"),
                          judgment_engine=engine, allow_continuations=True,
                          continuation_protocol_id="receiver-v1", **limits)
@@ -107,6 +108,7 @@ def test_deferred_keeps_cursor_context_exact_text_and_sends_once():
     second = app.poll_once()
     assert second.status == "processed" and second.processed >= 1
     assert app.core.count == 1  # retry and destination echoes are not new assistant turns
+    assert sum(record["event"] == "observed" for record in app.core.records) == 1
     assert app.cursors[0] == row["node_id"]
     assert len(judge.contexts) == 2 and judge.contexts[0] is judge.contexts[1]
     assert judge.contexts[0].text == TEXT
@@ -237,24 +239,50 @@ def test_streaming_never_reaches_judge_and_resumes_only_completed_exact_row():
     assert len(judge.contexts) == 2
 
 
-def test_completed_edit_restarts_judge_progress_but_keeps_one_message_budget():
-    judge = DeferredJudge(deferrals=1, routes=(("conv-a", "conv-b"), ("conv-b", "conv-a")))
+@pytest.mark.parametrize("change,expected", [
+    ({"text": TEXT + "edited"}, "deferred_source_changed"),
+    ({"text": ""}, "deferred_source_changed"),
+    ({"message_id": "replacement-message"}, "deferred_source_changed"),
+    ({"node_id": 99}, "deferred_source_changed"),
+    ({"speaker": "owner"}, "deferred_identity_changed"),
+    ({"relay_echo": True}, "deferred_identity_changed"),
+    ({"state": "unknown"}, "deferred_identity_changed"),
+    ({"state": "streaming"}, "deferred_identity_changed"),
+    ({"message_id": "replacement-message", "text": "streaming replacement",
+      "complete": False, "completion_state": "streaming", "state": "streaming"},
+     "deferred_source_changed"),
+])
+def test_changed_deferred_source_row_fails_closed_without_reobserving(change, expected):
+    judge = DeferredJudge(deferrals=10, routes=(("conv-a", "conv-b"), ("conv-b", "conv-a")))
     _, transport, app = world(judge)
     register(transport, app)
     row = transport.append(11, role="assistant", text=TEXT)
-    assert app.poll_once().status == "paused"
-    old = next(iter(app.core.proposals.values()))
-    revised = TEXT + "edited"
-    row["text"] = revised
+    original_id = row["message_id"]
     assert app.poll_once().status == "paused" and app.active
-    assert len(judge.contexts) == 2
-    assert judge.contexts[1].text == revised
-    assert judge.contexts[1].text_sha256 != judge.contexts[0].text_sha256
-    assert app.core.count == 1 and len(app.core.proposals) == 1
-    assert old.proposal_id not in app.core.proposals
-    assert app.poll_once().status == "processed"
-    assert "".join(item[3] for item in transport.sent_portions) == revised
-    assert len(judge.contexts) == 3
+    proposal = next(iter(app.core.proposals.values()))
+    row.update(change)
+    tick = app.poll_once()
+    assert (tick.status, tick.detail) == ("paused", "judge_deferred") and not app.active
+    assert app.status()["reason"] == expected
+    assert app.cursors[0] == 0 and app.core.count == 1
+    assert len(judge.contexts) == 1 and not transport.sent_portions
+    assert app.core.proposals == {proposal.proposal_id: proposal}
+    assert app.core.seen_messages[(proposal.source.session_nonce, original_id)] == (
+        hashlib.sha256(TEXT.encode()).hexdigest(), "assistant", False)
+    assert app.poll_once().status == "stopped" and len(judge.contexts) == 1
+
+
+def test_completed_edit_after_temporary_streaming_is_terminal():
+    judge = DeferredJudge(deferrals=10, routes=(("conv-a", "conv-b"),))
+    _, transport, app = world(judge)
+    row = transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().status == "paused" and app.active
+    row.update(text="temporary render", complete=False, completion_state="streaming", state="streaming")
+    assert app.poll_once().status == "waiting" and app.active
+    row.update(text=TEXT + "edited", complete=True, completion_state="complete", state="ready")
+    assert app.poll_once().detail == "judge_deferred" and not app.active
+    assert app.status()["reason"] == "deferred_source_changed"
+    assert app.core.count == 1 and len(judge.contexts) == 1 and not transport.sent_portions
 
 
 def test_distinct_message_ids_with_identical_text_are_not_deduplicated():
@@ -285,6 +313,28 @@ def test_independent_conversations_and_new_tab_continue_while_one_is_deferred():
     assert "".join(item[3] for item in transport.sent_portions[2:]) == TEXT
 
 
+def test_two_deferred_sources_do_not_block_a_concurrent_independent_route():
+    routes = (("conv-a", "conv-b"), ("conv-b", "conv-c"), ("conv-c", "conv-a"))
+    judge = DeferredJudge(deferrals=2, routes=routes, defer_sources={"conv-a", "conv-b"})
+    _, transport, app = world(judge, targets=(A, B, C), routes=routes)
+    transport.append(11, role="assistant", text="A waits")
+    transport.append(22, role="assistant", text="B waits")
+    transport.append(33, role="assistant", text="C sends independently")
+    assert app.poll_once().status == "paused" and app.active
+    assert app.status()["deferred_message_count"] == 2
+    assert [item[3] for item in transport.sent_portions] == ["C sends independently"]
+    assert app.poll_once().status == "paused" and app.active
+    assert app.status()["deferred_message_count"] == 2
+    assert app.poll_once().status == "processed"
+    assert app.status()["deferred_message_count"] == 0
+    assert [item[3] for item in transport.sent_portions] == [
+        "C sends independently", "A waits", "B waits"]
+    assert app.core.count == 3
+    assert [context.source_conversation_key for context in judge.contexts].count("conv-a") == 3
+    assert [context.source_conversation_key for context in judge.contexts].count("conv-b") == 3
+    assert [context.source_conversation_key for context in judge.contexts].count("conv-c") == 1
+
+
 def test_stop_while_deferred_is_permanent_and_never_sends():
     judge = DeferredJudge(deferrals=20, routes=(("conv-a", "conv-b"),))
     _, transport, app = world(judge)
@@ -294,6 +344,40 @@ def test_stop_while_deferred_is_permanent_and_never_sends():
     assert app.poll_once().status == "stopped"
     assert app.status()["deferred_message_count"] == 0
     assert len(judge.contexts) == 1 and transport.sent_portions == []
+
+
+@pytest.mark.parametrize("stop_kind,expected", [
+    ("owner", "owner_stop"), ("transport", "transport_not_armed"),
+])
+def test_stop_during_deferred_backoff_never_rejudges_or_sends(stop_kind, expected):
+    judge = DeferredJudge(deferrals=20, routes=(("conv-a", "conv-b"),))
+    clock, transport, app = world(judge)
+    transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().status == "paused" and app.active
+    clock.advance(5)
+    if stop_kind == "owner":
+        app.stop("owner_stop")
+    else:
+        transport.stop(app.session_id, "owner_stop")
+    tick = app.poll_once()
+    assert tick.status == ("stopped" if stop_kind == "owner" else "paused")
+    assert not app.active and app.status()["reason"] == expected
+    assert app.status()["deferred_message_count"] == 0
+    assert len(judge.contexts) == 1 and not transport.sent_portions
+
+
+def test_session_expiry_during_deferred_backoff_never_rejudges_or_sends():
+    judge = DeferredJudge(deferrals=20, routes=(("conv-a", "conv-b"),))
+    clock, transport, app = world(judge, ttl_seconds=20, deferred_timeout_seconds=100)
+    transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().status == "paused" and app.active
+    clock.advance(19)
+    assert app.active and len(judge.contexts) == 1
+    clock.advance(1)
+    assert app.poll_once().status == "expired" and not app.active
+    assert app.status()["state"] == "EXPIRED" and app.status()["reason"] == "session_expired"
+    assert app.status()["deferred_message_count"] == 0
+    assert len(judge.contexts) == 1 and not transport.sent_portions
 
 
 def test_uncertain_send_after_deferral_is_not_retried():
@@ -322,6 +406,60 @@ def test_fresh_session_after_restart_baselines_history_without_replay():
     assert len(judge.contexts) == 1 and transport.sent_portions == []
 
 
+def test_repeated_no_budget_after_deferred_keeps_progress_and_honors_attempt_cap():
+    judge = DeferredJudge(routes=(("conv-a", "conv-b"),))
+
+    def decide(context):
+        judge.contexts.append(context)
+        key = judge.key(context)
+        judge.calls[key] = judge.calls.get(key, 0) + 1
+        if judge.calls[key] == 1:
+            judge.progress[key] = 1
+            return JudgmentDecision("hold", reason_code="judge_deferred")
+        return JudgmentDecision("hold", reason_code="judge_no_budget")
+
+    judge.decide = decide
+    _, transport, app = world(judge, max_deferred_attempts=3)
+    transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().status == "paused" and app.active
+    assert app.poll_once().status == "paused" and app.active
+    assert app.status()["deferred_judgments"][0]["parts_judged"] == 1
+    assert app.poll_once().detail == "judge_deferred" and not app.active
+    assert app.status()["reason"] == "deferred_attempts_exhausted"
+    assert len(judge.contexts) == 3 and all(context is judge.contexts[0] for context in judge.contexts)
+    assert app.core.count == 1 and not transport.sent_portions
+
+
+def test_initial_no_budget_without_saved_progress_is_final():
+    judge = DeferredJudge(routes=(("conv-a", "conv-b"),))
+
+    def decide(context):
+        judge.contexts.append(context)
+        return JudgmentDecision("hold", reason_code="judge_no_budget")
+
+    judge.decide = decide
+    _, transport, app = world(judge)
+    transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().detail == "judgment_hold" and not app.active
+    assert app.status()["reason"] == "judgment_hold"
+    assert len(judge.contexts) == 1 and not transport.sent_portions
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_route_refused_after_deferral_is_terminal_without_rejudging(empty):
+    judge = DeferredJudge(deferrals=20, routes=(("conv-a", "conv-b"),))
+    _, transport, app = world(judge)
+    row = transport.append(11, role="assistant", text=TEXT)
+    assert app.poll_once().status == "paused" and app.active
+    if empty:
+        transport.pages[11]["messages"].remove(row)
+    judge.route_set.remove(("conv-a", "conv-b"))
+    assert app.poll_once().detail == "judge_route" and not app.active
+    assert app.status()["reason"] == "judge_route"
+    assert ["conv-a", "conv-b"] in app.status()["refused_judgment_routes"]
+    assert len(judge.contexts) == 1 and not transport.sent_portions
+
+
 def test_actual_z_transport_keeps_deferred_exact_and_sends_once():
     judge = DeferredJudge(routes=(("conv-a", "conv-b"), ("conv-b", "conv-a")))
     policy = RelayPolicy(ttl_seconds=600, default_action="hold", max_messages=500,
@@ -335,10 +473,16 @@ def test_actual_z_transport_keeps_deferred_exact_and_sends_once():
     assert app.poll_once().status == "paused" and app.active
     assert page_b.click_count == 0
     assert app.poll_once().status == "processed"
-    assert page_b.click_count == transport.batch_status(next(iter(app.core.sent)))["parts_total"]
+    attempt_id = next(iter(app.core.sent))
+    receipt = transport.batch_status(attempt_id)
+    assert receipt["known"] and receipt["complete"] and receipt["state"] == "confirmed"
+    assert receipt["parts_confirmed"] == receipt["parts_total"] == page_b.click_count
+    assert transport.recover_inflight(app.session_id) == []
     assert "".join(m["text"] for m in page_b.messages if m["speaker"] == "owner") == TEXT
     assert app.poll_once().status == "idle"  # Z filters its own echoes from the read seam
-    assert len(judge.contexts) == 2
+    duplicate = transport.send(app.bindings[1], TEXT, attempt_id=attempt_id, portion_consent=True)
+    assert duplicate.state.value == "refused" and duplicate.reason == "duplicate_attempt"
+    assert page_b.click_count == receipt["parts_total"] and len(judge.contexts) == 2
 
 
 def test_real_c_judge_resumes_at_next_part_then_z_sends_exact_once(config, tmp_path):
@@ -451,6 +595,25 @@ def test_c_refused_new_route_is_visible_and_cannot_be_overridden_by_exact_rule()
     transport2.append(44, role="assistant", text="refused new route")
     assert app2.poll_once().detail == "judge_route"
     assert transport2.sent_portions == []
+
+
+def test_real_c_route_inventory_matches_decision_for_existing_and_refused_pairs():
+    engine = _c_engine((("conv-a", "conv-b"), ("conv-d", "conv-a")), allow_new=False)
+    instructions = OwnerInstructions("c-route", "relay")
+    text = "route inventory"
+    context = JudgmentContext("c-route-session", "conv-d", "conv-a", "route-message",
+                              hashlib.sha256(text.encode()).hexdigest(), text, instructions)
+    assert engine.add_route("conv-d", "conv-a") is False
+    assert ("conv-d", "conv-a") in engine.routes()
+    assert engine.decide(context).action == "relay"
+    _, _, app = _c_world(engine)
+    app.add_target(D, route_to="conv-a")
+    assert ["conv-d", "conv-a"] in app.status()["judgment_routes"]
+    assert engine.add_route("conv-b", "conv-d") is False
+    assert ("conv-b", "conv-d") not in engine.routes()
+    refused = JudgmentContext("c-route-session", "conv-b", "conv-d", "route-message",
+                              hashlib.sha256(text.encode()).hexdigest(), text, instructions)
+    assert engine.decide(refused).reason_code == "judge_route"
 
 
 def test_c_new_route_accepted_under_arm_time_authorization_is_displayed():

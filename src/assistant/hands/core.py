@@ -489,33 +489,6 @@ class Coordinator:
         self._record("observed", hashlib.sha256(observation.message_id.encode()).hexdigest())
         return Outcome("relay-ready", relay)
 
-    def revise_deferred(self, relay: Relay, text: str, *, now: float | None = None) -> Relay | None:
-        """Replace an unclaimed, deferred body under the same stable source ID.
-
-        No send was authorized for the old body. Keep the one observation/turn
-        charge, retire its proposal and bind a new exact proposal to the edit.
-        Once claimed, sent or uncertain, a reused ID can never change content.
-        """
-        now = self._valid_now(now)
-        if (now is None or not self.active or now >= self.rules.expires_at
-                or self.proposals.get(relay.proposal_id) != relay
-                or relay.proposal_id in self.sent or relay.proposal_id in self.claimed
-                or relay.proposal_id in self.uncertain or type(text) is not str or not text
-                or text == relay.text):
-            return None
-        identity = (relay.source.session_nonce, relay.source_message_id)
-        if self.seen_messages.get(identity) != (
-                hashlib.sha256(relay.text.encode("utf-8")).hexdigest(), "assistant", False):
-            return None
-        revised = Relay(relay.source, relay.destination, text, secrets.token_hex(16),
-                        relay.source_message_id)
-        self.proposals.pop(relay.proposal_id)
-        self.proposals[revised.proposal_id] = revised
-        self.seen_messages[identity] = (
-            hashlib.sha256(text.encode("utf-8")).hexdigest(), "assistant", False)
-        self._record("deferred-revised", hashlib.sha256(relay.source_message_id.encode()).hexdigest())
-        return revised
-
     def claim_send(self, relay: Relay, *, now: float | None = None, state: str = "ready") -> bool:
         """One-shot authority bound to the exact proposal and current ready session."""
         now = self._valid_now(now)
@@ -2167,6 +2140,27 @@ class OwnerScopedRelay:
             return None
         return parts
 
+    def _deferred_row_reason(self, source_index: int, binding, row: dict,
+                             entry: _DeferredJudgment) -> str:
+        """The original completed source row is immutable once observed."""
+        if (binding.binding_id != entry.relay.source.session_nonce
+                or row["speaker"] != "assistant" or row["relay_echo"]
+                or (row["completion_state"] == "complete" and row["state"] != "ready")
+                or (row["completion_state"] == "streaming" and row["state"] != "streaming")):
+            return "deferred_identity_changed"
+        if (row["node_id"] != entry.node_id
+                or row["message_id"] != entry.relay.source_message_id):
+            return "deferred_source_changed"
+        destination_index = self.routes.get(source_index)
+        if (destination_index is None
+                or self.bindings[destination_index].binding_id != entry.destination_binding_id):
+            return "deferred_route_changed"
+        # The same row can temporarily stream again (e.g. a browser render).
+        # Its completed body must still be exactly the one already observed.
+        if row["completion_state"] == "complete" and row["text"] != entry.relay.text:
+            return "deferred_source_changed"
+        return ""
+
     def _pending_progress(self, entry: _DeferredJudgment) -> str:
         """Refresh only known progress; a vanished or regressed part is final."""
         parts = self._deferred_progress(entry.context)
@@ -2212,8 +2206,18 @@ class OwnerScopedRelay:
                 # Stop raced another route's dispatch in this same tick.
                 return RelayTick("stopped", processed, self.status_reason)
             pending = self._deferred.get(binding.binding_id)
-            if pending is not None and now - pending.started_at >= self.policy.deferred_timeout_seconds:
-                return self._end_deferred("deferred_timeout", processed)
+            if pending is not None:
+                if now - pending.started_at >= self.policy.deferred_timeout_seconds:
+                    return self._end_deferred("deferred_timeout", processed)
+                destination_index = self.routes.get(source_index)
+                if (destination_index is None
+                        or self.bindings[destination_index].binding_id != pending.destination_binding_id):
+                    return self._end_deferred("deferred_route_changed", processed)
+                pair = (binding.conversation_key, self.bindings[destination_index].conversation_key)
+                if self._route_judgment_state(pair, self._engine_route_inventory()) in {"refused", "invalid"}:
+                    self._deferred_terminal_reason = "judge_route"
+                    self.stop("judge_route")
+                    return RelayTick("paused", processed, "judge_route")
             cursor = self.cursors[source_index]
             for _ in range(self.policy.max_read_pages):
                 try:
@@ -2250,6 +2254,11 @@ class OwnerScopedRelay:
                     if row["node_id"] <= cursor:
                         self.stop("nonmonotonic_message_id")
                         return RelayTick("paused", processed, "nonmonotonic_message_id")
+                    pending = self._deferred.get(binding.binding_id)
+                    if pending is not None:
+                        reason = self._deferred_row_reason(source_index, binding, row, pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
                     if row["completion_state"] == "unknown":
                         self.stop("unknown_completion_state")
                         return RelayTick("paused", processed, "unknown_completion_state")
@@ -2272,47 +2281,18 @@ class OwnerScopedRelay:
                             or observation_now < self.core.last_clock):
                         self.stop("invalid_clock")
                         return RelayTick("paused", processed, "invalid_clock")
-                    pending = self._deferred.get(binding.binding_id)
                     retry = pending is not None
-                    revised = False
                     context = None
                     if pending is not None:
-                        if row["message_id"] != pending.relay.source_message_id:
-                            return self._end_deferred("deferred_source_changed", processed)
-                        if row["speaker"] != "assistant" or row["relay_echo"]:
-                            return self._end_deferred("deferred_identity_changed", processed)
-                        destination_index = self.routes.get(source_index)
-                        if (destination_index is None
-                                or self.bindings[destination_index].binding_id != pending.destination_binding_id):
-                            return self._end_deferred("deferred_route_changed", processed)
                         if self._deferred_expired(pending, observation_now):
                             reason = ("deferred_timeout" if observation_now - pending.started_at
                                       >= self.policy.deferred_timeout_seconds else "deferred_attempts_exhausted")
                             return self._end_deferred(reason, processed)
-                        if row["text"] != pending.relay.text:
-                            # A completed edit under the same ID has never been
-                            # sent. Retire its old proposal and judge the exact
-                            # new body from part one; the ID's retry budget stays.
-                            relay = self.core.revise_deferred(pending.relay, row["text"],
-                                                              now=observation_now)
-                            if relay is None:
-                                return self._end_deferred("deferred_identity_changed", processed)
-                            pending.relay = relay
-                            pending.parts = 0
-                            pending.node_id = row["node_id"]
-                            try:
-                                pending.context = self._judgment_context(source_index, relay)
-                            except Exception:
-                                return self._end_deferred("deferred_context_invalid", processed)
-                            revised = True
-                        else:
-                            relay = pending.relay
-                            pending.node_id = row["node_id"]
+                        relay = pending.relay
                         context = pending.context
-                        if not revised:
-                            reason = self._pending_progress(pending)
-                            if reason:
-                                return self._end_deferred(reason, processed)
+                        reason = self._pending_progress(pending)
+                        if reason:
+                            return self._end_deferred(reason, processed)
                         pending.attempts += 1
                     else:
                         observed = Observation(

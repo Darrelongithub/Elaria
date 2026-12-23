@@ -241,11 +241,15 @@ returns no rows. A terminal deferral keeps the Z-compatible tick detail
 `deferred_progress_invalid`, `deferred_progress_regressed`, or a source/
 route/clock change. The live status exposes only `deferred_message_count`,
 per-source attempt/part counts and timestamps; no message text is exposed.
-A completed edit under the same stable ID before any send retires the old
-unclaimed proposal and judges the new exact body from part one; the ID's
-retry budget is not reset. Streaming rows never reach judgment. Independent
-routes continue while one source is deferred; later rows on that same
-source wait behind it. Stop, expiry, transport uncertainty and restart are
+A changed completed body under the same stable ID fails closed: it never
+replaces the observed proposal or starts judgment over. The node ID,
+message ID, source binding and route must also match; a changed row ID,
+speaker/echo or inconsistent completion state is terminal even when streaming.
+The same row may temporarily
+stream again, but it must return to the exact original completed body.
+Streaming rows never reach judgment. Independent routes continue while one
+source is deferred; later rows on that same source wait behind it. Stop,
+expiry, transport uncertainty and restart are
 never permission to replay a possibly sent message. Deferral state is
 in-memory; a fresh session baselines history and does not replay it.
 
