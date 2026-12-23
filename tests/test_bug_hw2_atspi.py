@@ -187,6 +187,15 @@ def test_bug_hw2_helper_failure_is_journaled_without_private_details(
     frame, _ = observation.capture(desktop=lambda: ('focus', output, 1),
                                    screenshot=lambda *_: png)
     assert frame.elements == ()
+    # A failed helper is a failed read: the frame says so and grounding
+    # refuses every target (issue #240), while the journal keeps only the
+    # exception TYPE.
+    assert frame.incomplete == 'read-error'
+    assert observation.semantic_target(frame, 'anything') is None
+    assert observation.ground(frame, {'kind': 'bbox', 'x': .5, 'y': .5, 'w': .1,
+                                      'h': .1, 'confidence': .9, 'label': 'button',
+                                      'frame_id': frame.frame_id,
+                                      'snapshot_id': frame.snapshot_id}) is None
     assert (f'observation.atspi.snapshot - - unavailable {type(error).__name__}'
             in journal_stream.getvalue())
     assert 'Private' not in journal_stream.getvalue()
@@ -257,6 +266,155 @@ def test_bug_hw2b_descendant_escape_rejects_frame_and_journals_reason(
     assert ('observation.atspi.windows - - rejected '
             '{"descendant_outside_window": 1}') in journal_stream.getvalue()
     assert 'Outside control' not in journal_stream.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# issue #240 — the one-shot read fails closed on every cap and unreadable node
+# ---------------------------------------------------------------------------
+def _bbox(frame, x, y, w, h, label="field"):
+    return {"kind": "bbox", "x": x, "y": y, "w": w, "h": h, "confidence": 0.9,
+            "label": label, "frame_id": frame.frame_id,
+            "snapshot_id": frame.snapshot_id}
+
+
+def _assert_refuses_everywhere(frame):
+    """No element, pixel or semantic target may ground on an incomplete frame."""
+    assert observation.semantic_target(frame, "Button 0") is None
+    assert observation.ground(frame, _bbox(frame, .55, .43, .16, .05)) is None
+    element_target = {"kind": "element", "id": "0", "confidence": 1,
+                      "frame_id": frame.frame_id, "snapshot_id": frame.snapshot_id}
+    assert observation.ground(frame, element_target) is None
+    assert observation.ground(frame, dict(element_target, confidence=0.99)) is None
+
+
+def test_hw2c_row_cap_fails_closed_before_a_password_tombstone(
+        capture_tree, journal_stream):
+    """The issue #240 fake: buttons fill the 150-row cap, then a password.
+
+    The old read silently dropped the rows past the cap (returning 150 rows,
+    zero sensitive tombstones and empty rejections); a vision target could
+    then miss the password overlap. The read now fails closed instead of
+    shipping a partial element list. With 151 children the child-cap fires
+    first (see the child-cap test); here the walk reaches the password and
+    the row cap rejects the read.
+    """
+    buttons = [Node((5 + (i % 10) * 29, 5 + (i // 10) * 10, 25, 12),
+                    name=f"Button {i}") for i in range(149)]
+    password = Node((30, 60, 210, 32), name="hunter2", role="password text")
+    frame = capture_tree(Node((0, 0, 300, 166), *buttons, password,
+                              name="Zenity", role="dialog"))
+
+    assert frame.incomplete == "node-cap"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+    line = journal_stream.getvalue()
+    assert "observation.atspi.snapshot - - incomplete node-cap" in line
+    assert "hunter2" not in line
+
+
+def test_hw2c_child_cap_fails_closed(capture_tree, journal_stream):
+    children = [Node((10, 10, 20, 10), name=f"B{i}") for i in range(151)]
+    frame = capture_tree(Node((0, 0, 300, 166), *children, name="Zenity"))
+    assert frame.incomplete == "child-cap"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+    assert "incomplete child-cap" in journal_stream.getvalue()
+
+
+def test_hw2c_visit_cap_fails_closed(capture_tree, journal_stream):
+    # Hidden rows (not SHOWING) cost visits but emit no rows: the tree blows
+    # the 1000-visit budget while staying far under the row cap.
+    hidden = [Node((10, 10, 20, 10), name="h", states=()) for _ in range(140)]
+    panels = [Node((10, 10, 280, 20), *hidden, name="P") for _ in range(8)]
+    frame = capture_tree(Node((0, 0, 300, 166), *panels, name="Zenity"))
+    assert frame.incomplete == "visit-cap"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+    assert "incomplete visit-cap" in journal_stream.getvalue()
+
+
+def test_hw2c_null_child_fails_closed(capture_tree, journal_stream):
+    # AT-SPI returns NULL when a child lookup fails; skipping it silently
+    # could hide a password field below.
+    frame = capture_tree(Node((0, 0, 300, 166), None, name="Zenity"))
+    assert frame.incomplete == "read-error"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+    assert "incomplete read-error" in journal_stream.getvalue()
+
+
+def test_hw2c_failed_name_read_fails_closed(capture_tree, journal_stream):
+    class Exploding(Node):
+        def get_name(self):
+            raise RuntimeError("read failed")
+
+    child = Exploding((10, 10, 40, 20), name="Private", role="push button")
+    frame = capture_tree(Node((0, 0, 300, 166), child, name="Zenity"))
+    assert frame.incomplete == "read-error"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+    line = journal_stream.getvalue()
+    assert "incomplete read-error" in line
+    assert "Private" not in line
+
+
+def test_hw2c_descendant_escape_marks_the_frame_incomplete(capture_tree):
+    outside = Node((280, 145, 30, 30), name="Outside control", role="push button")
+    frame = capture_tree(Node((0, 0, 300, 166), outside,
+                              name="Zenity", role="dialog"))
+    assert frame.incomplete == "tree-escape"
+    assert frame.elements == ()
+    _assert_refuses_everywhere(frame)
+
+
+def test_hw2c_at_cap_tree_is_complete_and_still_refuses_the_password(capture_tree):
+    """Exactly 150 rows (window + 148 buttons + password): complete, and the
+    password tombstone still protects the pixel lane."""
+    buttons = [Node((5 + (i % 10) * 29, 5 + (i // 10) * 10, 25, 12),
+                    name=f"Button {i}") for i in range(148)]
+    password = Node((30, 60, 210, 32), name="hunter2", role="password text")
+    frame = capture_tree(Node((0, 0, 300, 166), *buttons, password,
+                              name="Zenity", role="dialog"))
+
+    assert frame.incomplete == ""
+    assert len(frame.elements) == 150  # window + 149 children
+    tombstone = frame.elements[-1]
+    assert tombstone.sensitive is True
+    assert tombstone.name == ""
+    assert tombstone.role == "password text"
+
+    target = observation.semantic_target(frame, "Button 0")
+    assert target is not None
+    assert observation.ground(frame, target) is not None
+
+    # A pixel target over the password rect (-570, 310, 210, 32) of the
+    # default output still refuses through the sensitive-overlap check.
+    password_screen = (-570, 310, 210, 32)
+    ox, oy, ow, oh = (-1280, 0, 1280, 720)
+    over_password = _bbox(
+        frame,
+        (password_screen[0] - ox) / ow, (password_screen[1] - oy) / oh,
+        password_screen[2] / ow, password_screen[3] / oh,
+        label="field",
+    )
+    assert observation.ground(frame, over_password) is None
+
+
+@pytest.mark.parametrize('windows', [
+    (),                                                    # no candidate
+    (Node((0, 0, 309, 166), name='Private size'),),        # no candidate
+    (Node((0, 0, 300, 166)), Node((0, 0, 300, 166))),      # multiple candidates
+], ids=['no-window', 'size-mismatch', 'ambiguous'])
+def test_hw2c_unresolved_window_refuses_the_pixel_lane(
+        capture_tree, journal_stream, windows):
+    """Combined review of #255: no uniquely-selected window means no element
+    map, so the frame is window-unresolved and the pixel/VLM lane refuses
+    instead of grounding with a vacuous overlap check."""
+    frame = capture_tree(*windows)
+    assert frame.elements == ()
+    assert frame.incomplete == 'window-unresolved'
+    _assert_refuses_everywhere(frame)
+    assert 'incomplete window-unresolved' in journal_stream.getvalue()
 
 
 def test_bug_hw2b_sensitive_subtree_is_geometry_only_and_still_refused(capture_tree):

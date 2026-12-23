@@ -54,6 +54,7 @@ INJECTION_REFUSAL = (
 )
 DISABLED_REFUSAL = "Local screen observation is disabled ([nus_pointer] enabled = false)."
 UNAUTHORIZED_REFUSAL = "Local screen observation was not authorized."
+INCOMPLETE_REFUSAL = "I couldn't read the screen completely — I won't point."
 
 FORBIDDEN_GROUNDING_PROVIDERS: frozenset[str] = frozenset({
     "gemini",
@@ -516,6 +517,10 @@ def _validate_vlm_output(
     Returns ``(bbox_target, resolution, refusal_reason)``.
     VLM output can NEVER produce `kind='element'` or `source='atspi'`.
     """
+    if frame.incomplete:
+        # Defence in depth: point_instruction refuses earlier, but no VLM
+        # pixel may be validated against an untrustworthy element list.
+        return None, None, "incomplete"
     try:
         payload = json.loads(raw_text)
     except (TypeError, json.JSONDecodeError):
@@ -875,6 +880,35 @@ class Pointer:
                 frame, pixels = await asyncio.to_thread(self.capture)
             finally:
                 await asyncio.to_thread(self.surface.send, "suspendPill", 0)
+
+            if frame.incomplete:
+                # The accessibility tree could not be read completely (cap,
+                # null/failed node, unreadable subtree). Refuse BEFORE any
+                # grounding — element or pixel — can run: the sensitive-
+                # overlap check cannot vouch for what was never seen
+                # (issue #240).
+                pixels = None
+                _jpair(
+                    "nus_pointer.point",
+                    OUTCOME_REFUSED,
+                    target=f"frame:{frame.frame_id}",
+                    correlation_id=corr,
+                    consent_present=True,
+                    consent_via=consent_via,
+                    detail={
+                        "reason": "incomplete_tree",
+                        "incomplete": frame.incomplete,
+                        "frame_id": frame.frame_id,
+                    },
+                )
+                return PointOutcome(
+                    pointed=False,
+                    reply=INCOMPLETE_REFUSAL,
+                    query=raw_query,
+                    target_name=target_name,
+                    refusal="incomplete_tree",
+                    duration_ms=_elapsed_ms(),
+                )
 
             try:
                 # 1. AT-SPI first (zero network, zero tokens, verified semantics).
@@ -1345,6 +1379,9 @@ class Pointer:
                     journal_outcome = OUTCOME_REFUSED
                 elif refusal_reason == "injection":
                     reply = INJECTION_REFUSAL
+                    journal_outcome = OUTCOME_REFUSED
+                elif refusal_reason == "incomplete":
+                    reply = INCOMPLETE_REFUSAL
                     journal_outcome = OUTCOME_REFUSED
                 elif refusal_reason == "failed":
                     reply = observation.NOT_FOUND
