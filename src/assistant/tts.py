@@ -29,6 +29,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -37,6 +38,7 @@ import sys
 import time
 import unicodedata
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
@@ -44,6 +46,7 @@ from typing import Protocol
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
+from .listener import LocalListener, same_speech
 from .proc import child_kwargs
 
 # The ack strings are load-bearing for audibility, not style. This voice cannot
@@ -151,6 +154,17 @@ def speech_words(text: str) -> list[str]:
     if current:
         words.append("".join(current))
     return words
+
+
+def split_speech(text: str) -> list[str]:
+    """Two halves of a long reply, cut between sentences; else the text itself."""
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", str(text or "").strip()) if s]
+    if len(text) < 70 or len(sentences) < 2:
+        return [text]
+    lengths = [len(s) for s in sentences]
+    cut = min(range(1, len(sentences)),
+              key=lambda i: abs(sum(lengths[:i]) - sum(lengths[i:])))
+    return [" ".join(sentences[:cut]), " ".join(sentences[cut:])]
 
 
 def transcription_verdict(source: str, audio: dict) -> tuple[bool, str]:
@@ -546,9 +560,10 @@ class SpeechService:
 
     def __init__(self, config, store=None, *, backend: TtsBackend | None = None,
                  runner=None, player_runner=None, client=None, is_online=None,
-                 presence=None, popen_factory=None):
+                 presence=None, popen_factory=None, listener=None):
         self.config = config
         self.store = store
+        self.listener = listener if listener is not None else LocalListener(config)
         self._client = client
         self._explicit_client = client is not None
         self._is_online = is_online
@@ -993,6 +1008,67 @@ class SpeechService:
             raise
         return dest
 
+    def _render_verdict(self, text: str, audio: dict) -> tuple[bool, str]:
+        """The fidelity gate: the render's own transcript, else our own ears.
+
+        Gemini often sends no transcript, or only its beginning. That says
+        nothing about the audio, so the audio itself is listened to locally. A
+        transcript that says something ELSE stays a refusal.
+        """
+        ok, why = transcription_verdict(text, audio)
+        if ok or not isinstance(audio, dict) or not audio.get("pcm") or (
+                audio.get("interrupted") is True):
+            return ok, why
+        said = speech_words(audio.get("transcription") or "")
+        if said and said != speech_words(text)[:len(said)]:
+            same, _detail = same_speech(text, str(audio.get("transcription")))
+            return (True, "transcript matches as spoken") if same else (False, why)
+        heard = self.listener.hear(audio["pcm"], int(audio.get("sample_rate") or 24000))
+        if heard is None:
+            return False, why
+        same, detail = same_speech(text, heard)
+        return same, (f"heard locally: {detail}" if same
+                      else f"{why}; a local listener {detail}")
+
+    def _render_one(self, client, text: str) -> tuple[dict, bool, str]:
+        audio = client.generate_voice(text, correlation_id="voice")
+        ok, why = self._render_verdict(text, audio)
+        if not ok and self._can_retry_render(audio):
+            # One more take: a refused render is nearly always bad luck, and
+            # the alternative is a reply nobody hears.
+            log_event("speech.retake", level="warn", verdict="retrying", detail=why)
+            audio = client.generate_voice(text, correlation_id="voice")
+            ok, why = self._render_verdict(text, audio)
+        return audio, ok, why
+
+    def _render_parts(self, client, text: str) -> tuple[dict, bool, str]:
+        """Render `text`, a long reply as two halves at once.
+
+        A render takes as long as the speech lasts, so two halves are ready in
+        half the time. Both must pass the gate before either is played: half a
+        reply can mean the opposite of the whole one.
+        """
+        parts = split_speech(text)
+        if len(parts) == 1:
+            return self._render_one(client, text)
+        with ThreadPoolExecutor(max_workers=len(parts),
+                                thread_name_prefix="voice") as pool:
+            done = list(pool.map(lambda part: self._render_one(client, part), parts))
+        for audio, ok, why in done:
+            if not ok:
+                return audio, ok, why
+        rate = int(done[0][0].get("sample_rate") or 24000)
+        if any(int(audio.get("sample_rate") or 24000) != rate for audio, _ok, _why in done):
+            return self._render_one(client, text)
+        pause = b"\x00\x00" * int(rate * 0.12)
+        return ({"pcm": pause.join(audio["pcm"] for audio, _ok, _why in done),
+                 "sample_rate": rate}, True, done[-1][2])
+
+    def _can_retry_render(self, audio) -> bool:
+        """Only retake when we could actually hear the first one."""
+        return (isinstance(audio, dict) and bool(audio.get("pcm"))
+                and self.listener.available)
+
     def _speak_with_gemini(self, text: str, path: Path, *,
                            on_chunk=None) -> SpeechResult:
         """Native audio for `text`. A failure is a reported silence - the dormant
@@ -1023,7 +1099,7 @@ class SpeechService:
         try:
             # Never hand the playback sink to the transport while the render is
             # unverified. `correlation_id` only — old strict fakes stay valid.
-            audio = client.generate_voice(text, correlation_id="voice")
+            audio, ok, why = self._render_parts(client, text)
         except Exception as exc:
             self.last_voice_error = f"gemini native audio failed: {exc}"
             # §4.8: a synthesis failure is a visible marker — reported silence,
@@ -1035,7 +1111,6 @@ class SpeechService:
             raise TtsUnavailable(f"no speech for this turn: {exc}. The local voice is "
                                  "dormant by amendment 2026-10-20 and will not cover a "
                                  "cloud failure") from exc
-        ok, why = transcription_verdict(text, audio)
         if not ok:
             heard = audio.get("transcription") if isinstance(audio, dict) else None
             heard_text = heard if isinstance(heard, str) else ""
@@ -1070,7 +1145,7 @@ class SpeechService:
                   detail=(f"model_version={request.get('model')}; "
                           f"gemini-native-audio wrote {path} "
                           f"({len(pcm) // 2} samples); "
-                          f"transcription verified ({SPEECH_FIDELITY_VERSION})"))
+                          f"verified: {why} ({SPEECH_FIDELITY_VERSION})"))
         return SpeechResult(text=text, backend="gemini-native-audio",
                             voice_id=str(request["voice_name"]), audio_path=str(path),
                             cached=False, local=False, cloud_voice=True,

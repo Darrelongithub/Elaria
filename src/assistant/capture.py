@@ -610,6 +610,72 @@ class SoftLimiter:
         }
 
 
+class EarlyFrames:
+    """Reads a source from the moment the key goes down, whoever is ready or not.
+
+    Opening the Live connection takes seconds. Reading only started after it, so
+    the first words of every session, and the whole of a short one, were lost.
+    """
+
+    LIMIT = 2000        # while connecting: 60 s of 30 ms frames
+    KEEP_UP = 33        # once connected: one second, then the source waits
+
+    def __init__(self, source):
+        self._frames: deque[bytes] = deque()
+        self._new, self._room = asyncio.Event(), asyncio.Event()
+        self._done, self._error = False, None
+        self._limit = self.LIMIT
+        self._task = asyncio.ensure_future(self._pump(source))
+
+    async def _pump(self, source) -> None:
+        try:
+            async for frame in source.frames():
+                self._frames.append(frame)
+                self._new.set()
+                while len(self._frames) >= self._limit:
+                    self._room.clear()
+                    await self._room.wait()
+                await asyncio.sleep(0)
+        except Exception as exc:        # raised to the reader, after the good frames
+            self._error = exc
+        finally:
+            self._done = True
+            self._new.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        while not self._frames:
+            if self._done:
+                error, self._error = self._error, None
+                if error is not None:
+                    raise error
+                raise StopAsyncIteration
+            self._new.clear()
+            await self._new.wait()
+        self._room.set()
+        return self._frames.popleft()
+
+    def connected(self) -> None:
+        self._limit = self.KEEP_UP
+
+    def waiting(self) -> bool:
+        return bool(self._frames)
+
+    def take(self) -> bytes:
+        return self._frames.popleft()
+
+    def halt(self) -> None:
+        """Stop reading. What was already heard is still there to take."""
+        self._task.cancel()
+
+    async def aclose(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+        self._frames.clear()
+
+
 def strip_silence(pcm: bytes, *, rms_threshold: float = 0.01,
                   hangover_frames: int = 2, frame_ms: int = 30) -> tuple[bytes, dict]:
     """Trim leading and trailing silence BEFORE transcription (J2/E2).

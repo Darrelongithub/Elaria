@@ -230,6 +230,24 @@ forced-offline zero-network behaviour, the single-voice route plus
 reported silence in both modes, and reconnect drain with external work
 still approval-gated. 196 tests, all offline and keyless.
 
+### Laptop actions in plain code (`desk.py`, `[desk] enabled = true`)
+
+No model call for any of these, and each reply reports what was checked afterwards:
+
+- Files: "find my CV", "what's in my Downloads folder", "what projects do I have",
+  "what did I work on this week", "open it". Backed by a private index of names
+  (`desk-index.json`, never contents, never sent anywhere, refreshed every 10 minutes).
+- Reading one file: "summarise my essay". Plain code finds and extracts it, then one
+  Gemini call. Names that look secret and `never_send_to_cloud` paths are refused.
+- Sound, brightness, media, screenshots, apps and websites. Independent steps in one
+  request run together: "open Firefox and set the volume to 20".
+- Reminders, alarms and timers, once each. The popup never shows the content (the
+  notification privacy rule); her voice says it, or ask "what was my reminder?".
+- Playbooks: after something works, "save that as study mode", then "study mode".
+
+She asks only when the request can't be done without the answer (a reminder with no time).
+`assist tasks` shows time, model calls and questions asked for each request.
+
 ### Her voice: one name, pinned, with documented precedence
 
 `[gemini] voice` is the whole story while online (Flare, the owner's

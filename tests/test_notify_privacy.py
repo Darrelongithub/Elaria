@@ -154,7 +154,7 @@ def test_urgent_is_a_flag_never_content(config, monkeypatch, tmp_path):
     assert out["signal"] == "knock"
     notifications = [c for c in calls if c and c[0] == "notify-send"]
     for argv in notifications:
-        assert "-u" in argv and argv[argv.index("-u") + 1] == "urgent"
+        assert "-u" in argv and argv[argv.index("-u") + 1] == "critical"
         # the urgent variant changed a flag — content identical to normal
         assert argv[-2] == NOTIFY_TITLE
         assert argv[-1] == NOTIFY_BODY

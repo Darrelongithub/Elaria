@@ -1,0 +1,202 @@
+"""A local second pair of ears for her own voice.
+
+The speech gate (tts.py) only plays a render that provably says the reply. The
+proof used to be the transcript Gemini sends with the audio, and Gemini often
+sends none, so good audio was muted. Here a local Whisper hears the audio
+itself. No network, no quota, and no model download: a machine without the
+model simply cannot confirm, and the render stays refused.
+
+Whisper is a listener, not a proof-reader. It writes "3" for "three" and
+"Darryl" for "Darrel", so `same_speech` compares what was SAID: numbers are
+normalised, and an isolated sound-alike word is accepted. A changed number, a
+changed or dropped negation, or a missing or added word is never accepted.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import threading
+import unicodedata
+import wave
+from difflib import SequenceMatcher
+
+_UNITS = {w: i for i, w in enumerate(
+    ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+     "fourteen fifteen sixteen seventeen eighteen nineteen").split())}
+_TENS = {w: (i + 2) * 10 for i, w in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_SCALE = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
+_CRITICAL = frozenset(
+    "no not never cannot cant dont wont didnt doesnt isnt arent wasnt couldnt shouldnt "
+    "wouldnt havent hasnt nothing none yes am pm si hapana ndiyo".split())
+_SPOKEN_SIGNS = (("%", " percent "), ("&", " and "), ("°c", " degrees celsius "),
+                 ("°", " degrees "), ("+", " plus "), ("=", " equals "))
+
+
+def _join_numbers(words: list[str]) -> list[str]:
+    """"six hundred" -> "600", "six fifty four" -> "6 54", then digits run on."""
+    out: list[str] = []
+    i = 0
+    while i < len(words):
+        if words[i] not in _UNITS and words[i] not in _TENS:
+            out.append(words[i])
+            i += 1
+            continue
+        total = current = 0
+        last = ""
+        while i < len(words):
+            word = words[i]
+            if word in _UNITS:
+                if last == "unit" or (last == "ten" and _UNITS[word] > 9):
+                    break
+                current += _UNITS[word]
+                last = "unit"
+            elif word in _TENS:
+                if last in ("unit", "ten"):
+                    break
+                current += _TENS[word]
+                last = "ten"
+            elif word in _SCALE:
+                current = max(1, current) * _SCALE[word]
+                if word != "hundred":
+                    total, current = total + current, 0
+                last = "scale"
+            elif word == "and" and last == "scale" and i + 1 < len(words) and (
+                    words[i + 1] in _UNITS or words[i + 1] in _TENS):
+                pass
+            else:
+                break
+            i += 1
+        out.append(str(total + current))
+    return out
+
+
+def spoken_words(text: str) -> list[str]:
+    """The words of `text` as they are heard: no punctuation, numbers as digits."""
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = re.sub(r"[\u2019'`]", "", value)
+    value = re.sub(r"\b([ap])\.\s?m\b\.?", r"\1m", value)
+    value = re.sub(r"(?<=\d),(?=\d{3}\b)", "", value)
+    value = re.sub(r"(\d+):00\b", r"\1", value)
+    for sign, said in _SPOKEN_SIGNS:
+        value = value.replace(sign, said)
+    value = re.sub(r"(?<=\d)(?=[^\W\d_])|(?<=[^\W\d_])(?=\d)", " ", value)
+    words = _join_numbers(re.findall(r"[^\W_]+", value))
+    joined: list[str] = []
+    for word in words:
+        # "6:54", "6 54" and "654" are one heard thing.
+        if joined and word.isdigit() and joined[-1].isdigit():
+            joined[-1] += word
+        else:
+            joined.append(word)
+    return joined
+
+
+def _sounds(word: str) -> str:
+    """The consonants, as heard. Vowels are what spellings disagree on."""
+    for spelt, said in (("ph", "f"), ("ck", "k"), ("c", "k"), ("z", "s"), ("q", "k")):
+        word = word.replace(spelt, said)
+    return word[:1] + re.sub(r"(.)\1+", r"\1", re.sub(r"[aeiouyhw]", "", word[1:]))
+
+
+def _alike(a: str, b: str) -> bool:
+    """Could these be the same sounds spelled two ways? ("Darrel" / "Darryl")
+
+    Spelling likeness alone is not enough: "Thursday" and "Tuesday", or "moved"
+    and "removed", look alike and mean different things.
+    """
+    if a == b:
+        return True
+    if a in _CRITICAL or b in _CRITICAL or min(len(a), len(b)) < 4:
+        return False
+    return (_sounds(a) == _sounds(b)
+            and SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.72)
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
+
+
+def same_speech(source: str, heard: str) -> tuple[bool, str]:
+    """Is `heard` a listener's account of someone reading `source` aloud?"""
+    want, got = spoken_words(source), spoken_words(heard)
+    if not want or not got:
+        return False, "nothing to compare"
+    if "".join(want) == "".join(got) or _letters(source) == _letters(heard):
+        return True, "the same words"
+    allowed = max(1, len(want) // 6)
+    odd = 0
+    for op, i1, i2, j1, j2 in SequenceMatcher(None, want, got, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        left, right = want[i1:i2], got[j1:j2]
+        # "every one" / "everyone": the same sounds split differently.
+        if left and right and _alike("".join(left), "".join(right)) and not (
+                set(left) | set(right)) & _CRITICAL and not any(
+                w.isdigit() for w in left + right):
+            odd += 1
+            continue
+        return False, f"heard {' '.join(right) or 'nothing'!r} for {' '.join(left) or 'nothing'!r}"
+    if odd > allowed:
+        return False, f"{odd} words sounded different"
+    return True, "the same words, spelled by ear"
+
+
+class LocalListener:
+    """Whisper on this machine, loaded once and kept."""
+
+    def __init__(self, config=None, *, model=None):
+        settings = config.section("asr") if config else {}
+        self.model_name = str(settings.get("voice_check_model", "tiny.en"))
+        self.threads = 4
+        self._model = model
+        self._why = ""
+        self._lock = threading.Lock()
+
+    def _load(self):
+        if self._model is None and not self._why:
+            for name in dict.fromkeys((self.model_name, "base")):
+                try:
+                    from faster_whisper import WhisperModel
+
+                    self._model = WhisperModel(
+                        name, device="cpu", compute_type="int8",
+                        cpu_threads=self.threads, local_files_only=True)
+                    self.model_name, self._why = name, ""
+                    break
+                except Exception as exc:  # no engine or no model: she cannot confirm
+                    self._why = f"{type(exc).__name__}: {exc}"[:160]
+        return self._model
+
+    def hear(self, pcm: bytes, sample_rate: int) -> str | None:
+        """What the audio says, or None when this machine cannot listen."""
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(int(sample_rate))
+            out.writeframes(pcm)
+        with self._lock:
+            model = self._load()
+            if model is None:
+                return None
+            try:
+                segments, _info = model.transcribe(
+                    io.BytesIO(buffer.getvalue()), language="en", beam_size=1,
+                    without_timestamps=True, condition_on_previous_text=False,
+                    temperature=0.0, chunk_length=10 if len(pcm) < sample_rate * 18
+                    else None)
+                return " ".join(str(s.text).strip() for s in segments).strip()
+            except Exception as exc:
+                self._why = f"{type(exc).__name__}: {exc}"[:160]
+                return None
+
+    @property
+    def available(self) -> bool:
+        with self._lock:
+            return self._load() is not None
+
+    @property
+    def why_not(self) -> str:
+        return self._why

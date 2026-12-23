@@ -53,6 +53,18 @@ _READ_VERBATIM_INSTRUCTION = (
 )
 
 
+#: A Live session that has gone quiet is dead: these bound each wait, so one
+#: stalled session costs seconds and a fresh try, not the 30 s total.
+LIVE_FIRST_AUDIO_S = 6.0
+LIVE_NEXT_MESSAGE_S = 5.0
+#: After the audio is complete, how long its transcript may still trail in.
+LIVE_TRANSCRIPT_GRACE_S = 0.4
+
+
+class LiveStalled(TimeoutError):
+    """The Live session stopped sending before the render was complete."""
+
+
 def _run_coroutine_sync(factory, timeout_s: float = 60.0):
     """Run an async SDK call from sync code, safely from any thread.
 
@@ -355,7 +367,21 @@ class _SdkTransport:
                     # Older SDK shape: realtime text input ends the turn itself.
                     await session.send_realtime_input(text=text)
                 completed = False
-                async for message in session.receive():
+                generated = False
+                messages = session.receive().__aiter__()
+                while True:
+                    wait_s = (LIVE_TRANSCRIPT_GRACE_S if generated
+                              else LIVE_NEXT_MESSAGE_S if pcm else LIVE_FIRST_AUDIO_S)
+                    try:
+                        message = await asyncio.wait_for(anext(messages), wait_s)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        if generated:
+                            break
+                        raise LiveStalled(
+                            f"the Live session for {model} went quiet for {wait_s:.0f}s "
+                            "before the audio was complete") from exc
                     usage = getattr(message, "usage_metadata", None)
                     if usage is not None:
                         tokens_in = max(tokens_in,
@@ -392,6 +418,13 @@ class _SdkTransport:
                     if getattr(content, "turn_complete", False):
                         completed = True
                         break
+                    if getattr(content, "generation_complete", False) is True and pcm:
+                        # All audio is here; turn_complete can trail it by over a
+                        # second. Leave now if the transcript is here too.
+                        completed = generated = True
+                        if (len("".join(transcription_parts).split())
+                                >= len(text.split())):
+                            break
             return {"pcm": bytes(pcm), "sample_rate": rate,
                     "voice_name": voice_name,
                     "completed": completed,
@@ -400,7 +433,12 @@ class _SdkTransport:
                     "interrupted": interrupted,
                     "usage": {"tokens_in": tokens_in, "tokens_out": tokens_out}}
 
-        result = _run_coroutine_sync(render, timeout_s=30.0)
+        try:
+            result = _run_coroutine_sync(render, timeout_s=30.0)
+        except LiveStalled:
+            if on_chunk is not None:
+                raise           # part of it was already heard: never say it twice
+            result = _run_coroutine_sync(render, timeout_s=30.0)
         if not result.get("pcm"):
             raise RuntimeError(
                 f"the Live model {model} returned no audio for voice {voice_name!r}; "

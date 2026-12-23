@@ -2642,6 +2642,10 @@ def build_parser() -> argparse.ArgumentParser:
         "cost",
         help="ledger spend: totals, today's per-provider/per-purpose rows, "
              "degradation-ladder rung + reason")
+    tasks_p = sub.add_parser(
+        "tasks", help="your recent requests: time taken, model calls, questions asked back")
+    tasks_p.add_argument("--limit", type=int, default=20)
+    tasks_p.add_argument("--json", action="store_true")
     talk_p = sub.add_parser(
         "talk", help="her console: one conversation, voice + text (CLI parity)")
     talk_p.add_argument("text", nargs="?",
@@ -3243,6 +3247,23 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(status, indent=2))
             return 0 if status.get("running") else 1
+
+        if args.command == "tasks":
+            rows = call(config.socket_path, "tasks", {"limit": args.limit}, timeout=5.0)["tasks"]
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            for row in rows:
+                print(f"{row['ms'] / 1000:6.1f}s  {row['model_calls']} model call(s)  "
+                      f"{row['questions']} question(s)  {'ok    ' if row['ok'] else 'failed'}  "
+                      f"{str(row['via'] or '-'):22}  {str(row['request'] or '')[:60]}")
+            if rows:
+                times = sorted(row["ms"] for row in rows)
+                print(f"\n{len(rows)} requests, typical {times[len(times) // 2] / 1000:.1f}s, "
+                      f"slowest {times[-1] / 1000:.1f}s, "
+                      f"{sum(row['model_calls'] for row in rows)} model calls, "
+                      f"{sum(row['questions'] for row in rows)} questions")
+            return 0
 
         if args.command == "cost":
             try:

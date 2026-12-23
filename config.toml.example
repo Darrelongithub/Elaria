@@ -566,6 +566,12 @@ reduced_motion = false
 # Marker lifetime in milliseconds (1,000–30,000).
 ttl_ms = 12000
 
+[desk]
+# Plain-code actions on this laptop: find and open files, projects and apps,
+# volume, brightness, media, screenshots, reminders and playbooks. No model is
+# involved and file names never leave the machine. Off by default.
+enabled = false
+
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
 enabled = false

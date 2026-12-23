@@ -798,6 +798,11 @@ DEFAULTS: dict = {
         "reduced_motion": False,
         "ttl_ms": 12000,
     },
+    # Plain-code actions on this laptop (desk.py): find and open files, apps,
+    # sound, brightness, media, reminders, playbooks. Off by default.
+    "desk": {
+        "enabled": False,
+    },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
         "enabled": False,

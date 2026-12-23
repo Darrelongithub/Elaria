@@ -574,6 +574,25 @@ NOTIFY_TITLE = "Elaria wants to talk"
 NOTIFY_BODY = "Open the console when you're free."
 
 
+REMINDER_TITLE = "Reminder"
+REMINDER_BODY = "One is due now. Ask Elaria: what was my reminder?"
+
+
+def notify_reminder(run=subprocess.run) -> str:
+    """Show that a reminder is due. '' when shown, else why not.
+
+    The same content rule as a knock: fixed strings only. What the reminder says
+    is spoken or asked for, never put on a screen someone else may be looking at.
+    """
+    try:
+        done = run(["notify-send", "-a", "Elaria reminder", "-u", "critical",
+                    "-i", "alarm-symbolic", REMINDER_TITLE, REMINDER_BODY],
+                   capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return "" if done.returncode == 0 else (done.stderr or "notify-send failed").strip()
+
+
 @dataclass
 class KnockSignal:
     """The dedicated knock signal: own identity, own short sound.
@@ -623,7 +642,7 @@ class KnockSignal:
             # reaches argv. Urgency is a FLAG, never content.
             error = self._run([
                 "notify-send", "-a", NOTIFY_IDENTITY,
-                "-u", "urgent" if knock.get("urgency") == "urgent" else "normal",
+                "-u", "critical" if knock.get("urgency") == "urgent" else "normal",
                 "-i", "dialog-information",
                 NOTIFY_TITLE, NOTIFY_BODY])
             delivered["notification"] = error is None

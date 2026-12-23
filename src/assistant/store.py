@@ -278,6 +278,26 @@ CREATE TABLE IF NOT EXISTS showoff_sessions (
   audio_retained INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY,
+  due REAL NOT NULL,                       -- unix time
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'waiting',  -- waiting | done | cancelled | failed
+  tries INTEGER NOT NULL DEFAULT 0
+);
+
+-- One row per request: how long it took and what it cost. No text is kept here.
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  message_id INTEGER,
+  via TEXT,
+  ms REAL NOT NULL,
+  model_calls INTEGER NOT NULL DEFAULT 0,
+  questions INTEGER NOT NULL DEFAULT 0,
+  ok INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -1455,6 +1475,69 @@ class Store:
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- reminders and the task log -------------------------------------------
+    def add_reminder(self, due: float, text: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "INSERT INTO reminders (due, text) VALUES (?, ?)", (due, text))
+            self._conn.commit()
+        return int(row.lastrowid)
+
+    def reminders(self, *, due_by: float | None = None) -> list[dict]:
+        """Waiting reminders, soonest first; only those due by a time if given."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reminders WHERE status = 'waiting' AND due <= ? ORDER BY due, id",
+                (due_by if due_by is not None else 1e18,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_reminder(self) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reminders WHERE status = 'done' ORDER BY due DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def close_reminders(self, ids: list[int], status: str) -> None:
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE reminders SET status = ? WHERE id = ? AND status = 'waiting'",
+                [(status, int(i)) for i in ids])
+            self._conn.commit()
+
+    def retry_reminder(self, reminder_id: int, due: float) -> int:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reminders SET tries = tries + 1, due = ? WHERE id = ?",
+                (due, reminder_id))
+            self._conn.commit()
+            return int(self._conn.execute(
+                "SELECT tries FROM reminders WHERE id = ?", (reminder_id,)).fetchone()[0])
+
+    def last_llm_call_id(self) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM llm_calls").fetchone()[0])
+
+    def log_task(self, *, ts: str, message_id: int | None, via: str | None, ms: float,
+                 after_call: int, questions: int, ok: bool) -> None:
+        with self._lock:
+            calls = self._conn.execute(
+                "SELECT COUNT(*) FROM llm_calls WHERE id > ? AND is_user_turn = 1",
+                (after_call,)).fetchone()[0]
+            self._conn.execute(
+                "INSERT INTO tasks (ts, message_id, via, ms, model_calls, questions, ok) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ts, message_id, via, ms, calls, questions, int(ok)))
+            self._conn.commit()
+
+    def task_log(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT t.*, m.text AS request FROM tasks t LEFT JOIN messages m "
+                "ON m.id = t.message_id ORDER BY t.id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(row) for row in rows]
 
     def get_state(self, key: str, default: str | None = None) -> str | None:

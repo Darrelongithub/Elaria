@@ -40,6 +40,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -48,6 +49,7 @@ from pathlib import Path
 from . import asr
 from .capture import (
     START_POP_MS,
+    EarlyFrames,
     FrameGate,
     RollingAudioBuffer,
     SoftLimiter,
@@ -101,6 +103,11 @@ class SilenceLadder:
       ladder line: she must never speak to silence.
     """
 
+    #: Speech must stand this far above the room, and last this long, once the
+    #: room is louder than the fixed gate. Measured on this laptop: its rooms
+    #: run from rms 0.004 to 0.013, so no fixed gate hears silence in both.
+    ROOM_RATIO, ROOM_RUN_S, ROOM_MAX = 2.2, 0.2, 0.03
+
     def __init__(self, checkin_after_s: float, speech_rms: float = 0.01, *,
                  resume_s: float = 0.4, grace_s: float = 8.0,
                  floor_peak: float = 0.0):
@@ -109,6 +116,8 @@ class SilenceLadder:
         self.resume_s = resume_s
         self.grace_s = grace_s
         self.floor_peak = float(floor_peak)
+        self._levels: deque[float] = deque(maxlen=333)     # about 10 s
+        self._loud_s = 0.0
         self._silent_s = 0.0
         self._speech_s = 0.0
         self._floor_speech_s = 0.0
@@ -127,14 +136,24 @@ class SilenceLadder:
 
     def observe(self, frame: bytes, frame_s: float) -> bool:
         """True exactly once per segment: time for the soft check-in."""
-        over_gate = frame_rms(frame) >= self.speech_rms
+        level = frame_rms(frame)
+        self._levels.append(level)
+        room = 0.0
+        if len(self._levels) >= 33:
+            room = sorted(self._levels)[len(self._levels) // 10] * self.ROOM_RATIO
+        gate = max(self.speech_rms, min(room, self.ROOM_MAX))
+        over_gate = level >= gate
         # Below the energy floor the frame is NOT speech, even over the RMS
         # gate: it is room noise, a call on speaker, a fan (rule 2/3). With
         # floor_peak <= 0 the ladder keeps its exact pre-hotfix semantics.
         is_speech = over_gate and (self.floor_peak <= 0.0
                                    or pcm_peak(frame) >= self.floor_peak)
         if is_speech:
-            self._silent_s = 0.0
+            self._loud_s += frame_s
+            if gate > self.speech_rms and self._loud_s < self.ROOM_RUN_S:
+                self._silent_s += frame_s       # a click in a noisy room
+            else:
+                self._silent_s = 0.0
             self._speech_s += frame_s
             self._floor_speech_s += frame_s
             if self._floor_speech_s >= self.resume_s:
@@ -146,6 +165,7 @@ class SilenceLadder:
                 self._asked = False
                 self._asked_at_s = None
             return False
+        self._loud_s = 0.0
         self._speech_s = 0.0
         self._floor_speech_s = 0.0
         self._silent_s += frame_s
@@ -170,6 +190,11 @@ class SilenceLadder:
             return self._silent_s - self._asked_at_s >= self.grace_s
         return (not self._heard_speech
                 and self._silent_s >= self.checkin_after_s + self.grace_s)
+
+
+async def _close_both(early, source) -> None:
+    await early.aclose()
+    await source.aclose()
 
 
 @dataclass
@@ -786,6 +811,7 @@ class DictationService:
                 collect_events(current, collector_terminal_event))
             return current
 
+        early = EarlyFrames(source)
         self._log("dictate.transport_open_attempt", session_id=session_id, offline_at_start=str(offline_at_start))
         if offline_at_start:
             notes.append("offline mode: local ASR only; raw audio saved for any redo")
@@ -797,6 +823,9 @@ class DictationService:
             try:
                 transport = await open_session(None)
                 self._log("dictate.transport_opened", session_id=session_id)
+            except asyncio.CancelledError:
+                await early.aclose()
+                raise
             except Exception as exc:
                 from .modes import looks_like_network_failure
 
@@ -819,22 +848,28 @@ class DictationService:
             # BUG 6: the release must win against a capture process that is
             # delivering nothing — see _next_frame. PTT released mid-read ends
             # the session now, not after the CLI's ptt.result wait expires.
-            frame_iter = source.frames().__aiter__()
+            early.connected()
             while True:
-                if stop_event and stop_event.is_set():
-                    break
                 # J4/F30: Escape is not a release. A cancel ends the session
                 # and destroys what was captured; nothing reaches the uplink
                 # from here on, and the buffer is zeroized below.
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
                     break
-                try:
-                    frame = await self._next_frame(frame_iter, stop_event)
-                except StopAsyncIteration:
-                    break
-                if frame is None:
-                    break                # PTT released mid-read
+                if stop_event is not None and stop_event.is_set():
+                    # Released. Words said while the connection was still
+                    # opening are waiting here; they count.
+                    early.halt()
+                    if not early.waiting():
+                        break
+                    frame = early.take()
+                else:
+                    try:
+                        frame = await self._next_frame(early, stop_event)
+                    except StopAsyncIteration:
+                        break
+                    if frame is None:
+                        continue         # released mid-read: drain, then stop
                 # Position of this frame in the recorded take, measured BEFORE
                 # the length is added (the start-transient gate needs it).
                 frame_start_ms = round(
@@ -1432,7 +1467,7 @@ class DictationService:
                     notes.append(f"Live event collector did not stop cleanly ({exc})")
             try:
                 await self._await_lifecycle(
-                    "dictate.source_close", source.aclose(),
+                    "dictate.source_close", _close_both(early, source),
                     timeout_s=self.SOURCE_CLOSE_TIMEOUT_S,
                     session_id=session_id,
                     target=str(getattr(source, "target", None) or "default"))

@@ -295,8 +295,12 @@ class Refusal:
     whole: bool      # the ask is the entire message, so this is the entire answer
 
 
-def no_path_request(text: str) -> Refusal | None:
-    """The owner asked for something nothing here can do — or None."""
+def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
+    """The owner asked for something nothing here can do — or None.
+
+    `able` names areas `desk.py` covers in this process. It has already looked at
+    the turn and could not make sense of it, so the reply says that instead.
+    """
     raw = str(text or "").strip()
     if not raw or len(raw) > 400:
         return None
@@ -307,16 +311,32 @@ def no_path_request(text: str) -> Refusal | None:
         ask = sentence[_POLITE.match(sentence).end():]
         for item in NO_PATH:
             if item.request.match(ask):
-                return Refusal(item.id, item.reply, len(sentences) == 1)
+                reply = _NOT_UNDERSTOOD if item.id in able else item.reply
+                return Refusal(item.id, reply, len(sentences) == 1)
             if item.swahili is not None and item.swahili.match(ask):
-                return Refusal(item.id, item.reply_sw, len(sentences) == 1)
+                reply = _NOT_UNDERSTOOD_SW if item.id in able else item.reply_sw
+                return Refusal(item.id, reply, len(sentences) == 1)
     return None
 
 
-def limits_note() -> str:
+_NOT_UNDERSTOOD = ("I couldn't work out exactly what to do there, so I did nothing. "
+                   "Try it shorter, like \"open Firefox\", \"volume 30\" or "
+                   "\"remind me at 5 to call mum\".")
+_NOT_UNDERSTOOD_SW = ("Sijaelewa hasa la kufanya, kwa hivyo sijafanya chochote. "
+                      "Jaribu kwa Kiingereza kifupi, kama \"volume 30\".")
+
+
+def limits_note(able=frozenset()) -> str:
     """What the model is told about itself on every chat turn."""
-    limits = "; ".join(item.limit for item in NO_PATH)
-    return (
+    limits = "; ".join(item.limit for item in NO_PATH if item.id not in able)
+    handled = (
+        "The program around you, not you, finds, lists and opens files, folders, "
+        "projects and apps, changes sound and brightness, plays or pauses media, takes "
+        "screenshots and sets reminders. It did not recognise this message as one of "
+        "those. Never say you lack access to files. If the user wants one of those, "
+        "say how to ask, for example \"find my essay\" or \"open Firefox\". "
+        if able else "")
+    return handled + (
         "WHAT YOU CANNOT DO: your reply is only text; writing it performs no "
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "
         "check or follow up on anything later. Never say or imply that you did, "

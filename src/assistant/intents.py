@@ -611,11 +611,19 @@ _SPOKEN = (
 
 
 def spoken_capability_answer(report: dict | None = None, *,
-                             probes: dict | None = None) -> str:
+                             probes: dict | None = None, desk: bool = False) -> str:
     """"What can you do?" in chat: short enough to say, still only proven claims."""
     report = report or capability_report(probes=probes)
     have = {entry["id"] for entry in report["available"]}
     can = [text for ids, text in _SPOKEN if have.issuperset(ids)]
+    if desk:
+        can[:1] = ["find and open your files, projects and apps",
+                   "set reminders, alarms and timers",
+                   "change the volume and brightness, and play or pause music"]
+        return ("I can " + ", ".join(can[:-1]) + ", and " + can[-1]
+                + ". And talk things through.\nI can't yet see a calendar, send messages, "
+                "make calls, control other devices, pay for things, or check live info "
+                "like the weather.")
     return ("I can " + ", ".join(can[:-1]) + (", and " if len(can) > 1 else "")
             + "".join(can[-1:]) + ". And talk things through.\n"
             "I can't yet set reminders or alarms, see a calendar, send messages, make "

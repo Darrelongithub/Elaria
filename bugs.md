@@ -105,6 +105,18 @@ alive receipt bookkeeping gap · S-C5 backup purge target when
 |---|---|---|---|
 | BUG-HW9 | `gemini_client.py` (`generate_audio` Live transport) + `tts.py` (no fidelity check) | **Her spoken words are not her written words** (owner hardware proof, 2026-11-27). Stored reply: "Darrel. Unless you changed it in the last five minutes." The played + cached audio (`voice-cache/speech-09d253dee254acee2f4a.wav`, owner-confirmed on replay) says instead: "I definitely haven't changed it, Darrel. Good to know — how are you doing today?" Root cause: speech synthesis opens a Gemini Live session (`response_modalities=["AUDIO"]`, voice Flare) and sends the reply text as a conversational user turn (`send_client_content(turns={"role":"user", parts:[{"text": text}]})`). A Live conversational model ANSWERS a user turn; it does not read it aloud. So every online spoken reply is an unrecorded second improvisation by a different model than the one that wrote (and the store kept) the reply — explaining the owner's "she speaks nonsense" while transcripts and stored replies are sane. The transport even requests `output_audio_transcription` but nothing compares it against the source text before the audio is played/cached. Fix requirements: audio that reaches the speaker must be verifiably the stored reply — capture the render's own output transcription, compare against the source (normalised), and on mismatch refuse playback with the F33 labelled-text outcome + `speech.mismatch` journal (never play an unverified improvisation; streaming-to-ear before verification must not bypass the gate). A dedicated verbatim TTS route or a system-instructed read-exactly Live prompt may be part of the fix, but the acceptance gate is the transcription match, not the prompt's good intentions. | OPEN → FIX-HW9 |
 
+## Found and fixed 2026-12-24 (owner laptop)
+
+| ID | Where | Failure | Status |
+|---|---|---|---|
+| BUG-V1 | `tts.py`, `listener.py` | Gemini sent no transcript for 5 of 8 good renders, so the fidelity gate muted them | FIXED — a local listener checks the audio itself; one retake; unverified audio is still never played |
+| BUG-V2 | `gemini_client.py` | One stalled Live session cost the full 30 s | FIXED — each wait is bounded, one fresh try; long replies render as two halves at once |
+| BUG-V3 | `transcribe.py`, `capture.py` | The microphone was read only after the Live connection opened: the first seconds were lost, short commands entirely | FIXED — `EarlyFrames`; checked with recorded speech, a person at the microphone is still to do |
+| BUG-V4 | `transcribe.py` (`SilenceLadder`) | Fixed 0.01 gate sits below a noisy room (0.013), so silence was never detected | FIXED — the gate follows the room |
+| BUG-V5 | `hotword.py` | "Ellaria", "Hilaria", "Elijah" were not her, so clock questions went to the model and came back wrong | FIXED |
+| BUG-V6 | `initiative.py` | Urgent knocks used `notify-send -u urgent`, which it rejects: none ever appeared | FIXED — `critical` |
+| BUG-V7 | `daemon.py` (`_ask`) | With no discovery roots a read errand reported "completed" having read nothing | FIXED when `[desk]` is on; `assist errand start` without roots still does it |
+
 ## Hunt scoreboard
 
 30 reproduced bugs (5 P0 · 19 P1 · 6 P2… see tables) + 13

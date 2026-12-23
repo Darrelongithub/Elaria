@@ -21,6 +21,7 @@ total confidence, so the wake phrase only counts at the very start of the turn.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 # Longest first so "hey elaria" wins over "elaria".
@@ -38,6 +39,13 @@ class WakeMatch:
     is_checkin: bool     # "Elaria" (or "hey Elaria") alone: a check-in, not a command
 
 
+#: What the transcriber has written for her name, from real sessions. The ones
+#: that are also people's names only count when a comma shows they are addressed.
+_MISHEARD = re.compile(
+    r"(?:(?:hey|ok|okay|hi)[\s,]+)?(?:(?:ellaria|elariah|alaria|ilaria|elarya)\b|"
+    r"(?:hilaria|hillaria|elijah|eliria)(?=\s*[,:!?]))", re.IGNORECASE)
+
+
 def match_wake(text: str) -> WakeMatch | None:
     """Start-anchored wake match, or None. Mid-sentence mentions never trigger."""
     stripped = (text or "").strip()
@@ -52,6 +60,11 @@ def match_wake(text: str) -> WakeMatch | None:
             continue  # "Elariaish …" — not a wake phrase
         remainder = tail.lstrip(_SEPARATORS).strip()
         return WakeMatch(phrase=phrase, remainder=remainder,
+                         is_checkin=not remainder)
+    misheard = _MISHEARD.match(stripped)
+    if misheard:
+        remainder = stripped[misheard.end():].lstrip(_SEPARATORS).strip()
+        return WakeMatch(phrase="elaria", remainder=remainder,
                          is_checkin=not remainder)
     return None
 

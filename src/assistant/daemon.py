@@ -42,6 +42,9 @@ from .config import DEFAULTS, Config, load_config, load_humour_profile
 from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
+from .desk import AREAS as DESK_AREAS
+from .desk import VIA as DESK_VIA
+from .desk import Desk, aloud
 from .disclosure import (
     DisclosureService,
     detect_company_command,
@@ -59,8 +62,8 @@ from .persona import (
     PersonaGovernor,
     TurnContext,
     build_chat_prompt,
-    chat_reply_violation,
     character_note,
+    chat_reply_violation,
     checkin_reply,
     daemon_now_stamp,
     reads_heavy,
@@ -336,6 +339,8 @@ class Daemon:
         from .embeddings import make_embedder
         from .memory import Memory
         self.memory = Memory(self.store, make_embedder(config))
+        self._reminder_wake = asyncio.Event()
+        self.desk = Desk(config, self.store, on_reminder=self._wake_reminders)
         from .errand import ErrandRunner
         from .reach.service import ReachService
         from .reach.surface import InterestingnessGate
@@ -1189,6 +1194,7 @@ class Daemon:
             "ping": self._ping,
             "status": self._status,
             "cost": self._cost,
+            "tasks": self._tasks,
             "ack": self._ack,
             "halt": self._halt,
             "resume": self._resume,
@@ -1347,8 +1353,7 @@ class Daemon:
                 import shlex
 
                 from .browser_link.browser_mcp_host import BrowserMcpHost
-                from .browser_link.mcp_client import (McpClient,
-                                                      SubprocessLineTransport)
+                from .browser_link.mcp_client import McpClient, SubprocessLineTransport
                 from .browser_link.transport import ScopedTabTransport
 
                 command = section.get("browser_mcp_server")
@@ -1513,9 +1518,8 @@ class Daemon:
         interval = self._relay_poll_interval()
         judge = self._build_owner_judge()
         try:
+            from .hands.core import ConversationTarget, InstructionClause, OwnerInstructions
             from .owner_judge import owner_judgment_policy
-            from .hands.core import (ConversationTarget, InstructionClause,
-                                     OwnerInstructions)
         except Exception:
             raise PermissionError(
                 "the judge cannot run: judge module unavailable"
@@ -1946,6 +1950,7 @@ class Daemon:
         if state_dir is None:
             raise RuntimeError("relay durable storage is not configured")
         from pathlib import Path
+
         from .browser_link.storage import SQLiteSessionStorage
         from .browser_link.transport import ScopedTabTransport
 
@@ -2987,6 +2992,92 @@ class Daemon:
         await self.broadcast({"event": "knock.changed", "knock": result["knock"],
                               "action": "retired" if result["retired"] else "ignored"})
         return result
+
+    async def _read_for(self, text: str, *, offline: bool
+                        ) -> tuple[str, str, str | None] | None:
+        """Read one named file and answer from it: plain code, then one model call."""
+        found = await asyncio.to_thread(self.desk.file_question, text)
+        if found is None:
+            return None
+        from .desk import file_prompt, readable_text
+
+        never = list(self.config.section("privacy").get("never_send_to_cloud") or [])
+        content, problem = await asyncio.to_thread(readable_text, found, never)
+        if problem:
+            return problem, DESK_VIA, None
+        if offline:
+            return (f"I found {found['name']}, but I'm offline and need Gemini to read it.",
+                    DESK_VIA, None)
+        try:
+            result = await self._generate(
+                file_prompt(text, found["name"], content),
+                purpose="user_turn", is_user_turn=True)
+        except TimeoutError:
+            return f"I found {found['name']}, but Gemini didn't answer in time.", DESK_VIA, None
+        answer = str(result.text or "").strip()
+        if not answer:
+            return f"I found {found['name']}, but got no answer about it.", DESK_VIA, None
+        return f"{answer}\n(From {found['name']}.)", "gemini-file", result.model
+
+    def _desk_areas(self) -> frozenset:
+        return DESK_AREAS if self.desk.enabled else frozenset()
+
+    def _wake_reminders(self) -> None:
+        """Called from the desk's worker thread when a reminder is added."""
+        loop = self._reminder_loop_ref
+        if loop is not None:
+            loop.call_soon_threadsafe(self._reminder_wake.set)
+
+    _reminder_loop_ref = None
+
+    async def _reminder_loop(self) -> None:
+        """Deliver reminders when due, including any missed while switched off."""
+        self._reminder_loop_ref = asyncio.get_running_loop()
+        while True:
+            self._reminder_wake.clear()
+            wait = 30.0         # short enough that waking from sleep is noticed
+            try:
+                for reminder in self.store.reminders(due_by=time.time()):
+                    await self._deliver_reminder(reminder)
+                upcoming = self.store.reminders()
+                if upcoming:
+                    wait = min(wait, max(0.2, upcoming[0]["due"] - time.time()))
+            except Exception as exc:      # one bad row must not stop the others
+                print(f"[assistd] reminder check failed: {exc}", flush=True)
+            try:
+                await asyncio.wait_for(self._reminder_wake.wait(), wait)
+            except TimeoutError:
+                pass
+
+    async def _deliver_reminder(self, reminder: dict) -> None:
+        from .initiative import notify_reminder
+
+        late = time.time() - reminder["due"]
+        text = ("You have a reminder." if self.disclosure.company()
+                else reminder["text"][:1].upper() + reminder["text"][1:] + ".")
+        if late > 120 and not reminder["tries"]:
+            due = datetime.fromtimestamp(reminder["due"])
+            text = f"Late, this was for {due:%-I:%M %p}: {text}"
+        problem = await asyncio.to_thread(notify_reminder)
+        if problem:
+            tries = self.store.retry_reminder(reminder["id"], time.time() + 30)
+            log_event("reminder.failed", level="error", verdict="retrying",
+                      detail=f"reminder={reminder['id']}; try={tries}; {problem[:120]}")
+            if tries == 1:
+                await self._maybe_speak_reply(text, {"speak": True})
+            if tries >= 20:
+                self.store.close_reminders([reminder["id"]], "failed")
+            return
+        self.store.close_reminders([reminder["id"]], "done")
+        log_event("reminder.delivered", verdict="shown",
+                  detail=f"reminder={reminder['id']}; late_s={late:.0f}")
+        await self.broadcast({"event": "reminder.due", "id": reminder["id"]})
+        if not self.presence.status().enabled:
+            await self._maybe_speak_reply(text, {"speak": True})
+
+    async def _tasks(self, params: dict) -> dict:
+        limit = max(1, min(1000, int(params.get("limit") or 200)))
+        return {"tasks": self.store.task_log(limit)}
 
     async def _knock_due_loop(self) -> None:
         """Wake the user's own commitments when they come due (§19.2).
@@ -5389,7 +5480,7 @@ class Daemon:
             prompt = self.showoff.build_guest_prompt(text)
             prompt, gen_config = build_chat_prompt(
                 prompt, daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}"))
             connectivity = await self._connectivity_snapshot()
             if connectivity.is_offline:
                 reply = ("I'm offline, so the demo is text-only right now — "
@@ -5672,6 +5763,26 @@ class Daemon:
                 self._background_tasks.discard(task)
 
     async def _ask(self, params: dict) -> dict:
+        """One request, timed: how long, how many model calls, any question back."""
+        started, before = time.monotonic(), self.store.last_llm_call_id()
+        result: dict = {}
+        try:
+            result = await self._answer_turn(params)
+            return result
+        finally:
+            try:
+                reply = str(result.get("reply") or "")
+                self.store.log_task(
+                    ts=iso_now(), message_id=result.get("user_message_id"),
+                    via=result.get("via"), ms=(time.monotonic() - started) * 1000,
+                    after_call=before, questions=int(reply.rstrip().endswith("?")),
+                    ok=bool(reply) and result.get("via") not in (
+                        "local-timeout-fallback", "local-no-path", "local-refused"))
+            except Exception as exc:        # a lost log line must not lose the answer
+                print(f"[assistd] task log failed: {exc}", flush=True)
+
+    async def _answer_turn(self, turn: dict) -> dict:
+        params = turn
         """Conversational turn on the §13.4 ladder: governor (local) →
         exact/grammar intents (local) → memory recall (local) → and only
         then the cheapest-first harness with assembled context (§17).
@@ -5792,7 +5903,15 @@ class Daemon:
         # Things nothing in this build can do are answered here, not improvised
         # by a model that would say "Done." (honesty.py). A question about the
         # calendar still goes on when a stored fact may hold the answer.
-        refusal = (no_path_request(route_text)
+        if reply is None and not params.get("errand"):
+            done = await asyncio.to_thread(self.desk.handle, route_text)
+            if done is not None:
+                reply, via = done.text, DESK_VIA
+        if reply is None and self.desk.enabled and not params.get("errand"):
+            read = await self._read_for(route_text, offline=connectivity.is_offline)
+            if read is not None:
+                reply, via, model = read
+        refusal = (no_path_request(route_text, able=self._desk_areas())
                    if reply is None and not params.get("errand") else None)
         if refusal is not None and refusal.whole and not (
                 refusal.area == "calendar" and any(
@@ -5805,6 +5924,11 @@ class Daemon:
             from .errand import is_errand_instruction
 
             wants_errand = bool(params.get("errand")) or is_errand_instruction(route_text)
+            if (wants_errand and self.desk.enabled and not params.get("errand")
+                    and not params.get("roots") and not self.config.discovery_roots()):
+                # With nowhere allowed to look it would "complete" having read nothing.
+                wants_errand = False
+                reply, via = ("I couldn't tell which file you mean. Which one?", DESK_VIA)
             if wants_errand:
                 errand_started = self.errands.start(
                     route_text,
@@ -5844,12 +5968,13 @@ class Daemon:
                 # evidence that something was set.
                 honest_turns = [
                     m for i, m in enumerate(prior_turns)
-                    if m.get("role") != "assistant"
+                    if str(m.get("via") or "") != DESK_VIA      # file names stay here
+                    and (m.get("role") != "assistant"
                     or not str(m.get("via") or "").startswith("gemini")
                     or not honest_reply(
                         str(m.get("text") or ""),
                         str(prior_turns[i - 1].get("text") or "") if i else "",
-                        receipts=receipts)["changed"]
+                        receipts=receipts)["changed"])
                 ]
                 safe_turns = [
                     m for m in honest_turns[-6:]
@@ -5899,11 +6024,11 @@ class Daemon:
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
-                limits_note=limits_note(),
+                limits_note=limits_note(self._desk_areas()),
                 character=(None if unparsed_command else
                            character_note(self.governor.profile, decision, wit=wit)),
                 daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}"))
             # For offline we still queue the full prompt (system + body) so
             # replay on reconnect is faithful
             if connectivity.is_offline:
@@ -6008,7 +6133,8 @@ class Daemon:
                               "channel": channel, "role": "assistant"})
         # Speech is async after response: return promptly, synthesize in background (BUG1)
         # This bounds Live work and prevents console.say hanging on slow TTS
-        speech = await self._maybe_speak_reply(reply, params)
+        speech = await self._maybe_speak_reply(
+            aloud(reply) if via in (DESK_VIA, "gemini-file") else reply, params)
         if params.get("reaction"):
             self.governor.note_user_reaction(str(params["reaction"]))
             self._save_relationship_state()
@@ -6428,7 +6554,8 @@ class Daemon:
 
             enabled = self.config.section("nus_pointer").get("enabled") is True
             return (await asyncio.to_thread(
-                spoken_capability_answer, probes={"point": enabled}),
+                spoken_capability_answer, probes={"point": enabled},
+                desk=self.desk.enabled),
                 "local-intent", None)
         if intent.kind == "confirm":
             return (await asyncio.to_thread(self._confirm_last), "local-intent", None)
@@ -6557,6 +6684,10 @@ class Daemon:
                              on_disconnect=self._subscribers.discard)
         connectivity_task = asyncio.create_task(self._connectivity_loop())
         knock_task = asyncio.create_task(self._knock_due_loop())
+        reminder_task = asyncio.create_task(self._reminder_loop())
+        if self.desk.enabled:
+            self._track_task(asyncio.create_task(
+                asyncio.to_thread(self.desk.index.ensure)))
         # WP0 watchdog (§4.2): auto-close a PTT/live session past the ceiling
         # with a visible marker (a missed release once held the mic ~9 min).
         watchdog_task = asyncio.create_task(self._session_watchdog_loop())
@@ -6575,6 +6706,7 @@ class Daemon:
                 await stop.wait()
         finally:
             await self.aclose(extra_tasks=(connectivity_task, warm_task, knock_task,
+                                           reminder_task,
                                            watchdog_task))
 
     async def aclose(self, *, extra_tasks=()) -> None:

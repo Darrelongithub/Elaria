@@ -58,6 +58,7 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
         ["relay", "archive", "session-1", "fanout-1", "--confirm"],
         ["status"],
         ["cost"],
+        ["tasks", "--limit", "5"],
         ["talk", "hello"],
         ["console", "--json"],
         ["class", "status"],
