@@ -581,7 +581,10 @@ class Daemon:
                 mode=str(getattr(config, "gemini_mode", "mock")),
             )
         self._eye = sight.Eye()
-        self.helper = helper.Helper(config.section("helper"), socket=config.socket_path)
+        self.helper = helper.Helper(
+            config.section("helper"), fetch=self._job_reads, laptop=self._job_does)
+        self.helper.brain.note = lambda model, how, took: log_event(
+            "helper.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._nus_pointer = Pointer(
             self._nus_surface,
             config=config,
@@ -1344,7 +1347,6 @@ class Daemon:
             "file.inspect": self._file_inspect,
             "file.read": self._file_read,
             "ask": self._ask,
-            "desk.do": self._desk_do,
             "nus.point": self._nus_point,
             "phone.status": self._phone_status,
             "phone.inbox": self._phone_inbox,
@@ -3215,7 +3217,8 @@ class Daemon:
             log_event("helper.failed", level="error", detail=type(exc).__name__)
             outcome = helper.Outcome(False, "I couldn't get that job going.", [])
         log_event("helper.finished", verdict="done" if outcome.ok else "not done",
-                  detail=f"job={job.number}; files={len(outcome.files)}; s={time.monotonic() - job.began:.0f}")
+                  detail=f"job={job.number}; files={len(outcome.files)}; s={time.monotonic() - job.began:.0f}; "
+                         f"brains={','.join(sorted(set(self.helper.brain.used)))}")
         if job.stopped:
             return
         text = outcome.said
@@ -3223,7 +3226,7 @@ class Daemon:
             self.desk.show([job.folder / name for name in outcome.files])
         if self.disclosure.company():
             text = "That job is finished." if outcome.ok else "That job didn't finish."
-        self.sessions.append("assistant", text, channel="job", via="claude-job", ts=iso_now())
+        self.sessions.append("assistant", text, channel="job", via="own-job", ts=iso_now())
         await self.broadcast({"event": "job.finished", "id": job.number, "ok": outcome.ok})
         for _ in range(20):
             if not self._calling_now():
@@ -3232,17 +3235,22 @@ class Daemon:
         if not self.presence.status().enabled:
             await self._maybe_speak_reply(text, {"speak": True})
 
-    async def _desk_do(self, params: dict) -> dict:
-        """One command from a running background job. Checked here, not there."""
-        self._require_ipc_owner()
-        folder = Path(str(params.get("folder") or "")).resolve()
-        if not any(folder == job.folder.resolve() for job in self.helper.jobs.values()):
-            raise PermissionError("no such job is running")
+    async def _job_reads(self, url: str) -> str:
+        """A page for a background job, through the same guarded reader as ever."""
+        got = await self.reach.fetch(url)
+        if got.doc is None:
+            return f"Error: couldn't read that page ({got.terminal.value}). Try another."
+        return f"{got.doc.title}\n{got.doc.text}"
+
+    async def _job_does(self, job, command: str) -> tuple[str, bool]:
+        """One laptop command from a background job. Checked here, not by the model."""
+        if job.number not in self.helper.jobs or job.stopped:
+            return "that job is over", False
         if is_halted(self.config.socket_path.parent) or self.showoff.status().get("active"):
-            raise PermissionError("the laptop is not to be touched right now")
-        done = await asyncio.to_thread(self.desk.for_job, str(params.get("command") or ""), folder)
+            return "the laptop is not to be touched right now", False
+        done = await asyncio.to_thread(self.desk.for_job, command, job.folder)
         log_event("helper.laptop", verdict="done" if done.ok else "refused", detail=done.kind)
-        return {"text": done.text, "ok": done.ok}
+        return done.text, done.ok
 
     async def _do_instead(self, reply: str, text: str) -> tuple[str, str, str | None] | None:
         """"Just say circle the word blueprint": she understood, so she does it.

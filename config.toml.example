@@ -589,14 +589,15 @@ country_code = ""
 
 [helper]
 # Whole jobs ("research X and make me a page about it") done in the background by
-# Claude Code, which must be installed and signed in here; it uses that plan's
-# limits, and the request and what it reads go to Anthropic. A job gets the web,
-# its own folder under ~/Elaria Jobs and her easily undone commands: no shell, no
-# mail, no clicking. browser also lets it open and read tabs in your own Chrome.
+# her own loop. A job gets web reading (needs reach.enabled), its own folder under
+# ~/Elaria Jobs and her easily undone commands: no shell, no mail, no clicking.
+# The request and what it reads go to whichever model is thinking.
 enabled = false
-browser = false
-model = "claude-sonnet-5-6"
-command = "claude"
+# Models to think with, best first; empty uses Google's with GEMINI_API_KEY.
+# Anything that speaks the chat-completions format works, a local server included.
+# key is the NAME of an environment variable, never the key itself:
+# brains = [{ model = "some-model", url = "http://127.0.0.1:11434/v1", key = "" }]
+brains = []
 
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

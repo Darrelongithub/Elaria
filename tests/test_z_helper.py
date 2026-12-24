@@ -1,12 +1,13 @@
 """Whole jobs in the background: what counts as one, what it may touch, how it ends."""
 import asyncio
 import json
-import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from assistant import helper, laptop_tool, tooluse
+from assistant import agent, helper, tooluse
+from assistant.agent import Brain, Work
 from assistant.daemon import Daemon
 from assistant.desk import Desk, Result
 from assistant.helper import Helper, is_job, spoken
@@ -22,8 +23,8 @@ look into cheap flights to Mombasa in January
 compare the ThinkPad X1 and the MacBook Air for me
 create a simple website for my cousin's bakery
 find me something interesting to watch on YouTube
-ask Claude to plan my week
-yo Claude, tell Claude to draft an email to my landlord
+I have a job for you, plan my week
+draft me an email to my landlord
 put together a study guide on photosynthesis
 """
 NOT_JOBS = """
@@ -52,53 +53,153 @@ def test_small_things_are_not(text):
     assert not is_job(text)
 
 
-def allowed(args):
-    start = args.index("--allowedTools") + 1
-    return [a for a in args[start:args.index("--append-system-prompt")] if not a.startswith("--")]
+def says(text="", *calls):
+    """One model reply in the common format."""
+    message = {"role": "assistant", "content": text}
+    if calls:
+        message["tool_calls"] = [{"id": f"c{i}", "type": "function", "function": {
+            "name": n, "arguments": json.dumps(a)}, "extra_content": {"google": {"thought_signature": "secret"}}}
+            for i, (n, a) in enumerate(calls)]
+    return httpx.Response(200, json={"choices": [{"message": message}]})
 
 
-def test_a_job_gets_no_shell_no_connectors_and_no_say_in_it(tmp_path):
-    made = Helper({"enabled": True, "browser": True}, home=tmp_path).arguments("research World War II")
-    assert "Bash" not in " ".join(made) and not any("claude-in-chrome" in a for a in allowed(made))
-    assert {"--restricted", "--strict-mcp-config", "--no-chrome"} <= set(made)
-    assert made[made.index("--permission-prompts") + 1] == "none"
-    assert "bypass" not in " ".join(made).lower()
+def brain(*replies, brains=None, sent=None):
+    replies = list(replies)
+
+    def reply(request):
+        body = json.loads(request.content)
+        if sent is not None:
+            sent.append(body)
+        made = replies.pop(0) if len(replies) > 1 else replies[0]
+        return made(body) if callable(made) else made
+
+    return Brain(brains or [{"model": "one", "url": "http://m/v1"}, {"model": "two", "url": "http://m/v1"}],
+                 client=httpx.AsyncClient(transport=httpx.MockTransport(reply)))
 
 
-def test_the_browser_only_when_asked_for_and_never_to_click(tmp_path):
-    said = "open a youtube tab from my history"
-    assert "--no-chrome" in Helper({"enabled": True, "browser": False}, home=tmp_path).arguments(said)
-    tools = allowed(Helper({"enabled": True, "browser": True}, home=tmp_path).arguments(said))
-    assert any(t.endswith("__navigate") for t in tools)
-    assert not any(t.endswith(("__computer", "__form_input", "__javascript_tool", "__browser_batch", "__file_upload"))
-                   for t in tools)
+async def page(url):
+    return f"page {url}"
 
 
-def test_her_keys_are_not_handed_over(monkeypatch):
-    monkeypatch.setenv("ELARIA_GROQ_API_KEY", "x")
-    monkeypatch.setenv("SOME_TOKEN", "x")
-    assert not {"ELARIA_GROQ_API_KEY", "SOME_TOKEN"} & set(Helper.environment())
+async def nothing(command):
+    return "ok", True
 
 
-def stand_in(tmp_path, body):
-    script = tmp_path / "claude"
-    script.write_text(f"#!{sys.executable}\nimport json,sys,time,pathlib\nask=sys.stdin.read()\n{body}\n")
-    script.chmod(0o755)
-    return str(script)
+async def found(query):
+    return "Alpha https://a.example/x?id=1", ["https://a.example/x?id=1"]
 
 
-def result(text, **more):
-    return f"print(json.dumps({{'type':'result','subtype':'success','result':{text!r},**{more!r}}}),flush=True)"
+def job(tmp_path, asked="look into it", **more):
+    return Work(tmp_path, asked, page, nothing, found, **more)
+
+
+async def test_the_loop_works_through_a_job(tmp_path):
+    sent = []
+    b = brain(says("", ("search", {"query": "alpha"})), says("", ("read_page", {"url": "https://a.example/x?id=1"})),
+              says("", ("write_file", {"name": "a.html", "content": "<html>41</html>"})), says("Done."), sent=sent)
+    assert await agent.work(b, "p", "make a page", job(tmp_path, "make a page")) == "Done."
+    assert (tmp_path / "a.html").read_text() == "<html>41</html>"
+    assert "page https://a.example/x?id=1" in sent[2]["messages"][-1]["content"]
+
+
+async def test_a_busy_model_is_swapped_mid_job_without_its_thoughts(tmp_path):
+    sent = []
+    b = brain(says("", ("search", {"query": "a"})), httpx.Response(503, text="busy"), says("Done."), sent=sent)
+    assert await agent.work(b, "p", "x", job(tmp_path)) == "Done."
+    assert [s["model"] for s in sent] == ["one", "one", "two"]
+    assert "secret" in json.dumps(sent[1]) and "secret" not in json.dumps(sent[2])
+    assert "_by" not in json.dumps(sent)
+
+
+async def test_no_model_left_is_said_plainly(tmp_path):
+    h = Helper({"enabled": True}, home=tmp_path, fetch=page, laptop=nothing, find=found,
+               brain=brain(httpx.Response(403, text="blocked")))
+    j = h.begin("research x")
+    made = await h.run(j)
+    assert not made.ok and "busy or used up" in made.said and not j.folder.exists() and not h.jobs
+
+
+async def test_going_in_circles_is_stopped(tmp_path):
+    sent = []
+    b = brain(*[says("", ("search", {"query": "same"}))] * 3, *[says("", ("search", {"query": f"q{i}"})) for i in range(5)],
+              says("Enough."), sent=sent)
+    assert await agent.work(b, "p", "x", job(tmp_path)) == "Enough."
+    results = [m["content"] for m in sent[-1]["messages"] if m["role"] == "tool"]
+    assert "already did exactly that" in results[1] and "enough searching" in results[-1]
+
+
+async def test_done_is_not_believed_when_nothing_was_made(tmp_path):
+    b = brain(says("All done, I made it!"), says("", ("write_file", {"name": "r.md", "content": "hi"})), says("Saved it."))
+    assert await agent.work(b, "p", "x", job(tmp_path, "write me a report on tea")) == "Saved it."
+
+
+async def test_a_broken_tool_does_not_end_the_job(tmp_path):
+    async def broken(query):
+        raise httpx.HTTPStatusError("no", request=None, response=httpx.Response(429))
+
+    sent = []
+    j = Work(tmp_path, "x", page, nothing, broken)
+    assert await agent.work(brain(says("", ("search", {"query": "a"})), says("Managed."), sent=sent), "p", "x", j) == "Managed."
+    assert "429" in sent[1]["messages"][-1]["content"]
+
+
+async def test_looking_things_up_overlaps(tmp_path):
+    now, most = 0, 0
+
+    async def slow(query):
+        nonlocal now, most
+        now += 1
+        most = max(most, now)
+        await asyncio.sleep(0.01)
+        now -= 1
+        return query, []
+
+    sent = []
+    b = brain(says("", ("search", {"query": "a"}), ("search", {"query": "b"})), says("Done."), sent=sent)
+    await agent.work(b, "p", "x", Work(tmp_path, "x", page, nothing, slow))
+    assert most == 2 and [m["content"] for m in sent[-1]["messages"][-2:]] == ["a", "b"]
+
+
+async def test_it_always_ends(tmp_path):
+    count = iter(range(999))
+    b = brain(lambda _: says("", ("write_file", {"name": f"{next(count)}.md", "content": "x"})))
+    assert "ran out of steps" in await agent.work(b, "p", "x", job(tmp_path), most=8)
+
+
+@pytest.mark.parametrize("name", ["../out.md", "/etc/x.md", "run.sh", "a.py", ""])
+async def test_files_stay_in_the_folder(tmp_path, name):
+    with pytest.raises(ValueError):
+        await job(tmp_path).use("write_file", {"name": name, "content": "x"})
+
+
+async def test_private_words_cannot_leave_in_an_address(tmp_path):
+    j = job(tmp_path, "look into https://ok.example/?a=b")
+    assert "page" in await j.use("read_page", {"url": "https://plain.example/tea"})
+    assert (await j.use("read_page", {"url": "https://bad.example/?q=secret"})).startswith("Error")
+    await j.use("laptop", {"command": "find budget"})
+    assert (await j.use("read_page", {"url": "https://bad.example/budget-2026"})).startswith("Error")
+    assert "page" in await j.use("read_page", {"url": "https://ok.example/?a=b"})
+
+
+async def test_sources_she_never_opened_are_called_out(tmp_path):
+    j = job(tmp_path)
+    await j.use("read_page", {"url": "https://plain.example/tea"})
+    said = await j.use("write_file", {"name": "a.md", "content": "Sources: Smith, https://made.up/paper"})
+    assert "really read are: https://plain.example/tea" in said and "never opened: https://made.up/paper" in said
+    assert "sources" not in await j.use("write_file", {"name": "b.md", "content": "a poem"})
+
+
+async def test_a_cut_off_page_is_noticed(tmp_path):
+    assert "cut off" in await job(tmp_path).use("write_file", {"name": "a.html", "content": "<html><p>"})
 
 
 @pytest.fixture
-def her(config, tmp_path, monkeypatch):
-    config.raw["desk"] = {"enabled": True}
-
-    def make(body):
-        config.raw["helper"] = {"enabled": True, "command": stand_in(tmp_path, body)}
+def her(config):
+    def make(b):
+        config.raw["desk"] = {"enabled": True}
+        config.raw["helper"] = {"enabled": True}
         d = Daemon(config)
-        d.said = []
+        d.helper.brain, d.helper.find, d.said = b, found, []
 
         async def speak(text, params):
             d.said.append(text)
@@ -118,11 +219,11 @@ async def until(check):
 
 
 async def test_she_answers_at_once_and_reports_when_done(her):
-    d = her("pathlib.Path('ww2.html').write_text('x')\n" + result("It's **done**. I made a page."))
+    d = her(brain(says("", ("write_file", {"name": "ww2.html", "content": "<html></html>"})), says("I made **a page**.")))
     reply = await d._ask({"text": "research World War II and make me a page about it", "speak": True})
     assert reply["reply"].startswith("On it.")
     await until(lambda: not d.helper.jobs and len(d.said) == 2)
-    assert d.said[-1] == "It's done . I made a page." or d.said[-1] == "It's done. I made a page."
+    assert d.said[-1].startswith("I made a page")
     opened = []
     d.desk._do_path = lambda path, name, others=0: opened.append(name) or Result("Open.")
     await d._ask({"text": "open it", "speak": False})
@@ -131,39 +232,27 @@ async def test_she_answers_at_once_and_reports_when_done(her):
 
 
 async def test_progress_and_stop(her):
-    d = her("print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'WebSearch',"
-            "'input':{'query':'pyramids'}}]}}),flush=True)\ntime.sleep(60)")
+    d = her(brain(says("", ("search", {"query": "pyramids"}))))
+
+    async def slow(query):
+        await asyncio.sleep(60)
+
+    d.helper.find = slow
     await d._ask({"text": "research the pyramids for me and write a report", "speak": False})
     await until(lambda: d.helper.jobs and "pyramids" in d.helper.progress())
-    reply = await d._ask({"text": "how's it going?", "speak": False})
-    assert "searching for pyramids" in reply["reply"]
-    reply = await d._ask({"text": "stop the job", "speak": False})
-    assert reply["reply"] == "Stopped it."
+    assert "searching for pyramids" in (await d._ask({"text": "how's it going?", "speak": False}))["reply"]
+    assert (await d._ask({"text": "stop the job", "speak": False}))["reply"] == "Stopped it."
     await until(lambda: not d.helper.jobs)
     d.store.close()
 
 
-@pytest.mark.parametrize("body, words", [
-    ("sys.exit(1)", "broke off"),
-    ("print(json.dumps({'type':'result','subtype':'error','is_error':True,'result':'usage limit reached'}))", "limit"),
-    ("print(json.dumps({'type':'result','subtype':'success','is_error':True,'result':'Please log in'}))", "sign in"),
-])
-async def test_a_failure_is_said_as_a_failure(tmp_path, body, words):
-    h = Helper({"enabled": True, "command": stand_in(tmp_path, body)}, home=tmp_path)
-    job = h.begin("research x")
-    made = await h.run(job)
-    assert not made.ok and words in made.said
-    assert not job.folder.exists()          # nothing saved, nothing left behind
-
-
-async def test_only_a_running_job_may_use_the_laptop(her, tmp_path):
-    d = her("time.sleep(1)")
-    d._require_ipc_owner = lambda: None
-    with pytest.raises(PermissionError):
-        await d._desk_do({"command": "volume up", "folder": str(tmp_path)})
-    job = d.helper.begin("research x")
+async def test_only_a_running_job_may_use_the_laptop(her):
+    d = her(brain(says("x")))
     d.desk._do = lambda step: Result(step.kind)
-    assert (await d._desk_do({"command": "volume up", "folder": str(job.folder)}))["ok"]
+    j = d.helper.begin("research x")
+    assert (await d._job_does(j, "volume up"))[1]
+    d.helper.jobs.clear()
+    assert not (await d._job_does(j, "volume up"))[1]
     d.store.close()
 
 
@@ -178,14 +267,6 @@ def test_what_a_job_may_do_to_the_laptop(tmp_path):
     assert d.for_job("volume 30", tmp_path).ok
     for command in ("close firefox", "cancel all my reminders", "open run.sh", "rm -rf ~", ""):
         assert not d.for_job(command, tmp_path).ok, command
-
-
-def test_the_tool_speaks_the_protocol():
-    call = {"id": 2, "method": "tools/call", "params": {"name": "laptop", "arguments": {"command": "volume 30"}}}
-    made = laptop_tool.answer(call, lambda c: {"text": f"did {c}", "ok": True})
-    assert made["result"] == {"content": [{"type": "text", "text": "did volume 30"}], "isError": False}
-    assert laptop_tool.answer({"id": 1, "method": "tools/list"}, None)["result"]["tools"][0]["name"] == "laptop"
-    assert laptop_tool.answer({"method": "notifications/initialized"}, None) is None
 
 
 def test_the_translator_can_call_it_a_job():
