@@ -929,11 +929,55 @@ def _hotword_enroll(config, record=None, ask=None) -> int:
     return 0
 
 
+def _hotword_learn(config, record=None, ask=None, takes: int = 20) -> int:
+    """Real recordings of her name: what the detector was never taught from."""
+    import wave
+
+    from .capture import frame_rms
+    from .denoise import Denoiser
+
+    record, ask = record or _record_pcm, ask or input
+    folder = Path(config.data_dir) / "persona" / "name-takes"
+    print(f"{takes} times: say \"Elaria\" once after each GO, the way you'd call her.\n"
+          "Change it up: near, far, quiet, loud, tired. Leave the usual noise on.\n"
+          f"The recordings stay on this laptop, in {folder}.")
+    ask("[Enter] to start ")
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    kept = 0
+    for number in range(1, takes + 1):
+        print(f"  {number:2}/{takes}  GO", end="", flush=True)
+        try:
+            pcm = record(config, 2.2)
+        except OSError as exc:
+            print(f"\nThe microphone can't be opened: {exc}", file=sys.stderr)
+            return 1
+        cleaner, voiced = Denoiser(), 0
+        for at in range(0, len(pcm) - 959, 960):
+            voiced += frame_rms(cleaner.feed(pcm[at:at + 960])) >= 0.004
+        if voiced * 0.03 < 0.2:
+            print("   didn't hear you")
+            continue
+        path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{number:02}.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(pcm)
+        path.chmod(0o600)
+        kept += 1
+        print("   ok")
+    print(f"\nKept {kept}. The name detector still has to be retrained on them.")
+    return 0 if kept else 1
+
+
 def _hotword_command(args, config) -> int:
     """Wake-knock package: status / arm / disarm / clip purge."""
     action = args.hotword_action
     if action == "enroll":
         return _hotword_enroll(config)
+    if action == "learn":
+        return _hotword_learn(config)
     params: dict = {}
     if action == "start" and getattr(args, "unsafe_energy_test", False):
         params["unsafe_energy_test"] = True
@@ -2932,6 +2976,8 @@ def build_parser() -> argparse.ArgumentParser:
              "listening")
     hotword_sub.add_parser(
         "enroll", help="learn your voice: five short sentences at the mic")
+    hotword_sub.add_parser(
+        "learn", help="record yourself saying her name, to teach the detector")
     hotword_sub.add_parser("stop", help="disarm and zero the RAM buffers")
     hotword_sub.add_parser("purge", help="delete saved wake clips now")
     ptt_p.add_argument("action", choices=["start", "stop", "cancel", "toggle"])

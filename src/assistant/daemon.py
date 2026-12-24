@@ -155,6 +155,11 @@ def _louder(frame: bytes, gain: float) -> bytes:
                              for s in samples)).tobytes()
 
 
+async def _already() -> bool:
+    """`_wake_line` waits for a yes; a call that was heard already is one."""
+    return True
+
+
 def _is_verified_attending(result) -> bool:
     """True only for a VERIFIED, high-confidence, scored ATTENDING verdict.
 
@@ -445,6 +450,9 @@ class Daemon:
         # instead, so half-duplex (`_MutedCapture`, PTT) is inherited, not
         # raced. A busy mic drops the session silently, before any bytes move.
         self._wake_listen_task: asyncio.Task | None = None
+        #: Call-then-talk: the answer being worked on, and the early transcriber.
+        self._call_task: asyncio.Task | None = None
+        self._call_line: asyncio.Future | None = None
         self._wake_listen_stop: asyncio.Event | None = None
         self._wake_listen_source: object | None = None
         self._wake_listen_session_id: str | None = None
@@ -3483,15 +3491,103 @@ class Daemon:
             finally:
                 self._track_task(asyncio.ensure_future(self._drop_line(line)))
 
-    async def _wake_chime(self) -> None:
-        """"Yes?" as a short soft tone. Words would close the microphone."""
+    # -- anyone may call her; only the owner is answered ----------------------
+    def _call_listener(self):
+        """The call-then-talk listener, or None for the older owner-only wake."""
+        hotword = self.config.section("hotword")
+        if hotword.get("anyone_can_call") is not True or self.wake_guard.keyword_model is None:
+            return None
+        from .calling import CallListener
+        from .denoise import Denoiser
+
+        cleaner = Denoiser()
+        if not cleaner.available:
+            print(f"[assistd] calling needs the noise filter: {cleaner.why_not}", flush=True)
+            return None
+        return CallListener(self.wake_guard.keyword_model, cleaner,
+                            threshold=float(hotword.get("call_threshold", 0.7)),
+                            window_s=float(hotword.get("keyword_window_s", 1.0)))
+
+    async def _call_feed(self, caller, frame: bytes) -> None:
+        busy = self._wake_capture_busy() is not None or (
+            self._call_task is not None and not self._call_task.done())
+        if busy:
+            if caller.listening:
+                caller.forget()
+                await self._call_over(None)
+            return
+        look = asyncio.ensure_future(asyncio.to_thread(caller.feed, frame))
+        try:
+            event = await asyncio.shield(look)
+        except asyncio.CancelledError:
+            await asyncio.wait({look})          # or it could refill what we drop
+            raise
+        except Exception as exc:
+            self._wake_log("wake.feed_failed", error=type(exc).__name__)
+            caller.forget()
+            return
+        if event == "called":
+            guard = self.wake_guard
+            if guard._guest_door_blocked() or guard._in_class_mode():
+                caller.forget()
+                return
+            self._wake_log("wake.called")
+            self._track_task(asyncio.create_task(self._wake_chime()))
+            self._call_line = asyncio.ensure_future(self._wake_line(_already()))
+            await self._emit_capture_state("open", reason="called by name")
+        elif event == "nothing":
+            await self._call_over("nothing asked")
+        elif event == "asked":
+            request, voice = caller.request, caller.voice
+            caller.forget()
+            line, self._call_line = self._call_line, None
+            await self._emit_capture_state("armed", reason="request heard")
+            self._call_task = self._track_task(asyncio.create_task(
+                self._call_answer(request, voice, line)))
+
+    async def _call_over(self, why: str | None) -> None:
+        """Nobody asked for anything: say so in the log and hang up."""
+        line, self._call_line = self._call_line, None
+        if line is not None:
+            self._track_task(asyncio.ensure_future(self._drop_line(line)))
+        if why:
+            self._wake_log("wake.call_over", reason=why)
+            await self._emit_capture_state("armed", reason=why)
+
+    async def _call_answer(self, request: bytes, voice: bytes, line) -> None:
+        """The voice lock. Until it opens, no audio leaves this laptop."""
+        session_id = f"wake-{int(time.time() * 1000)}"
+        try:
+            score = await asyncio.to_thread(self.wake_guard.scorer.score_owner, voice)
+            if score is None or score < self.wake_guard.gate.uncertain:
+                self._wake_log("wake.other_voice", session_id=session_id)
+                await self._wake_chime(yes=False)
+                return
+            text, confidence = await self._wake_words(session_id, request, line)
+            text = self._strip_self_echo(text).strip()
+            self._wake_log("wake.heard", session_id=session_id, chars=len(text))
+            if not text:
+                await self._wake_chime(yes=False)
+            elif self._wake_capture_busy() is None:
+                await self._ask({"text": text, "speak": True, "session_id": session_id,
+                                 "voice_confidence": confidence})
+        except Exception as exc:
+            self._wake_log("wake.answer_failed", session_id=session_id,
+                           error=type(exc).__name__)
+        finally:
+            if line is not None:
+                await self._drop_line(line)
+
+    async def _wake_chime(self, *, yes: bool = True) -> None:
+        """"Yes?" as a short rising tone, "no" as a falling one."""
         player = shutil.which("pw-play")
         if player is None:
             return
         rate = 24000
         pcm = array.array("h", (
             int(2600 * math.sin(math.pi * i / (rate * 0.16)) * math.sin(
-                2 * math.pi * (660 if i < rate * 0.08 else 880) * i / rate))
+                2 * math.pi * (660 if i < rate * 0.08 else 880 if yes else 440)
+                * i / rate))
             for i in range(int(rate * 0.16)))).tobytes()
         with tempfile.TemporaryDirectory(prefix="elaria-tone-") as folder:
             path = Path(folder) / "tone.wav"
@@ -3511,7 +3607,7 @@ class Daemon:
 
         Nothing is sent on it here: the words wait for the checks at the end.
         """
-        if not await asyncio.shield(called):
+        if not await asyncio.shield(asyncio.ensure_future(called)):
             return None
         connectivity = self.dictation._connectivity()
         if connectivity and connectivity.is_offline:
@@ -3643,11 +3739,15 @@ class Daemon:
             await self._emit_capture_state("unavailable",
                                            reason=f"hotword capture unavailable: {exc}"[:256])
             return
+        caller = await asyncio.to_thread(self._call_listener)
         try:
             async for frame in source.frames():
                 if not guard.armed:
                     break
-                if self._wake_listen_source is not None:
+                if caller is not None:
+                    guard.note_frame(frame)
+                    await self._call_feed(caller, frame)
+                elif self._wake_listen_source is not None:
                     # A verified session owns the mic: its frames go there and
                     # the always-on guard stays out of the way until it closes.
                     # The ring/watchdog still see every frame — a stalled
@@ -3714,6 +3814,8 @@ class Daemon:
             # nothing is filling. Its own closer emits the state.
             if self._wake_listen_source is not None:
                 self._wake_listen_abort("hotword capture ended")
+            if caller is not None:
+                caller.forget()
             if source is not None:
                 aclose = getattr(source, "aclose", None)
                 if callable(aclose):

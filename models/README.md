@@ -146,3 +146,15 @@ free speech 0 %, TV 0 %, music 0 %, ambient 0 %.
    audio and is forbidden).
 3. A wake hit still grants **nothing**: ECAPA-TDNN verifies the command
    window (`MIN_WINDOW_S` 1.75 s, `ecapa_high` 0.75) exactly as before.
+
+# Noise filter for calling her (2026-12-24)
+
+```
+file:      gtcrn_simple.onnx
+source:    github.com/Xiaobin-Rong/gtcrn, stream/onnx_models/gtcrn_simple.onnx
+licence:   MIT, Copyright (c) 2024 Rong Xiaobin
+sha256:    b4718df6228e7bdf1a8a435cf98f838636eb2fd331acabf86ba87c5192ebcb87
+```
+
+`src/assistant/denoise.py` runs it to tell talking from background noise. The name
+detector, voice check and transcriber get the raw sound: they do worse on cleaned sound.

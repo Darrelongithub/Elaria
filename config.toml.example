@@ -327,6 +327,8 @@ retention_days = 30
 [hotword]
 phrase = "Elaria"
 autostart = false                   # true = listen for her name from login
+anyone_can_call = false             # true = anyone gets a tone; only your voice gets an answer
+call_threshold = 0.7                # how sure the name detector must be (0-1)
 sample_rate = 16000                 # wake capture sample rate
 unit_path = ""                      # installed unit path (crash-safety report); "" = standard
 ring_window_s = 2.0                 # pre-wake ring, RAM only (hard cap 2.0s)

@@ -257,6 +257,8 @@
     "reports/RPT-J-*",
     "src/assistant/hotword.py",
     "src/assistant/wake_buffers.py",
+    "src/assistant/calling.py",
+    "src/assistant/denoise.py",
     "src/assistant/wake_guard.py",
     "tests/test_bughunt_k_hotword_knock.py",
     "tests/test_bughunt_k_keyword_window.py",

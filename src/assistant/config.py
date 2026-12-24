@@ -509,6 +509,10 @@ DEFAULTS: dict = {
         "keyword_melspec_model": "",
         "keyword_embedding_model": "",
         "keyword_threshold": 0.5,
+        # True: anybody's "Elaria" gets a tone and the floor, and the voice
+        # lock judges the request. False: only the owner's voice wakes her.
+        "anyone_can_call": False,
+        "call_threshold": 0.7,
         "keyword_window_s": 1.0,
         # ECAPA backend (hardware-side): a command `cmd <clip.wav>` printing
         # {"embedding": [...]} (cosine vs ecapa_reference) or {"score": 0..1}.
