@@ -91,7 +91,7 @@ def test_quiet_real_frames_reach_spotter_while_digital_silence_stays_gated():
     guard.arm()
     silence = b"\x00\x00" * 480
     quiet_real = b"\x01\x00" * 480  # rms ~ 3.05e-5 < speech_rms (0.01), non-zero
-    for _ in range(10):
+    for _ in range(34):         # a full one-second window
         assert guard.feed(silence) is None
     assert melspec.calls == 0
     for _ in range(5 * model.EVERY_FRAMES):      # one look per EVERY_FRAMES

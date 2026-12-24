@@ -71,11 +71,13 @@ def test_talking_about_maria_is_not_transcribed_or_answered(daemon):
 
     # What the local model really wrote for these, spoken by a synthetic voice.
     for heard in ("Elaria, what time is it?", "Okay, Larry, I've turned the volume down.",
-                  "Hail area, open my desk.", "Good night. Hilaria, stop."):
+                  "Hail area, open my desk.", "Good night. Hilaria, stop.",
+                  "testing, Elaria, can you hear me?"):
         assert called_by_name(heard), heard
     for heard in ("I will call Maria about it.", "The scenario in this area is bad.",
                   "Yeah, there we are, sit the same thing.", "Malaria is serious.",
-                  "Celery is a real vegetable.", "Early area", ""):
+                  "Celery is a real vegetable.", "Early area", "Well, Larry is coming.",
+                  "So, malaria is serious.", ""):
         assert not called_by_name(heard), heard
     daemon._wake_called = lambda pcm: False
     _arm(daemon)

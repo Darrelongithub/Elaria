@@ -552,8 +552,8 @@ def enroll_owner(clips: list[bytes], scorer: EcapaCommandScorer) -> dict:
 
     The loudest 2.5 seconds of each clip, which is all a real request offers,
     is scored against a voiceprint made from the other clips. `pass_mark` is
-    what suits those scores: background noise costs a real voice about 0.2,
-    while strangers measured 0.07 or less. Nothing is written here.
+    what suits those scores. On the owner's laptop microphone they scored
+    0.35-0.55 and everything else 0.18 or less. Nothing is written here.
     """
     def loudest(pcm: bytes, size: int = 80_000, step: int = 8_000) -> bytes:
         return max((pcm[at:at + size] for at in range(0, max(1, len(pcm) - size + 1), step)),
@@ -573,10 +573,10 @@ def enroll_owner(clips: list[bytes], scorer: EcapaCommandScorer) -> dict:
     scores = [cosine(_valid_vector(scorer.embed_pcm(loudest(clip))) or [],
                      middle(vectors[:i] + vectors[i + 1:]))
               for i, clip in enumerate(clips)]
-    if min(scores) < 0.4:
+    if min(scores) < 0.25:
         raise ValueError("the recordings don't sound like one person "
                          f"(lowest match {min(scores):.2f}); try somewhere quieter")
     return {"model": ENROLL_MODEL, "dimension": len(vectors[0]),
             "centroid": middle(vectors), "clips": len(vectors),
             "scores": [round(s, 3) for s in scores],
-            "pass_mark": round(min(0.75, max(0.5, min(scores) - 0.05)), 2)}
+            "pass_mark": round(min(0.75, max(0.33, min(scores) - 0.05)), 2)}

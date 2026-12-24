@@ -364,8 +364,8 @@ class OpenWakeWordModel:
 
         samples = np.frombuffer(pcm[: len(pcm) - len(pcm) % 2],
                                 dtype=np.int16).astype(np.float32)
-        if samples.size == 0:
-            return None
+        if samples.size < 16 * 10 * (self.MEL_WINDOW + 3):
+            return None         # just switched on: too little to hold a word
         embeddings = self._embedding_frames(samples, np)
         if embeddings is None:
             return None

@@ -50,7 +50,9 @@ _MISHEARD = re.compile(
 #: "Maria", "area" and "scenario" don't fit.
 _CALLED = re.compile(
     r"(?:^|[.!?]\s+)\W*(?:(?:hey|hi|ok|okay)\W+)?h?[aeiou]*l+\s?[aeiouy]+r+[aeiouy]+\b"
-    r"|(?:^|[.!?]\s+)\W*(?:(?:hey|hi|ok|okay)\W+)?hail\s+area\b", re.IGNORECASE)
+    r"|(?:^|[.!?]\s+)\W*(?:(?:hey|hi|ok|okay)\W+)?hail\s+area\b"
+    # "Testing, Elaria, can you hear me?": mid-sentence, only spelled as a name.
+    r"|,\s*(?:(?:hey|hi|ok|okay)\W+)?h?[aei]l+[ae]ria\b", re.IGNORECASE)
 
 
 def called_by_name(heard: str) -> bool:
