@@ -78,6 +78,15 @@ def denies(reply: str) -> bool:
     return bool(_DENIAL.search(reply.replace("’", "'")))
 
 
+def told_to_say(reply: str) -> list[str]:
+    """Commands a reply tells the user to say. She should do them instead."""
+    text = reply.replace("’", "'")
+    found = re.findall(r"\b(?:say|saying|try|meant|ask me to)[:,]?\s+[\"'“]([^\"”]{3,120}?)[\"'”](?=[\s.,!?]|$)", text, _I)
+    found += re.findall(r"\b(?:just say|you meant|try saying|ask me to)\s+([^\"“”.,!?]{3,120}?)"
+                        r"(?=\s+and\s+(?:the|i|it|i'll)\b|[.,!?]|$)", text, _I)
+    return list(dict.fromkeys(" ".join(f.split()) for f in found))[:3]
+
+
 def sounds_like_a_job(text: str) -> bool:
     """Worth asking for a translation. Plain chat must not pay for one."""
     return (len(text) <= 300 and bool(_SOUNDS_LIKE_A_JOB.search(text))

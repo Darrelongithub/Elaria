@@ -40,11 +40,20 @@ AGAIN = re.compile(r"^\s*(?:(?:please|ok|okay|yes|no|can\s+you|could\s+you|just|
                    r"(?:[\s,]+(?:please|now|for\s+me))*[\s.!?]*$", _I)
 
 
+#: "Suckle the word", "Sakal Dwaad", "saklawa the": "circle the word", misheard.
+_MISHEARD = re.compile(
+    r"^\s*(?:(?:please|elaria|elara|hey|ok|okay|can\s+you)[\s,.]+)*"
+    r"(?:s[aeiou]+r?[ck]+[aeiou]*l+\w*|circ\w*|cycle|psycho)\s+(?:me\s+)?"
+    r"(?:(?:the\s+|a\s+)?(?:word|ward|wad|world|dw\w+|thew\w+)\s+|(?:the|that)\s+)(?=\w)", _I)
+
+
 def parse(text: str) -> str | None:
     """The words to look for, or None when this is not about words on the screen."""
     raw = " ".join(str(text or "").replace("’", "'").split())
     if not raw or len(raw) > 200:
         return None
+    if len(raw.split()) <= 8:
+        raw = _MISHEARD.sub("circle the word ", raw)
     ask = raw[_LEAD.match(raw).end():]
     marked = re.search(rf"\b{_MARK}\b", raw, _I)
     screen = re.search(r"\b(?:my|the|this)\s+screen\b", raw, _I)

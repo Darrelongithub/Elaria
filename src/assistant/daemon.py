@@ -3177,6 +3177,22 @@ class Daemon:
             reply = "I tried to look at your screen and couldn't. Nothing was circled."
         return reply, DESK_VIA, None
 
+    async def _do_instead(self, reply: str, text: str) -> tuple[str, str, str | None] | None:
+        """"Just say circle the word blueprint": she understood, so she does it.
+
+        Only words the user really said count, and `picked` still asks first
+        about anything that is not easily undone."""
+        for command in tooluse.told_to_say(str(reply or "")):
+            if (words := sight.parse(command)) and not tooluse.made_up(words, text):
+                log_event("tooluse.rescued", detail="sight")
+                return await self._show_for(command)
+            if tooluse.sounds_like_a_job(text) and not tooluse.made_up(command, text):
+                done = await asyncio.to_thread(self.desk.picked, [command], text)
+                if done is not None:
+                    log_event("tooluse.rescued", detail="desk")
+                    return done.text, DESK_VIA, None
+        return None
+
     async def _pick_for(self, text: str, recent: list[dict], *, offline: bool
                         ) -> tuple[str, str, str | None] | None:
         """Loose speech that sounds like a job: one model call to put it in her
@@ -6790,6 +6806,12 @@ class Daemon:
                         replacement="", turn=route_text)
                     reply = timeout_fallback_reply(route_text)
                     via = "local-timeout-fallback"
+                if (model is not None and speaker == "owner" and self.desk.enabled
+                        and not unparsed_command and not params.get("errand")):
+                    rescued = await self._do_instead(reply, route_text)
+                    if rescued is not None:
+                        reply, via, _ = rescued
+                        model = None        # what is said now is her own receipt
                 if model is not None and via != "local-timeout-fallback":
                     checked = honest_reply(
                         reply, route_text, context=f"{context}\n{history_lines}",

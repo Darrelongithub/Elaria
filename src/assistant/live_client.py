@@ -50,6 +50,14 @@ from .capture import frame_rms
 from .fixtures import FixtureStore
 
 
+#: Told to the transcriber so her commands are not heard as other words.
+COMMAND_WORDS = (
+    "Elaria", "circle", "circle the word", "highlight", "on my screen", "volume", "brightness",
+    "mute", "screenshot", "remind me", "set a timer", "set an alarm", "WhatsApp", "YouTube",
+    "Spotify", "Chrome", "scroll down", "try again",
+)
+
+
 @dataclass
 class LiveEvent:
     type: str  # interim | final | go_away | resumption | error | turn_complete
@@ -690,6 +698,10 @@ class GenaiLiveTransport:
             response_modalities=[types.Modality.TEXT],
             input_audio_transcription=types.AudioTranscriptionConfig(
                 language_codes=[],   # documented auto-detect form
+                # "circle the word" came back as "Suckle", "Sakal Dwaad" and
+                # "saklawa" (2026-12-24). Her own command words only: nothing
+                # about the user belongs in this list.
+                custom_vocabulary=list(COMMAND_WORDS),
             ),
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)

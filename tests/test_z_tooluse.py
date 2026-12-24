@@ -109,6 +109,9 @@ def test_sums_and_dates(text, answer):
     ("highlight the text open source for me", "open source"),
     ("where does it say total on my screen", "total"),
     ("Yes, you are to find the text blues blueprint.", "blues blueprint"),
+    ("Suckle the word blueprint.", "blueprint"), ("Sakal Dwaad blueprint", "blueprint"),
+    ("Elara, saklawa the blueprint.", "blueprint"), ("cycle to work tomorrow", None),
+    ("sickle cell disease", None), ("I will cycle the long route", None),
     ("find budget.xlsx", None), ("circle back to that later", None),
     ("what is the word for tired", None),
 ])
@@ -152,3 +155,13 @@ def test_a_slip_beside_the_word_still_finds_it():
                                        ("try again tomorrow with the exam", False), ("look", False)])
 def test_try_again_looks_again(text, yes):
     assert bool(sight.AGAIN.match(text)) is yes
+
+
+@pytest.mark.parametrize("reply, commands", [
+    ("It looks like you meant circle the word blueprint. Just say circle the word blueprint and "
+     "the system will do it.", ["circle the word blueprint"]),
+    ('Try "volume 30".', ["volume 30"]),
+    ("I had a good day.", []),
+])
+def test_a_command_she_recites_is_noticed(reply, commands):
+    assert tooluse.told_to_say(reply) == commands
