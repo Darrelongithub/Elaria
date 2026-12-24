@@ -1311,8 +1311,7 @@ class GeminiClient:
         gemini = self.config.section("gemini")
         backup = str(gemini.get("chat_backup") or "")
         if (not backup or backup == model or on_first_token is None
-                or model != self.config.model_for_role("chat")
-                or (gen_config or {}).get("thinking_config")):
+                or model != self.config.model_for_role("chat")):
             return await generate_async(
                 model, contents, gen_config, on_first_token=on_first_token,
                 deadline=deadline)

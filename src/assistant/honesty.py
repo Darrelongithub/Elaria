@@ -338,7 +338,9 @@ def limits_note(able=frozenset()) -> str:
         if able else "")
     if "screen" in able:
         handled += ("It also presses buttons, types, scrolls and moves windows when asked, "
-                    "for example \"click Save\" or \"in the calculator, work out 12 times 9\". ")
+                    "for example \"click Save\" or \"in the calculator, work out 12 times 9\". "
+                    "It can read the words on the screen and circle one when asked, for example "
+                    "\"circle the word total\". Never say the screen can't be seen; say how to ask. ")
     if "whatsapp" in able:
         limits = limits.replace("send emails, texts, WhatsApps or any message",
                                 "send emails, SMS or messages on other apps")

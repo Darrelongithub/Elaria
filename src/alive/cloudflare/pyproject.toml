@@ -2,17 +2,7 @@
 # Standard library only at runtime: the alive code is resolution-free pure
 # Python (hashlib/hmac/json/sqlite-free), bundled by pywrangler.
 #
-# PACKAGING HANDOFF (Z-owned root pyproject.toml — not edited by agent E):
-# pywrangler vendors this project's *dependencies*; the `alive` package
-# itself must also reach the bundle. The clean fix is for the root project
-# to package `src/alive` (hatch wheel packages += "src/alive") and for this
-# project to depend on it by path:
-#     dependencies = ["assistant"]
-#     [tool.uv.sources]
-#     assistant = { path = "../../..", editable = true }
-# Until that handoff lands, `pywrangler dev/deploy` from this directory will
-# not bundle `alive.*` — local CPython tests (tests/test_e_cloudflare_*.py)
-# are unaffected and are the verification available in-sandbox. See README.
+# The `alive` package reaches the bundle through bundle.py; see README.md.
 
 [project]
 name = "elaria-alive-worker"

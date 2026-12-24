@@ -8,10 +8,12 @@ flow (`awaiting_approval`); this Worker can never act on them itself, and
 the SMS approval flow is entirely separate (this deployment has no SMS
 path at all).
 
-**Status: experimental; do not deploy.** Tests use local doubles only. The
-conditional R2 API/FFI and D1 batch behavior need verification in actual
-workerd, along with independent security and concurrency review. Packaging
-is incomplete. No Cloudflare deployment or live Meta send was performed.
+**Status: runs in Cloudflare's local runtime; never deployed.** On 2026-12-24 the
+bundle ran under `pywrangler dev` (workerd, local D1 and R2, made-up
+credentials): the verify handshake, refusal of unsigned posts, an owner and a
+stranger message, a repeated message, envelopes reaching R2, and the scheduled
+tick with its heartbeat. Real D1/R2, real Meta delivery and concurrency on
+Cloudflare are still unproven, and it has had no independent security review.
 
 ## Architecture
 
@@ -38,23 +40,21 @@ metadata for 30 days; unpushed envelopes are never purged (the D1 copy
 may be the only copy). The laptop prunes its own side after receipts, as
 before.
 
-## Before deploying — two handoffs (not code changes)
+## Packaging
 
-1. **Ownership**: `OWNERS.yaml` has no Cloudflare paths. This patch asks
-   agent Z (root `pyproject.toml`/packaging) to own the bundle wiring
-   below, and the repo owner to add the paths to `OWNERS.yaml`.
-2. **Packaging**: `pywrangler` bundles this project's *dependencies*, not
-   the local `alive` package. The root project must package `src/alive`
-   (hatch wheel `packages` += `src/alive`) and this directory's
-   `pyproject.toml` must depend on it by path (commented suggestion in
-   that file). Until then, `pywrangler deploy` from here will not bundle
-   `alive.*`. Local CPython tests are unaffected.
+`pywrangler` packs only what sits beside the entry file, so build a folder first:
+
+    python3 src/alive/cloudflare/bundle.py ~/.cache/elaria-cf/build --d1 <database id>
+
+Run `uv sync`, then `pywrangler dev` or `pywrangler deploy`, inside that folder.
+The first run needs Cloudflare's Python build: set
+`UV_PYTHON_DOWNLOADS=automatic` once.
 
 ## Owner deploy steps (when ready)
 
 1. Create the account resources the owner controls:
-   `wrangler d1 create elaria-alive` → put the printed `database_id` into
-   `wrangler.jsonc` (replacing the placeholder zero id), and
+   `wrangler d1 create elaria-alive` → give the printed `database_id` to
+   `bundle.py --d1`, and
    `wrangler r2 bucket create elaria-alive`.
 2. Apply the schema once: `wrangler d1 migrations apply elaria-alive --remote`
    (the Worker also runs `CREATE TABLE IF NOT EXISTS` on cold start, so
@@ -64,7 +64,7 @@ before.
    `ALIVE_WA_TOKEN`, `ALIVE_WA_APP_SECRET`, `ALIVE_VERIFY_TOKEN`.
    Optional operations secrets: the `ALIVE_MAX_*`/retention values are
    already in `wrangler.jsonc` `vars`.
-4. `pywrangler deploy` (after handoff 2 lands).
+4. `pywrangler deploy` in the build folder.
 5. In the Meta app: subscribe the app to the Worker URL's webhook
    (`/webhook`), set the verify token to `ALIVE_VERIFY_TOKEN`, and point
    the WhatsApp callback at it. Meta requires the callback over HTTPS —
@@ -92,11 +92,8 @@ ambiguous sends never repeated, backoff, window expiry, caps, purge,
 reminder firing/crash/caps, heartbeat/lease, and the laptop review flow
 consuming Cloudflare envelopes (`awaiting_approval`, proposals held).
 
-**Not proven:** workerd/Pyodide execution of the bundle (the sandbox
-cannot fetch the Pyodide snapshot — see
-`reports/RPT-E-d1-workers-emulator-20261215.md`), real D1/R2 behaviour
-under the Workers runtime, Meta delivery/billing behaviour, or the
-packaging handoff. First deploy should be treated as the smoke test:
+**Not proven:** real D1/R2 behaviour under load and Meta delivery/billing. First
+deploy should be treated as the smoke test:
 one owner test message in, check D1 rows + R2 object + laptop queue,
 then enable alongside (not instead of) the single-host service until it
 has earned trust.

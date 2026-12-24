@@ -47,6 +47,8 @@ diarize = ["pyannote.audio"]
 # tflite-runtime even when given an ONNX model, breaking Fedora's cp314.
 # ECAPA remains the external command seam; training stacks stay out of this env.
 voice = ["onnxruntime>=1.24,<2"]
+# Reading words off the screen ("circle the word total"), all on this machine.
+sight = ["rapidocr>=3.10,<4", "opencv-python-headless", "onnxruntime>=1.24,<2"]
 # Compatibility for `pip install -e '.[dev]'`; uv uses the default group below.
 dev = ["pytest>=8", "ruff"]
 

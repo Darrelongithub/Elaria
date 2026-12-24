@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from . import screen as hands
+from . import tooluse
 from .discovery import EXCLUDED_DIRNAMES
 from .safety import expand, is_protected
 from .whatsapp import NotLinked, WhatsApp
@@ -872,6 +873,21 @@ class Desk:
         if result.ok and all(s.kind in _TOGETHER for s in steps):
             self._last_steps = steps
         return result
+
+    def picked(self, commands: list[str], said: str) -> Result | None:
+        """Run commands a model wrote for loose speech, or None if any won't do.
+
+        They pass the same parser as typed speech, and `tooluse.check` holds
+        their details to what was said. Anything not trivially undone is read back.
+        """
+        made = tooluse.check(commands, said, self.parse) if self.enabled else None
+        if made is None:
+            return None
+        steps, careful = made
+        if careful:
+            return self._confirm(f"Do you mean: {', then '.join(commands)}?",
+                                 lambda: self.perform(steps, ordered=True))
+        return self.perform(steps, ordered=True)
 
     def perform(self, steps: list[Step], *, ordered: bool = False) -> Result:
         """Independent steps run side by side; "then" keeps them in order."""

@@ -47,6 +47,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
+from . import sight, tooluse, workings
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
 from .disclosure import (
@@ -578,6 +579,7 @@ class Daemon:
                 purpose="nus_pointer.grounding",
                 mode=str(getattr(config, "gemini_mode", "mock")),
             )
+        self._eye = sight.Eye()
         self._nus_pointer = Pointer(
             self._nus_surface,
             config=config,
@@ -3138,6 +3140,82 @@ class Daemon:
                         f"I did those steps in {name}. The last: {made.text}"[:300]), "gemini-screen", model
         return (f"I stopped after four rounds in {name} without being sure it's finished. "
                 "Have a look.", DESK_VIA, model)
+
+    async def _show_for(self, text: str) -> tuple[str, str, str | None] | None:
+        """"Circle the word blueprint", "where's the settings button": the ring.
+
+        A control's own name is asked of the accessibility bus; anything else is
+        read off the screen here. No model is involved."""
+        from .nus_pointer import parse_point_instruction
+
+        words = sight.parse(text)
+        if words is None and self._looked_for and sight.AGAIN.match(text) \
+                and time.monotonic() - self._looked_for[0] < 180:
+            words = self._looked_for[1]
+        control = None if words else parse_point_instruction(text)
+        if words is None and control is None:
+            return None
+        if (self.config.section("nus_pointer").get("enabled") is not True
+                or is_halted(self.config.socket_path.parent)
+                or self.showoff.status().get("active")):
+            return "Pointing at the screen is switched off right now.", DESK_VIA, None
+        if control is not None:
+            outcome = await self._execute_point(text, consent_via="ask")
+            if outcome.pointed:
+                return outcome.reply, DESK_VIA, None
+            if not (control.role_hint or re.search(
+                    r"\bscreen\b|\b(?:circle|highlight|point)\b", text, re.IGNORECASE)):
+                return None             # "where can I find cheap flights" is a question
+            words = control.target_name
+        try:
+            self._looked_for = (time.monotonic(), words)
+            found, reply = await asyncio.to_thread(
+                sight.circle, words, self._eye, self._nus_surface)
+            log_event("sight.looked", verdict="found" if found else "missed")
+        except Exception as exc:
+            log_event("sight.failed", level="warn", detail=type(exc).__name__)
+            reply = "I tried to look at your screen and couldn't. Nothing was circled."
+        return reply, DESK_VIA, None
+
+    async def _pick_for(self, text: str, recent: list[dict], *, offline: bool
+                        ) -> tuple[str, str, str | None] | None:
+        """Loose speech that sounds like a job: one model call to put it in her
+        commands, checked by code. None means it was conversation after all."""
+        asked = self._tool_asked and time.monotonic() - self._tool_asked[0] < 90
+        before = self._tool_asked[1] if asked else ""
+        self._tool_asked = None
+        if offline or not (asked or tooluse.sounds_like_a_job(text)):
+            return None
+        turns = [(str(m.get("role")), str(m.get("text") or "")) for m in recent
+                 if str(m.get("via") or "") not in (DESK_VIA, "gemini-file", "gemini-screen")
+                 and not (m.get("role") == "assistant" and tooluse.denies(str(m.get("text") or "")))]
+        if before:
+            turns.append(("user", before))
+        try:
+            result = await self._generate(
+                tooluse.prompt(text, turns, screen=bool(self.desk.screen),
+                               whatsapp=bool(self.desk.whatsapp),
+                               now=f"{datetime.now():%A %H:%M}"),
+                purpose="user_turn", is_user_turn=True)
+        except Exception as exc:        # it only helps; the chat turn still answers
+            log_event("tooluse.failed", level="warn", detail=type(exc).__name__)
+            return None
+        commands, ask = tooluse.read(str(result.text or ""))
+        if commands:
+            done = await asyncio.to_thread(self.desk.picked, commands, f"{before} {text}")
+            log_event("tooluse.picked", verdict="refused" if done is None else "done",
+                      detail=f"commands={len(commands)}")
+            return (done.text, DESK_VIA, result.model) if done is not None else None
+        if ask:
+            self._tool_asked = (time.monotonic(), f"{before} {text}".strip()[-300:])
+            return ask, DESK_VIA, result.model
+        log_event("tooluse.picked", verdict="none")
+        return None
+
+    #: (when, the words) she last looked for, so "try again" looks again.
+    _looked_for: tuple | None = None
+    #: (asked at, the request) while she waits for a missing detail.
+    _tool_asked: tuple | None = None
 
     def _desk_areas(self) -> frozenset:
         extra = {name for name, on in (("screen", self.desk.screen),
@@ -6498,6 +6576,12 @@ class Daemon:
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
 
+        if reply is None and speaker == "owner" and self.desk.enabled \
+                and not unparsed_command and not params.get("errand"):
+            shown = await self._show_for(route_text)
+            if shown is not None:
+                reply, via, model = shown
+
         # Things nothing in this build can do are answered here, not improvised
         # by a model that would say "Done." (honesty.py). A question about the
         # calendar still goes on when a stored fact may hold the answer.
@@ -6505,10 +6589,16 @@ class Daemon:
             done = await asyncio.to_thread(self.desk.handle, route_text)
             if done is not None:
                 reply, via = done.text, DESK_VIA
+        if reply is None and not params.get("errand"):
+            if (worked := workings.solve(route_text)) is not None:
+                reply, via = worked, "local-workings"
         if reply is None and self.desk.enabled and not params.get("errand"):
             read = await self._read_for(route_text, offline=connectivity.is_offline)
             if read is None:
                 read = await self._drive_for(route_text, offline=connectivity.is_offline)
+            if read is None and speaker == "owner" and not unparsed_command:
+                read = await self._pick_for(route_text, prior_turns,
+                                            offline=connectivity.is_offline)
             if read is not None:
                 reply, via, model = read
         refusal = (no_path_request(route_text, able=self._desk_areas())
@@ -6569,6 +6659,8 @@ class Daemon:
                 honest_turns = [
                     m for i, m in enumerate(prior_turns)
                     if str(m.get("via") or "") != DESK_VIA      # file names stay here
+                    and not (self.desk.enabled and m.get("role") == "assistant"
+                             and tooluse.denies(str(m.get("text") or "")))
                     and (m.get("role") != "assistant"
                     or not str(m.get("via") or "").startswith("gemini")
                     or not honest_reply(

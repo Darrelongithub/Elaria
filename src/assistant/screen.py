@@ -70,7 +70,7 @@ _MOVE = _p(r"(?:move|send|put)\s+(?P<win>this|it|[\w][\w .+-]{0,40}?)(?:\s+(?:wi
            r"(?:workspace|desktop)\s+(?P<n>\d{1,2})")
 _FULL = _p(r"(?:make\s+(?P<win>it|this|[\w][\w .+-]{0,40}?)(?:\s+window)?\s+full\s?screen|"
            r"(?P<off>exit|leave)\s+full\s?screen|full\s?screen(?:\s+(?P<win2>[\w][\w .+-]{0,40}?))?)")
-_LOOK = _p(r"what\s+(?:can|could)\s+(?:you|i)\s+(?:click|press|do)(?:\s+(?:here|on\s+(?:this|my|the)\s+screen))?" + _IN
+_LOOK = _p(r"what\s+(?:can|could)\s+(?:(?:you|i)\s+(?:click|press)(?:\s+(?:here|on\s+(?:this|my|the)\s+screen))?|(?:you|i)\s+do\s+(?:here|on\s+(?:this|my|the)\s+screen))" + _IN
            + r"|what\s+(?:buttons|controls)\s+(?:are\s+there|can\s+you\s+see|do\s+you\s+see)(?:\s+here)?")
 _WINDOWS = _p(r"(?:what|which)\s+(?:windows|apps)\s+(?:are|do\s+i\s+have)\s+(?:open|running)(?:\s+(?:right\s+)?now)?|"
               r"what(?:'s|\s+is)\s+open(?:\s+(?:right\s+)?now)?")
