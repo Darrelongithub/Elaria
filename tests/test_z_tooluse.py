@@ -176,6 +176,8 @@ def test_other_requests_are_left_alone(text):
     ("highlight the text open source for me", "open source"),
     ("where does it say total on my screen", "total"),
     ("Yes, you are to find the text blues blueprint.", "blues blueprint"),
+    ("Circle for me the text the on this page.", "the"), ("circle the word it", "it"),
+    ("circle it", None), ("circle the word", None), ("find the text on this page", None),
     ("circle the phrase thank you for coming on this page", "thank you for coming"),
 ])
 def test_words_to_circle(text, words):

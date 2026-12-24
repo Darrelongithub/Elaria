@@ -77,6 +77,8 @@ def parse(text: str) -> str | None:
         rest = _BEFORE.sub("", rest, count=1)
     words = re.sub(r"(?:\s+(?:is|are|it|says?|and|then|written))+$", "", rest.strip(" \"'“”.,?!"), flags=_I)
     words = re.sub(r"(?<=\w)\s+(?:right\s+)?here$", "", words, flags=_I)
+    if named and re.fullmatch(r"the|a|it|that|this|me", words, _I):
+        return words            # "circle the word it"
     if len(words) > 80 or not re.search(r"\w", words) or re.fullmatch(
             rf"(?:{_KIND}|it|that|this|them|me|the|a)(?:\s+(?:{_KIND}|it|that))*", words, _I):
         return None
