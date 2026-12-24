@@ -297,3 +297,74 @@ def test_an_empty_room_is_not_examined_but_a_quiet_voice_is():
     assert spotter.looks == before
     guard.feed(voice)
     assert spotter.looks == before + 1
+
+
+class Hears:
+    """Knows the owner by loudness 3000; anything else is a stranger."""
+
+    def __init__(self):
+        self.seconds = []
+
+    def available(self):
+        return True
+
+    def score_owner(self, pcm):
+        import array
+
+        self.seconds.append(round(len(pcm) / 32000, 1))
+        loud = [abs(s) for s in array.array("h", pcm)]
+        return 0.5 if loud and sum(loud) / len(loud) > 1000 and max(loud) <= 3300 else 0.05
+
+
+def _called(scorer, name, after):
+    from assistant.wake_guard import WakeGuard
+
+    guard = WakeGuard(settings={"ecapa_high": 0.33, "ecapa_uncertain": 0.25}, scorer=scorer)
+    quiet = speech_frame(20)
+    for frame in [quiet] * 40 + [speech_frame(name)] * 27:
+        guard.note_frame(frame)
+    guard.trigger(keyword_score=0.9)
+    for frame in (after + [quiet] * 84)[:84]:
+        guard.note_frame(frame)
+    return guard.verify()["state"], guard
+
+
+def test_her_name_and_then_silence_is_judged_on_the_name():
+    scorer = Hears()
+    state, guard = _called(scorer, 3000, [])
+    assert state == "attending" and guard.only_called
+    assert scorer.seconds == [0.8]                  # the name, none of the silence
+
+
+def test_a_stranger_cannot_finish_the_owners_sentence():
+    state, _ = _called(Hears(), 3000, [speech_frame(9000)] * 60)
+    assert state == "idle"
+    state, guard = _called(Hears(), 3000, [speech_frame(3000)] * 60)
+    assert state == "attending" and not guard.only_called
+    assert _called(Hears(), 9000, [])[0] == "idle"
+
+
+@pytest.mark.parametrize("wait_s, calls", [(3.0, 1), (9.0, 2)])
+def test_after_her_name_alone_she_waits_for_the_rest(daemon, wait_s, calls):
+    tones = []
+
+    async def tone():
+        tones.append(1)
+
+    daemon._wake_chime = tone
+    _arm(daemon)
+    guard = daemon.wake_guard
+    settle = guard.verify
+
+    def verify(**kw):
+        result = settle(**kw)
+        guard.only_called = True
+        return result
+
+    guard.verify = verify
+    room = [speech_frame(20)]
+    _run_hotword(daemon, PacedSource(
+        _owner_stream(84) + room * int(wait_s / FRAME_S)
+        + [speech_frame()] * 60 + room * 100))
+    # After the long wait she had given up, so the words counted as a new call.
+    assert len(tones) == calls and len(daemon.asked) == 1

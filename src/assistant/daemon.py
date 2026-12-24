@@ -29,9 +29,11 @@ import re
 import signal
 import socket as socket_mod
 import sys
+import shutil
 import tempfile
 import time
 import uuid
+import wave
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -104,6 +106,8 @@ WAKE_LISTEN_CEILING_S = 60.0
 WAKE_LISTEN_WINDOW_S = 12.0
 #: This much quiet after speech means the request is finished.
 WAKE_END_SILENCE_S = 1.0
+#: After her name alone: how long she waits for the rest.
+WAKE_CALLED_WAIT_S = 6.0
 
 
 # The fake-device seam. Tests patch capture classes either here (the BUG-6
@@ -3390,7 +3394,11 @@ class Daemon:
         line = asyncio.ensure_future(self._wake_line(called))
         try:
             ladder = session.ladder
-            gain = _quiet_voice_gain(session.head)
+            gain = _quiet_voice_gain(session.wake + session.head)
+            waiting = getattr(self.wake_guard, "only_called", False) is True
+            waited = said = 0.0
+            if waiting:
+                self._track_task(asyncio.create_task(self._wake_chime()))
             step = int(WAKE_SAMPLE_RATE * 0.03) * 2
             for at in range(0, len(heard) - step + 1, step):
                 ladder.observe(_louder(bytes(heard[at:at + step]), gain), 0.03)
@@ -3410,6 +3418,14 @@ class Daemon:
                 asked = ladder.observe(_louder(frame, gain), frame_s)
                 if ladder.silent_s == 0.0:
                     spoken = len(heard)
+                if waiting:
+                    waited += frame_s
+                    said = said + frame_s if ladder.silent_s == 0.0 else 0.0
+                    waiting = said < 0.3            # longer than her own tone
+                    if waited >= WAKE_CALLED_WAIT_S and waiting and not said:
+                        closed_by = "nothing asked"
+                        break
+                    continue
                 if (asked or ladder.close_due()
                         or ladder.silent_s >= WAKE_END_SILENCE_S):
                     closed_by = "silence"
@@ -3466,6 +3482,29 @@ class Daemon:
                                error=type(exc).__name__)
             finally:
                 self._track_task(asyncio.ensure_future(self._drop_line(line)))
+
+    async def _wake_chime(self) -> None:
+        """"Yes?" as a short soft tone. Words would close the microphone."""
+        player = shutil.which("pw-play")
+        if player is None:
+            return
+        rate = 24000
+        pcm = array.array("h", (
+            int(2600 * math.sin(math.pi * i / (rate * 0.16)) * math.sin(
+                2 * math.pi * (660 if i < rate * 0.08 else 880) * i / rate))
+            for i in range(int(rate * 0.16)))).tobytes()
+        with tempfile.TemporaryDirectory(prefix="elaria-tone-") as folder:
+            path = Path(folder) / "tone.wav"
+            with wave.open(str(path), "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(rate)
+                out.writeframes(pcm)
+            with contextlib.suppress(Exception):
+                process = await asyncio.create_subprocess_exec(
+                    player, str(path), stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL)
+                await asyncio.wait_for(process.wait(), 3.0)
 
     async def _wake_line(self, called):
         """Open the transcriber while they talk, once her name was heard.

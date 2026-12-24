@@ -141,6 +141,9 @@ OUTCOME_STALLED = "stalled"
 # Direction of the change: UP (1.5 -> 1.75). Fail closed. At 1.5 s the
 # held-out margin was +0.032 — a coin flip on the next utterance.
 MIN_WINDOW_S = 1.75
+#: How far before the hit her name can begin; how much of it can land after;
+#: and how much speech is enough to judge a voice by (measured: 1.3 s).
+NAME_S, CALL_SPILL_S, ENOUGH_SPEECH_S = 1.4, 0.5, 1.3
 
 # Round J defect 3: the BH-H15 replay rule, applied to the closed command
 # window. `showoff.py` refuses `source != mic` / `live_mic=False` /
@@ -881,6 +884,8 @@ class WakeGuard:
         self._hit: dict = {}
         self._wake_clip: bytes = b""
         self._session_head: bytes = b""
+        #: The verified window held her name and nothing else yet.
+        self.only_called = False
         self._replay_guard = ReplayGuard(
             self.store if hasattr(self.store, "get_state")
             and hasattr(self.store, "set_state") else None)
@@ -1102,8 +1107,10 @@ class WakeGuard:
 
         Round J contract, in order:
 
-        1. The wake clip is never scored (defect 1): the scorer sees the
-           command window only, exactly as it was captured.
+        1. What was said AFTER the name is what is checked, with the silence
+           cut off (defect 1: a word is too little to know a voice by). Only
+           when too little followed is the name counted in: somebody who says
+           "Elaria" and waits used to be judged on the silence, and refused.
         2. A replayed / recorded / non-live window is a silent discard,
            exactly like an impostor (defect 3) — checked before any scoring
            call is even considered.
@@ -1145,7 +1152,7 @@ class WakeGuard:
                          else OUTCOME_DISCARDED),
                 detail="no command window: nothing was scored")
 
-        # -- the one verification: command audio, never the wake word -------
+        # -- the one verification: the speech, not the silence around it ----
         scout = self.scorer
         try:
             available = bool(scout is not None and scout.available())
@@ -1153,7 +1160,12 @@ class WakeGuard:
             available = False
         if available:
             try:
-                value = scout.score_owner(pending_pcm)
+                after = self._speech_in(pending_pcm)
+                self.only_called = len(after) < bytes_for(CALL_SPILL_S)
+                value = scout.score_owner(
+                    after if len(after) >= bytes_for(ENOUGH_SPEECH_S)
+                    else self._speech_in(self._wake_clip[-bytes_for(NAME_S):] + pending_pcm)
+                    or pending_pcm)
             except Exception:
                 value = None
             if (isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -1186,6 +1198,17 @@ class WakeGuard:
             confidence=confidence, score=score, stage=STAGE_COMMAND,
             pending_speech_s=pending_speech_s, unsafe=False,
             outcome=OUTCOME_DISCARDED, detail="not the owner: discarded silently")
+
+    def _speech_in(self, pcm: bytes) -> bytes:
+        """`pcm` from its first spoken frame to its last. Silence has no voice."""
+        step = bytes_for(0.03)
+        levels = [frame_rms(pcm[at:at + step]) for at in range(0, len(pcm) - step + 1, step)]
+        room = sorted(self._levels or levels or [0.0])
+        gate = max(0.003, room[len(room) // 10] * 3)
+        loud = [i for i, level in enumerate(levels) if level >= gate]
+        if not loud:
+            return b""
+        return pcm[loud[0] * step:(loud[-1] + 1) * step]
 
     def _settle(self, *, confidence: str, score: float | None, stage: str,
                 pending_speech_s: float, unsafe: bool, outcome: str,
