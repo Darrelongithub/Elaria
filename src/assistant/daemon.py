@@ -28,6 +28,7 @@ import re
 import signal
 import socket as socket_mod
 import sys
+import tempfile
 import time
 import uuid
 from contextvars import ContextVar
@@ -75,7 +76,7 @@ from .presence import PresenceService
 from .safety import clear_halt, is_halted, set_halt
 from .showoff import ShowoffError, ShowoffService
 from .store import Store
-from .transcribe import HEARD_NOTHING, DictationService
+from .transcribe import HEARD_NOTHING, DictationService, live_transcript
 from .tts import SESSION_CUE_KIND, STANDARD_ACKS, SpeechResult, SpeechService
 from .wake_guard import ATTENDING, CONF_HIGH, OUTCOME_ATTENDING
 from .wake_guard import SAMPLE_RATE as WAKE_SAMPLE_RATE
@@ -100,6 +101,8 @@ WAKE_LISTEN_CEILING_S = 60.0
 #: threshold and never feeds one; `ecapa_high`, `ecapa_uncertain` and
 #: `MIN_WINDOW_S` are untouched by this lane.
 WAKE_LISTEN_WINDOW_S = 12.0
+#: This much quiet after speech means the request is finished.
+WAKE_END_SILENCE_S = 1.2
 
 
 # The fake-device seam. Tests patch capture classes either here (the BUG-6
@@ -180,7 +183,7 @@ class _WakeFrameSource:
     """
 
     def __init__(self, *, stop: asyncio.Event, ceiling_s: float,
-                 max_queued: int = 32):
+                 max_queued: int = 200):        # six seconds
         self.stop = stop
         self.ceiling_s = max(0.1, float(ceiling_s))
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(2, int(max_queued)))
@@ -397,7 +400,7 @@ class Daemon:
             showoff=self.showoff,
             scorer=EcapaCommandScorer(
                 config.section("hotword").get("ecapa_cmd"),
-                load_reference(config.section("hotword").get("ecapa_reference")),
+                self._owner_voice(load_reference),
                 sample_rate=int(config.section("hotword").get("sample_rate", 16000))),
             phrase=str(config.section("hotword").get("phrase", "Elaria")),
             # SILENCE HOTFIX: the wake path's endpointing ladder shares the
@@ -406,6 +409,7 @@ class Daemon:
             silence_floor=float(config.section("voice").get(
                 "silence_floor", DEFAULTS["voice"]["silence_floor"])))
         self._hotword_task: asyncio.Task | None = None
+        self._hotword_wanted = config.section("hotword").get("autostart") is True
         # Round Z (2026-11-24): the ONE session a verified wake hit may open.
         # `wake_guard.feed()` returns a result only on the frame that closes a
         # verified command window; that result is acted on here (see
@@ -3049,6 +3053,16 @@ class Daemon:
             except TimeoutError:
                 pass
 
+    def _finish_reminder(self, reminder: dict, status: str) -> None:
+        from .desk import next_due
+
+        if reminder.get("every"):
+            due = next_due(reminder["every"], datetime.fromtimestamp(reminder["due"]),
+                           datetime.now())
+            self.store.repeat_reminder(reminder["id"], due.timestamp(), status)
+        else:
+            self.store.close_reminders([reminder["id"]], status)
+
     async def _deliver_reminder(self, reminder: dict) -> None:
         from .initiative import notify_reminder
 
@@ -3066,9 +3080,9 @@ class Daemon:
             if tries == 1:
                 await self._maybe_speak_reply(text, {"speak": True})
             if tries >= 20:
-                self.store.close_reminders([reminder["id"]], "failed")
+                self._finish_reminder(reminder, "failed")
             return
-        self.store.close_reminders([reminder["id"]], "done")
+        self._finish_reminder(reminder, "done")
         log_event("reminder.delivered", verdict="shown",
                   detail=f"reminder={reminder['id']}; late_s={late:.0f}")
         await self.broadcast({"event": "reminder.due", "id": reminder["id"]})
@@ -3185,10 +3199,13 @@ class Daemon:
             return                      # uncertain / unverified / refused
         if getattr(self.wake_guard, "state", None) != ATTENDING:
             return                      # the guard must agree, not just the dict
-        if self._wake_capture_busy() is not None:
-            return                      # rule 3: busy mic -> dropped silently
-        if self._wake_listen_task is not None and not self._wake_listen_task.done():
-            return                      # one session at a time
+        if (self._wake_capture_busy() is not None       # rule 3: dropped silently
+                or (self._wake_listen_task is not None  # one session at a time
+                    and not self._wake_listen_task.done())):
+            # Left in ATTENDING the guard ignores every later hit and keeps
+            # the audio, so a dropped request must still be closed (BUG-B8).
+            self.wake_guard.endpoint_closed()
+            return
         # Rule 4: a VERIFIED hit is the only thing that may reach the wire
         # with "verifying", and it is followed by exactly one "open".
         await self._emit_capture_state("verifying", reason="owner voice")
@@ -3201,11 +3218,13 @@ class Daemon:
             # "verifying" over a microphone that was never opened.
             self._wake_log("wake.listen_refused",
                            error=f"{type(exc).__name__}: {exc}"[:200])
+            self.wake_guard.endpoint_closed()
             await self._emit_capture_state("released", reason="wake session refused")
             return
         if not isinstance(opened, dict) or opened.get("open") != "listening":
             # Class mode answers "console", not "listening" — an honest
             # non-session, and nothing to run.
+            self.wake_guard.endpoint_closed()
             await self._emit_capture_state("armed", reason="wake opened the console")
             return
         await self._emit_capture_state("open", reason="wake verified")
@@ -3280,8 +3299,15 @@ class Daemon:
         """
         session_id = self._wake_listen_session_id
         closed_by = "ceiling"
+        heard, spoken = bytearray(session.head), 0      # RAM only
+        # Checked while they are still talking, so it costs no waiting.
+        called = asyncio.ensure_future(asyncio.to_thread(
+            self._wake_called, session.wake + session.head[:WAKE_SAMPLE_RATE * 2]))
         try:
             ladder = session.ladder
+            step = int(WAKE_SAMPLE_RATE * 0.03) * 2
+            for at in range(0, len(heard) - step + 1, step):
+                ladder.observe(bytes(heard[at:at + step]), 0.03)
             async for frame in source.frames():
                 # Rule 3, mid-session: the mic was handed over free, but she
                 # starts speaking (or a PTT press lands) while it is open.
@@ -3294,7 +3320,12 @@ class Daemon:
                 # Audio time, never wall-clock: a stalled stream cannot age a
                 # session shut while holding no audio.
                 frame_s = len(frame) / float(WAKE_SAMPLE_RATE * 2)
-                if ladder.observe(frame, frame_s) or ladder.close_due():
+                heard += frame
+                asked = ladder.observe(frame, frame_s)
+                if ladder.silent_s == 0.0:
+                    spoken = len(heard)
+                if (asked or ladder.close_due()
+                        or ladder.silent_s >= WAKE_END_SILENCE_S):
                     closed_by = "silence"
                     break
         except asyncio.CancelledError:
@@ -3334,6 +3365,85 @@ class Daemon:
                         reason=f"wake session closed ({closed_by})")
                 except Exception:  # noqa: S110 - capture state is advisory
                     pass
+        # Only a request that ended by itself is answered. One cut off at the
+        # ceiling was a room talking, not somebody asking.
+        if closed_by == "silence":
+            try:
+                if not await called:
+                    self._wake_log("wake.not_called", session_id=str(session_id or ""))
+                    return
+                await self._wake_answer(
+                    str(session_id or ""), bytes(heard), len(session.head),
+                    max(spoken, len(session.head)))
+            except Exception as exc:
+                self._wake_log("wake.answer_failed", session_id=str(session_id or ""),
+                               error=type(exc).__name__)
+
+    def _owner_voice(self, load_reference) -> list[float] | None:
+        """The enrolled voiceprint, if the speaker model in use made it."""
+        from .voiceprint import ENROLL_MODEL, _parse_onnx_target
+
+        hotword = self.config.section("hotword")
+        pinned, _ = _parse_onnx_target(str(hotword.get("ecapa_cmd") or "").strip(), None)
+        return load_reference(hotword.get("ecapa_reference"),
+                              model=ENROLL_MODEL if pinned else None)
+
+    async def _wake_answer(self, session_id: str, pcm: bytes, head: int,
+                           spoken: int) -> None:
+        """Turn a verified spoken request into words and answer it aloud."""
+        tail = pcm[head:spoken]
+        if len(tail) >= WAKE_SAMPLE_RATE * 2 * 2:
+            # The opening was checked. Two more seconds of speech is enough to
+            # notice that somebody else took over.
+            score = await asyncio.to_thread(self.wake_guard.scorer.score_owner, tail)
+            if score is None or score < self.wake_guard.gate.uncertain:
+                self._wake_log("wake.other_voice", session_id=session_id)
+                return
+        text, confidence = await self._wake_words(session_id, pcm)
+        text = self._strip_self_echo(text).strip()
+        self._wake_log("wake.heard", session_id=session_id, chars=len(text))
+        if not text or self._wake_capture_busy() is not None:
+            return
+        await self._ask({"text": text, "speak": True, "session_id": session_id,
+                         "voice_confidence": confidence})
+
+    def _wake_called(self, pcm: bytes) -> bool:
+        """Was her name said? Heard on this laptop; no audio leaves before a yes."""
+        from .hotword import called_by_name
+
+        return called_by_name(self.speech.listener.hear(pcm, WAKE_SAMPLE_RATE) or "")
+
+    async def _wake_words(self, session_id: str, pcm: bytes) -> tuple[str, float | None]:
+        """The fast live route, then this laptop (or batch) if that fails."""
+        connectivity = self.dictation._connectivity()
+        if not (connectivity and connectivity.is_offline):
+            started, text, problem = time.monotonic(), "", None
+            try:
+                text = await live_transcript(self.config, pcm)
+            except Exception as exc:
+                problem = type(exc).__name__
+                self._wake_log("wake.live_failed", session_id=session_id, error=problem)
+            self.dictation._ledger_live_session(
+                "gemini_live", len(pcm) / (WAKE_SAMPLE_RATE * 2), ok=bool(text),
+                error=problem)
+            self._wake_log("wake.live", session_id=session_id,
+                           ms=round((time.monotonic() - started) * 1000))
+            if text:
+                return text, None
+        return await asyncio.to_thread(self._wake_transcribe, session_id, pcm)
+
+    def _wake_transcribe(self, session_id: str, pcm: bytes) -> tuple[str, float | None]:
+        """Same recogniser as push-to-talk; the recording is deleted after."""
+        from .asr import transcribe_dictation
+
+        with tempfile.TemporaryDirectory(prefix="elaria-wake-") as folder:
+            path = capture_mod.write_wav(Path(folder) / "request.wav", [pcm])
+            connectivity = self.dictation._connectivity()
+            outcome = transcribe_dictation(
+                self.config, self.dictation.client, str(path),
+                offline=bool(connectivity and connectivity.is_offline),
+                local_backend=self.dictation.local_backend, session_id=session_id)
+        return outcome.text or "", outcome.confidence
 
     def _wake_log(self, event: str, **fields) -> None:
         """Metadata-only lifecycle marker — never audio, never a score."""
@@ -3380,14 +3490,25 @@ class Daemon:
                     # capture must be able to end the session it is feeding.
                     guard.note_frame(frame)
                     self._wake_listen_feed(frame)
+                    # After a hiccup the microphone delivers a burst without
+                    # pausing; without this the reader never gets a turn.
+                    await asyncio.sleep(0)
                     if guard.watchdog.check():
                         self._wake_listen_abort("stalled")
                         # The blocker below owns the disarm + the ONE stall
                         # announcement; the session closer emits its own state.
                         self._wake_listen_session_stalled = True
                 else:
+                    # On a thread: checking a voice takes half a second, and
+                    # nothing else in the daemon should wait for it.
+                    look = asyncio.ensure_future(
+                        asyncio.to_thread(guard.feed, frame))
                     try:
-                        result = guard.feed(frame)
+                        result = await asyncio.shield(look)
+                    except asyncio.CancelledError:
+                        # Let it finish, or it could hold audio after `disarm`.
+                        await asyncio.wait({look})
+                        raise
                     except Exception as exc:
                         # Rule 1: an exception means NO session. The always-on
                         # path survives it; nothing is opened from a failure.
@@ -3452,6 +3573,10 @@ class Daemon:
         from .wake_guard import KeywordModelUnavailable
 
         unsafe = bool(params.get("unsafe_energy_test"))
+        from .voiceprint import load_reference
+        if hasattr(self.wake_guard.scorer, "reference"):
+            self.wake_guard.scorer.reference = self._owner_voice(load_reference)
+        self._hotword_wanted = self.config.section("hotword").get("autostart") is True
         try:
             status = self.wake_guard.arm(unsafe_energy_test=unsafe)
         except KeywordModelUnavailable as exc:
@@ -3459,6 +3584,10 @@ class Daemon:
             await self._emit_capture_state("unavailable",
                                            reason=f"wake path unavailable: {exc}"[:256])
             raise ValueError(str(exc)) from exc
+        if not unsafe:
+            # Loading takes seconds; do it now, not in the first request.
+            self._track_task(asyncio.create_task(
+                asyncio.to_thread(self._wake_called, bytes(WAKE_SAMPLE_RATE))))
         if self._hotword_task is None or self._hotword_task.done():
             self._hotword_task = asyncio.create_task(self._hotword_loop())
         return {"hotword": status,
@@ -3466,7 +3595,23 @@ class Daemon:
                          "can never open command listening"
                          if unsafe else "armed with the real keyword model")}
 
+    async def _hotword_autostart(self) -> None:
+        """Keep listening from login, and again after a sleep stalls the mic."""
+        said = None
+        while True:
+            if (self._hotword_wanted
+                    and (self._hotword_task is None or self._hotword_task.done())):
+                try:
+                    await self._hotword_start({})
+                    said = None
+                except ValueError as exc:
+                    if str(exc) != said:
+                        said = str(exc)
+                        print(f"[assistd] wake word off: {said}", flush=True)
+            await asyncio.sleep(10)
+
     async def _hotword_stop(self, params: dict) -> dict:
+        self._hotword_wanted = False
         task = self._hotword_task
         self._hotword_task = None
         # Round Z: a wake session never outlives the path that feeds it. Its
@@ -6235,6 +6380,12 @@ class Daemon:
         custom_plan = params.get("plan")
         if custom_plan is not None and not isinstance(custom_plan, list):
             raise ValueError("errand.start params.plan must be a list of steps")
+        from .errand import parse_point_instruction
+        if (custom_plan is None and parse_point_instruction(instruction) is None
+                and not self.errands._resolve_roots(roots)):
+            # It used to run, look nowhere and report "completed".
+            raise ValueError("no folders to look in: add --root, for example "
+                             "assist errand start --root ~/Documents \"...\"")
         started = self.errands.start(
             instruction,
             roots=roots,
@@ -6697,6 +6848,8 @@ class Daemon:
         connectivity_task = asyncio.create_task(self._connectivity_loop())
         knock_task = asyncio.create_task(self._knock_due_loop())
         reminder_task = asyncio.create_task(self._reminder_loop())
+        if self._hotword_wanted:
+            self._track_task(asyncio.create_task(self._hotword_autostart()))
         if self.desk.enabled:
             self._track_task(asyncio.create_task(
                 asyncio.to_thread(self.desk.index.ensure)))

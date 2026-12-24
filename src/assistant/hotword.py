@@ -46,6 +46,22 @@ _MISHEARD = re.compile(
     r"(?:hilaria|hillaria|elijah|eliria)(?=\s*[,:!?]))", re.IGNORECASE)
 
 
+#: Her name as a small local model writes it: "Larry", "Hilaria", "hail area".
+#: "Maria", "area" and "scenario" don't fit.
+_CALLED = re.compile(
+    r"(?:^|[.!?]\s+)\W*(?:(?:hey|hi|ok|okay)\W+)?h?[aeiou]*l+\s?[aeiouy]+r+[aeiouy]+\b"
+    r"|(?:^|[.!?]\s+)\W*(?:(?:hey|hi|ok|okay)\W+)?hail\s+area\b", re.IGNORECASE)
+
+
+def called_by_name(heard: str) -> bool:
+    """Does a sentence in a rough transcript begin by calling her?
+
+    The acoustic spotter also fires on "Maria" and "area". This is the check
+    that somebody was talking to her and not about something else.
+    """
+    return bool(_CALLED.search(str(heard or "")))
+
+
 def match_wake(text: str) -> WakeMatch | None:
     """Start-anchored wake match, or None. Mid-sentence mentions never trigger."""
     stripped = (text or "").strip()

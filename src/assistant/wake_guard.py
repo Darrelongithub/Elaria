@@ -243,6 +243,9 @@ class OpenWakeWordModel:
     """
 
     name = "openwakeword-onnx"
+    #: Frames between looks. One look costs about 24 ms and a frame lasts 30,
+    #: so looking at every frame falls behind the microphone.
+    EVERY_FRAMES = 4
     MEL_WINDOW = 76
     MEL_STEP = 8
     DEFAULT_HEAD_FRAMES = 16
@@ -279,9 +282,14 @@ class OpenWakeWordModel:
         if self._sessions is None:
             import onnxruntime
 
+            # One thread: these run all day, and the default spreads each
+            # 20 ms of work over every core (131 ms of CPU, measured).
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = options.inter_op_num_threads = 1
+
             def make(path):
                 return onnxruntime.InferenceSession(
-                    str(path), providers=["CPUExecutionProvider"])
+                    str(path), options, providers=["CPUExecutionProvider"])
 
             self._sessions = (make(self.melspec_path),
                               make(self.embedding_path),
@@ -650,6 +658,8 @@ class ListenSession:
     fresh: bool
     ladder: SilenceLadder
     state: str = LISTENING
+    #: What was said just before the head: her name. Never scored as a voice.
+    wake: bytes = b""
 
     def source(self, inner):
         return PrefilledSource(self.head, inner)
@@ -871,6 +881,7 @@ class WakeGuard:
         # writes to it, so every sentence below is a statement about the
         # code path, not about a mock.
         self.outbound = OutboundSink()
+        self._since_look = 0
 
     # -- arming ------------------------------------------------------------
     def arm(self, *, unsafe_energy_test: bool = False,
@@ -1010,6 +1021,10 @@ class WakeGuard:
         # its role in `speech_seconds()` and `SilenceLadder`.
         if frame_rms(frame) <= 0.0:
             return None
+        self._since_look += 1
+        if self._since_look < getattr(self.keyword_model, "EVERY_FRAMES", 1):
+            return None
+        self._since_look = 0
         window = self.ring.snapshot()[-self.keyword_window_bytes:] or frame
         try:
             score = float(self.keyword_model.score_window(window))
@@ -1325,7 +1340,8 @@ class WakeGuard:
             floor_peak=float(self.silence_floor))
         self.session = ListenSession(
             session_id=f"wake-{int(time.time() * 1000)}",
-            head=head, fresh=bool(fresh), ladder=ladder)
+            head=head, fresh=bool(fresh), ladder=ladder,
+            wake=b"" if fresh else self._wake_clip)
         self.state = LISTENING
         # A fresh capture after an accept: the discarded buffer is gone for
         # good — never resurrected.

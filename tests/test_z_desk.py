@@ -12,7 +12,7 @@ from datetime import datetime
 import pytest
 
 from assistant.config import load_config
-from assistant.desk import Desk, Desktop, HomeIndex, parse_when
+from assistant.desk import Desk, Desktop, HomeIndex, next_due, parse_when
 from assistant.honesty import limits_note, no_path_request
 from assistant.store import Store
 
@@ -23,6 +23,7 @@ class FakeMachine:
     def __init__(self):
         self.volume, self.muted, self.bright = 48, False, 60
         self.playing, self.stuck, self.windows, self.ran = "Playing", False, 1, []
+        self.classes = {}
 
     def __call__(self, argv, timeout=5.0):
         self.ran.append(argv)
@@ -46,7 +47,12 @@ class FakeMachine:
         if tool == "git":
             return 0, "aaa\nbbb"
         if tool == "hyprctl" and rest[0] == "clients":
-            return 0, json.dumps([{"address": str(i)} for i in range(self.windows)])
+            return 0, json.dumps([{"address": str(i)} for i in range(self.windows)] + [
+                {"address": a, "class": c} for a, c in self.classes.items()])
+        if tool == "hyprctl" and "window.close" in rest[1]:
+            if not self.stuck:
+                self.classes.pop(rest[1].split("address:")[1].split('"')[0], None)
+            return 0, "ok"
         if tool == "hyprctl":
             self.windows += 1
             return 0, "ok"
@@ -244,9 +250,73 @@ def test_only_a_missing_time_is_asked_for(desk):
     assert said(desk, "5 pm").text == "I'll remind you at 5:00 PM: call mum."
 
 
-def test_repeating_reminders_are_refused_not_faked(desk):
-    assert not said(desk, "remind me every day at 8 to stretch").ok
+@pytest.mark.parametrize("ask, every, first, what", [
+    ("remind me every day at 8 to stretch", "0123456", "2026-12-25 08:00", "stretch"),
+    ("every day at 7 pm remind me to feed the cat", "0123456", "2026-12-24 19:00", "feed the cat"),
+    ("remind me to take my pills every morning", "0123456", "2026-12-25 08:00", "take my pills"),
+    ("remind me every day at 8 in the evening to read", "0123456", "2026-12-24 20:00", "read"),
+    ("remind me every Monday and Friday at 10am to run", "04", "2026-12-25 10:00", "run"),
+    ("wake me up every weekday at 6", "01234", "2026-12-25 06:00", "wake up"),
+    ("remind me to rest on weekends at noon", "56", "2026-12-26 12:00", "rest"),
+    ("remind me every 2 hours to drink water", "+7200", "2026-12-24 16:00", "drink water"),
+    ("set a daily alarm for 6:30", "0123456", "2026-12-25 06:30", "wake up"),
+])
+def test_repeating_reminders(desk, ask, every, first, what):
+    result = said(desk, ask)
+    assert result is not None and result.ok, result
+    row, = desk.store.reminders()
+    assert (row["every"], f"{datetime.fromtimestamp(row['due']):%Y-%m-%d %H:%M}", row["text"]) \
+        == (every, first, what)
+
+
+@pytest.mark.parametrize("ask", [
+    "remind me every other day at 8 to stretch", "remind me every month to pay rent",
+    "remind me every day at 8 until Friday to stretch", "remind me every minute to blink",
+    "remind me weekly to back up"])
+def test_a_repeat_she_cannot_keep_is_refused_not_faked(desk, ask):
+    assert not said(desk, ask).ok
     assert not desk.store.reminders()
+
+
+def test_a_repeat_with_no_time_asks_and_keeps_the_repeat(desk):
+    assert said(desk, "remind me every weekday to stretch").text == "What time?"
+    assert said(desk, "9 am").text == (
+        "I'll remind you every weekday at 9:00 AM, first tomorrow at 9:00 AM: stretch.")
+    assert said(desk, "what reminders do I have?").text == "1 set: stretch every weekday at 9:00 AM."
+    assert said(desk, "remind me at 5 to check every file").ok      # nothing repeats here
+    assert desk.store.reminders()[0]["every"] is None
+
+
+def test_a_series_moves_on_and_skips_what_was_missed(desk):
+    said(desk, "remind me every weekday at 9 am to stretch")
+    row, = desk.store.reminders()
+    first = datetime.fromtimestamp(row["due"])                      # Friday
+    assert next_due("01234", first, datetime(2026, 12, 25, 9, 0, 1)) == datetime(2026, 12, 28, 9)
+    assert next_due("01234", first, datetime(2027, 1, 6, 12)) == datetime(2027, 1, 7, 9)
+    assert next_due("+7200", first, datetime(2026, 12, 25, 14)) == datetime(2026, 12, 25, 15)
+    desk.store.repeat_reminder(row["id"], datetime(2026, 12, 28, 9).timestamp(), "done")
+    assert desk.store.last_reminder()["text"] == "stretch"
+    assert [r["id"] for r in desk.store.reminders()] == [row["id"]]
+    assert said(desk, "cancel my stretch reminder").ok and not desk.store.reminders()
+
+
+def test_closing_an_app_closes_only_its_own_window(desk):
+    machine = desk.desktop.run
+    machine.classes = {"0xa1": "firefox", "0xb2": "kitty"}
+    assert said(desk, "close firefox").text == "Firefox is closed."
+    assert machine.classes == {"0xb2": "kitty"}
+    assert said(desk, "close firefox").text == "Firefox isn't open."
+    machine.classes = {"0xa1": "firefox", "0xa2": "firefox", "0xb2": "kitty"}
+    assert "2 windows" in said(desk, "quit the firefox app").text and len(machine.classes) == 3
+    assert said(desk, "close all firefox windows").ok and machine.classes == {"0xb2": "kitty"}
+    machine.classes, machine.stuck = {"0xa1": "firefox"}, True
+    assert "still open" in said(desk, "close firefox").text
+    assert desk.parse("close the deal") is None
+
+
+def test_a_window_without_a_real_address_is_never_targeted(desk):
+    desk.desktop.close([""])
+    assert not any("close" in " ".join(argv) for argv in desk.desktop.run.ran)
 
 
 def test_list_and_cancel(desk):

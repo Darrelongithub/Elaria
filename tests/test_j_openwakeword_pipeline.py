@@ -94,7 +94,7 @@ def test_quiet_real_frames_reach_spotter_while_digital_silence_stays_gated():
     for _ in range(10):
         assert guard.feed(silence) is None
     assert melspec.calls == 0
-    for _ in range(5):
+    for _ in range(5 * model.EVERY_FRAMES):      # one look per EVERY_FRAMES
         assert guard.feed(quiet_real) is None
     assert melspec.calls == 5
     for _ in range(5):

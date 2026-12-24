@@ -315,6 +315,69 @@ def parse_when(text: str, now: datetime, *, wake: bool = False
     return due, rest
 
 
+_DAY_LIST = rf"(?:{'|'.join(_DAYS)})s?"
+_EVERY = re.compile(
+    rf"\b(?:every|each)\s+(?:({_NUM})\s+)?(minutes?|mins?|hours?)\b"
+    r"|\b(?:(?:every|each)\s+(?:single\s+)?(day|morning|afternoon|evening|night|weekday|weekend)"
+    r"|(everyday|daily|(?:on\s+)?weekdays|(?:on\s+)?weekends)"
+    rf"|(?:every|each)\s+(?:week\s+on\s+)?({_DAY_LIST}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_DAY_LIST})*))"
+    r"(?:\s+(morning|afternoon|evening|night))?\b", _I)
+_EVERY_ELSE = re.compile(
+    rf"\b(?:every|each)\s+(?:other|second|third|week|month|year|{_NUM})\b"
+    r"|\b(?:weekly|monthly|yearly|fortnightly|annually)\b", _I)
+
+
+def parse_every(text: str, now: datetime, *, wake: bool = False
+                ) -> tuple[str, datetime | None, str] | None:
+    """(the rule, the first moment, the rest), or None when nothing repeats."""
+    found = _EVERY.search(text)
+    if not found:
+        return None
+    number, unit, word, single, days, part = found.groups()
+    if unit:
+        seconds = int(_number(number or "1") * _UNIT[unit[0].lower()])
+        return (f"+{seconds}", now + timedelta(seconds=seconds),
+                _EVERY.sub(" ", text, count=1))
+    word = re.sub(r"^on\s+", "", (word or single or "").lower()).rstrip("s")
+    if days:
+        rule = "".join(str(i) for i, day in enumerate(_DAYS) if day in days.lower())
+    else:
+        rule = {"weekday": "01234", "weekend": "56"}.get(word, "0123456")
+    if word in ("morning", "afternoon", "evening", "night"):
+        part = word
+    rest = text[:found.start()] + "\0" + text[found.end():]
+    if later := re.search(r"\b(?:in\s+the|at)\s+(morning|afternoon|evening|night)\b", rest, _I):
+        part, rest = later.group(1), rest[:later.start()] + rest[later.end():]
+    # Read as "tomorrow at 8": 8 in the morning, not the next eight o'clock.
+    due, left = parse_when(rest.replace("\0", f"tomorrow {part or ''}".strip()), now, wake=wake)
+    if due is None or not (part or _CLOCK.search(rest)):
+        return rule, None, rest.replace("\0", " ")
+    return rule, next_due(rule, due - timedelta(days=2), now), left
+
+
+def next_due(every: str, due: datetime, now: datetime) -> datetime:
+    """The next moment after `now`; ones missed while switched off are skipped."""
+    if every.startswith("+"):
+        step = int(every[1:])
+        missed = max(0, int((now - due).total_seconds() // step))
+        return due + timedelta(seconds=step * (missed + 1))
+    due = max(due, due.replace(year=now.year, month=now.month, day=now.day))
+    while due <= now or str(due.weekday()) not in every:
+        due += timedelta(days=1)
+    return due
+
+
+def say_every(every: str, due: datetime) -> str:
+    if every.startswith("+"):
+        count, unit = int(every[1:]) // 60, "minute"
+        if count % 60 == 0:
+            count, unit = count // 60, "hour"
+        return f"every {unit}" if count == 1 else f"every {count} {unit}s"
+    named = {"0123456": "day", "01234": "weekday", "56": "weekend day"}.get(every)
+    return (f"every {named or _join([_DAYS[int(i)].title() for i in every])}"
+            f" at {due:%-I:%M %p}")
+
+
 def say_when(due: datetime, now: datetime) -> str:
     seconds = round((due - now).total_seconds())
     if 0 < seconds < 90:
@@ -423,6 +486,32 @@ class Desktop:
         except (ValueError, KeyError, TypeError):
             return None
 
+    def windows_of(self, app_id: str) -> list[str] | None:
+        """Addresses of an app's windows; None when they can't be read."""
+        code, out = self.run(["hyprctl", "clients", "-j"])
+        names = {app_id.casefold(), app_id.rsplit(".", 1)[-1].casefold()}
+        try:
+            return [w["address"] for w in json.loads(out)
+                    if {str(w.get("class", "")).casefold(),
+                        str(w.get("initialClass", "")).casefold()} & names
+                    ] if code == 0 else None
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def close(self, addresses: list[str]) -> int:
+        """Ask windows to close, as their own X does. How many are still open."""
+        for address in addresses:
+            # An empty or odd target would close whatever has the focus.
+            if re.fullmatch(r"0x[0-9a-f]+", address):
+                self.run(["hyprctl", "dispatch",
+                          f'hl.dsp.window.close({{ window = "address:{address}" }})'])
+        for _ in range(15):
+            time.sleep(0.2)
+            left = set(addresses) & (self.windows() or set(addresses))
+            if not left:
+                return 0
+        return len(left)
+
     def launch(self, argv: list[str]) -> str:
         """'' when a new window appeared, 'quiet' when none did, else the error."""
         before = self.windows()
@@ -501,6 +590,8 @@ _MEDIA = _p(r"(play|pause|resume|stop|next|skip|previous)(?:\s+(?:(?:the|this|my
             r"(?:music|song|track|video|playback|media|one))?")
 _SHOT = _p(r"(?:take|grab|get)\s+(?:a\s+|me\s+a\s+)?screen\s?shot(?:\s+of\s+(?:my|the)\s+screen)?")
 _OPEN = _p(r"(?:open|launch|start|bring up|pull up|show me|go to|visit)\s+(?:up\s+)?(.+)")
+_CLOSE = _p(r"(?:close|quit|exit)\s+(all\s+)?(?:of\s+)?(?:my\s+|the\s+)?(.+?)"
+            r"(\s+windows)?(?:\s+(?:window|app|application))?")
 _PROJECTS = _p(r"(?:what|which)\s+(?:are\s+my\s+)?projects?(?:\s+do\s+i\s+have|\s+am\s+i\s+working\s+on"
                r"|\s+have\s+i\s+got)?|(?:list|show(?:\s+me)?)\s+(?:all\s+)?(?:of\s+)?my\s+projects|"
                r"what(?:'s| am i) (?:i )?working on(?: lately| right now| these days)?")
@@ -523,6 +614,7 @@ _WHO = _p(r"who(?:'s| is)\s+(\w+)")
 _REMIND = _p(r"remind\s+me\s+(.+)|(?:set|create|add|make|start|put|give me)\s+(?:me\s+)?(?:up\s+)?(?:an?\s+|another\s+|the\s+)?"
              rf"((?:.{{1,20}}?\s+)?(?:reminder|alarm|timer|countdown)\b.*)|(wake\s+me(?:\s+up)?\b.*)"
              rf"|({_NUM}[\s-]*(?:second|minute|min|hour)s?\s+timer)|(timer\s+for\s+.+)")
+_EVERY_FIRST = _p(r"((?:every|each|daily)\b.{0,60}?),?\s+remind\s+me\s+(.+)")
 _REMINDERS = _p(r"(?:what|which|list|show(?:\s+me)?|check|do\s+i\s+have)\s+(?:are\s+)?(?:any\s+|all\s+)?(?:of\s+)?(?:my\s+)?"
                 r"(?:reminders|alarms|timers)(?:\s+(?:do\s+i\s+have|are\s+set|have\s+i\s+got))?(?:\s+set)?")
 _REMINDED = _p(r"what(?:'s|\s+is|\s+was|\s+were)\s+(?:my|the|that|this)\s+(?:last\s+)?(?:reminder|alarm)(?:\s+(?:for|about))?")
@@ -554,7 +646,7 @@ class Desk:
             Path(config.data_dir) / "desk-index.json", self.home,
             protected=config.section("policy").get("protected") or [])
         self._shown: list[dict] = []
-        self._pending: tuple[float, str, bool] | None = None
+        self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
 
     # -- understanding ------------------------------------------------------
@@ -614,6 +706,8 @@ class Desk:
             return Step("cancel", {"all": bool(m[1]), "id": int(m[4]) if m[4] else None,
                                    "about": (m[5] or m[2] or "").strip(),
                                    "word": m[3].lower()})
+        if m := _EVERY_FIRST.match(ask):
+            ask = f"remind me {m[1]} {m[2]}"
         if m := _REMIND.match(ask):
             return Step("remind", {"text": next(g for g in m.groups() if g)})
         if _PROJECTS.match(ask):
@@ -633,6 +727,8 @@ class Desk:
         if (m := _ORDINAL.match(ask)) and self._shown:
             nth = {"second": 1, "2nd": 1, "third": 2, "3rd": 2}.get((m[1] or "").lower(), 0)
             return Step("open_shown", {"n": nth})
+        if (m := _CLOSE.match(ask)) and (app := self.desktop.app(m[2])):
+            return Step("close", {"id": app[0], "name": app[1], "all": bool(m[1])})
         if m := _OPEN.match(ask):
             return self._parse_open(m[1], explicit=ask.lower().startswith(
                 ("open", "launch", "go to", "visit")))
@@ -697,13 +793,16 @@ class Desk:
         if not self.enabled:
             return None
         if self._pending:
-            asked_at, what, wake = self._pending
+            asked_at, what, wake, every = self._pending
             self._pending = None
             if time.monotonic() - asked_at < 120:
                 spoken = text if re.search(r"\b(?:in|at|for|by)\b", text, _I) else f"at {text}"
-                due, rest = parse_when(spoken, self.now(), wake=wake)
+                due, rest = parse_when(f"tomorrow {spoken}" if every else spoken,
+                                       self.now(), wake=wake)
+                if every and due:
+                    due = next_due(every, due - timedelta(days=2), self.now())
                 if due and not re.sub(r"[\W_]+|\b(?:in|at|for|by)\b", "", rest):
-                    return self._remind_at(due, what, wake)
+                    return self._remind_at(due, what, wake, every)
         steps = self.parse(text)
         if not steps:
             return None
@@ -802,6 +901,20 @@ class Desk:
 
     def _do_app(self, id: str, name: str):
         return self._opened(name, ["gtk-launch", id])
+
+    def _do_close(self, id: str, name: str, all: bool = False):
+        found = self.desktop.windows_of(id)
+        if found is None:
+            return _cant("which windows are open")
+        if not found:
+            return Result(f"{name} isn't open.", False)
+        if len(found) > 1 and not all:
+            return Result(f"{name} has {len(found)} windows open. Say \"close all {name} "
+                          "windows\" if you mean every one.", False)
+        left = self.desktop.close(found)
+        if left:
+            return Result(f"{name} is still open. It may be asking you to save something.", False)
+        return f"{name} is closed." if len(found) == 1 else f"Closed {len(found)} {name} windows."
 
     def _do_url(self, url: str, name: str):
         return self._opened(name, ["xdg-open", url])
@@ -952,12 +1065,17 @@ class Desk:
     # reminders
 
     def _do_remind(self, text: str):
-        if re.search(r"\b(?:every|each|daily|weekly|weekdays)\b", text, _I):
-            return Result("I can't repeat reminders yet, so nothing is set. "
-                          "I can set one for a single time.", False)
         wake = bool(re.match(r"wake\b", text, _I))
         alarm = wake or bool(re.search(r"\balarm\b", text, _I))
-        due, rest = parse_when(text, self.now(), wake=alarm)
+        series = parse_every(text, self.now(), wake=alarm)
+        if _EVERY_ELSE.search(text) and not series or series and re.search(
+                rf"\buntil\b|\bfor\s+(?:the\s+next\s+)?{_NUM}\s+(?:days|weeks|months)\b",
+                text, _I):
+            return Result("I can repeat daily, on set weekdays, or every few hours, with no "
+                          "end date. Nothing is set.", False)
+        if series and series[0].startswith("+") and int(series[0][1:]) < 300:
+            return Result("Every five minutes is the most I'll nag. Nothing is set.", False)
+        every, due, rest = series or (None, *parse_when(text, self.now(), wake=alarm))
         timer = re.search(r"\b(?:timer|countdown)\b", text, _I)
         what = re.sub(r"^\W*(?:wake\s+me(?:\s+up)?|(?:an?\s+)?(?:reminder|alarm|timer|countdown))\b", "",
                       rest.strip(), flags=_I)
@@ -967,16 +1085,19 @@ class Desk:
         what = re.sub(r"\s+", " ", what).strip(" ,.")
         what = what or ("wake up" if alarm else "timer done" if timer else "")
         if due is None:
-            self._pending = (time.monotonic(), what or "your reminder", alarm)
-            return Result("When?" if not timer else "For how long?", asked=True)
-        return self._remind_at(due, what or "your reminder", alarm)
+            self._pending = (time.monotonic(), what or "your reminder", alarm, every)
+            return Result("What time?" if every else "When?" if not timer else "For how long?", asked=True)
+        return self._remind_at(due, what or "your reminder", alarm, every)
 
-    def _remind_at(self, due: datetime, what: str, alarm: bool) -> Result:
-        made = self.store.add_reminder(due.astimezone().timestamp(), what)
+    def _remind_at(self, due: datetime, what: str, alarm: bool,
+                   every: str | None = None) -> Result:
+        made = self.store.add_reminder(due.astimezone().timestamp(), what, every)
         self.on_reminder()
         note = " Leave the laptop on and awake, or I can't ring." if alarm else ""
         seconds = (due - self.now()).total_seconds()
         when = say_when(due, self.now())
+        if every:
+            when = f"{say_every(every, due)}, first {re.sub('^at ', 'today at ', when)}"
         if what == "timer done" and seconds < 3600:
             return Result(f"Timer set, it ends {when}.")
         label = "Alarm set" if alarm else f"I'll remind you {when}: {what}"
@@ -994,8 +1115,11 @@ class Desk:
         if not waiting:
             return "No reminders set."
         now = self.now()
-        lines = [f"{r['text']} {say_when(datetime.fromtimestamp(r['due']), now)}"
-                 for r in waiting[:6]]
+        lines = []
+        for r in waiting[:6]:
+            due = datetime.fromtimestamp(r["due"])
+            lines.append(f"{r['text']} "
+                         + (say_every(r["every"], due) if r["every"] else say_when(due, now)))
         more = f", and {len(waiting) - 6} later" if len(waiting) > 6 else ""
         return f"{len(waiting)} set: {'; '.join(lines)}{more}."
 
@@ -1066,7 +1190,8 @@ class Desk:
 
 
 #: What may be combined in one request, or saved as a playbook.
-_TOGETHER = frozenset({"level", "mute", "media", "screenshot", "app", "url", "path"})
+_TOGETHER = frozenset({"level", "mute", "media", "screenshot", "app", "url", "path",
+                       "close"})
 
 
 def _what(word: str) -> str:

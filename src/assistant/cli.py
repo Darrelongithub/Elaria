@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -837,9 +838,102 @@ def _memory_command(args, config) -> int:
     return 0
 
 
+#: Each starts with her name, so the same recordings also test the name.
+ENROLL_LINES = (
+    "Elaria, what have I been working on this week?",
+    "Elaria, open my downloads folder and turn the volume down.",
+    "Elaria, remind me to call home tomorrow at six in the evening.",
+    "Elaria, tell me something interesting about the planet Jupiter.",
+    "Elaria, find my notes and read me the first part, please.",
+)
+
+
+def _record_pcm(config, seconds: float) -> bytes:
+    """Microphone audio in memory; nothing touches the disk."""
+    import subprocess
+
+    from .capture import pw_record_pcm_stream_command
+
+    want = int(seconds * 16000) * 2
+    proc = subprocess.Popen(
+        pw_record_pcm_stream_command(config.section("capture").get("mic_target") or None),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stop = threading.Timer(seconds + 3, proc.kill)      # a dead mic never fills the read
+    stop.start()
+    try:
+        return proc.stdout.read(want)
+    finally:
+        stop.cancel()
+        proc.kill()
+        proc.wait()
+
+
+def _hotword_enroll(config, record=None, ask=None) -> int:
+    record, ask = record or _record_pcm, ask or input
+    from .voiceprint import EcapaCommandScorer, enroll_owner
+    from .voicetest import _write_voiceprint_atomic
+    from .wake_guard import KeywordModelUnavailable, OpenWakeWordModel, speech_seconds
+
+    hotword = config.section("hotword")
+    try:
+        model = OpenWakeWordModel.load(
+            hotword.get("keyword_model"), hotword.get("keyword_melspec_model"),
+            hotword.get("keyword_embedding_model"))
+    except KeywordModelUnavailable as exc:
+        model = None
+        print(f"Your voice can still be learned, but not her name: {exc}")
+    print("Five sentences, six seconds each. Press Enter, then read the line aloud.\n"
+          "The recordings stay in memory and are thrown away; only a voiceprint is kept.")
+    clips, heard = [], 0
+    for line in ENROLL_LINES:
+        for _ in range(3):
+            ask(f"\n  {line}\n[Enter] ")
+            try:
+                pcm = record(config, 6.0)
+            except OSError as exc:
+                print(f"The microphone can't be opened: {exc}", file=sys.stderr)
+                return 1
+            if speech_seconds(pcm) >= 1.5:
+                break
+            print("I barely heard that. Once more, a little louder.")
+        else:
+            print("The microphone isn't picking you up. Nothing was saved.", file=sys.stderr)
+            return 1
+        clips.append(pcm)
+        if model is not None:
+            step = 32000 // 10          # her name in any second of it
+            heard += any(model.score_window(pcm[at:at + 32000]) >= float(
+                             hotword.get("keyword_threshold", 0.5))
+                         for at in range(0, max(1, len(pcm) - 32000), step))
+    try:
+        made = enroll_owner(clips, EcapaCommandScorer("onnx"))
+    except ValueError as exc:
+        print(f"Nothing was saved: {exc}", file=sys.stderr)
+        return 1
+    out = Path(hotword.get("ecapa_reference")
+               or config.data_dir / "persona" / "voiceprint-wake.json").expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_voiceprint_atomic(out, json.dumps(made).encode())
+    high = float(hotword.get("ecapa_high", 0.75))
+    passed = sum(score >= high for score in made["scores"])
+    print(f"\nSaved. Your voice passes {passed} of {len(clips)} times"
+          + (f"; I caught my name {heard} of {len(clips)} times." if model else "."))
+    wanted = {"ecapa_cmd": "onnx", "ecapa_reference": str(out),
+              "ecapa_high": min(high, made["pass_mark"])}
+    missing = [f"{key} = {json.dumps(value)}" for key, value in wanted.items()
+               if hotword.get(key) != value]
+    if missing:
+        print("Put these under [hotword] in your config, then restart her:\n  "
+              + "\n  ".join(missing))
+    print("Start listening with: assist hotword start")
+    return 0
+
+
 def _hotword_command(args, config) -> int:
     """Wake-knock package: status / arm / disarm / clip purge."""
     action = args.hotword_action
+    if action == "enroll":
+        return _hotword_enroll(config)
     params: dict = {}
     if action == "start" and getattr(args, "unsafe_energy_test", False):
         params["unsafe_energy_test"] = True
@@ -2836,6 +2930,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--unsafe-energy-test", action="store_true",
         help="plumbing tests ONLY: energy scorer; can never open command "
              "listening")
+    hotword_sub.add_parser(
+        "enroll", help="learn your voice: five short sentences at the mic")
     hotword_sub.add_parser("stop", help="disarm and zero the RAM buffers")
     hotword_sub.add_parser("purge", help="delete saved wake clips now")
     ptt_p.add_argument("action", choices=["start", "stop", "cancel", "toggle"])

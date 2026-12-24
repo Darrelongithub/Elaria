@@ -38,7 +38,7 @@ CERTIFIED = (
      "release": False, "note": "push-to-talk: press starts"},
     {"chord": "SUPER + grave", "command": "assist ptt stop --stop-source bind",
      "release": True, "note": "push-to-talk: release stops"},
-    {"chord": "Escape", "command": "assist ptt cancel",
+    {"chord": "SUPER + Escape", "command": "assist ptt cancel",
      "release": False, "note": "F30 cancel: stop + zeroize + release the node"},
     {"chord": "SUPER + SHIFT + F12", "command": "assist halt",
      "release": False, "note": "panic switch (§4.4)"},

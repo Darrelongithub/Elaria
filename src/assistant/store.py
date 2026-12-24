@@ -283,7 +283,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   due REAL NOT NULL,                       -- unix time
   text TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'waiting',  -- waiting | done | cancelled | failed
-  tries INTEGER NOT NULL DEFAULT 0
+  tries INTEGER NOT NULL DEFAULT 0,
+  every TEXT                               -- weekdays as digits (0 Monday) or +seconds
 );
 
 -- One row per request: how long it took and what it cost. No text is kept here.
@@ -401,6 +402,8 @@ class Store:
             columns = {r[1] for r in self._conn.execute("PRAGMA table_info(doc_chunks)")}
             if "embedding" not in columns:
                 self._conn.execute("ALTER TABLE doc_chunks ADD COLUMN embedding BLOB")
+            if "every" not in {r[1] for r in self._conn.execute("PRAGMA table_info(reminders)")}:
+                self._conn.execute("ALTER TABLE reminders ADD COLUMN every TEXT")
             # GAP-3 migration: extraction provenance so truncation and parse
             # failures are recorded facts instead of silent losses (I1/I9).
             doc_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(documents)")}
@@ -1478,10 +1481,11 @@ class Store:
         return [dict(row) for row in rows]
 
     # -- reminders and the task log -------------------------------------------
-    def add_reminder(self, due: float, text: str) -> int:
+    def add_reminder(self, due: float, text: str, every: str | None = None) -> int:
         with self._lock:
             row = self._conn.execute(
-                "INSERT INTO reminders (due, text) VALUES (?, ?)", (due, text))
+                "INSERT INTO reminders (due, text, every) VALUES (?, ?, ?)",
+                (due, text, every))
             self._conn.commit()
         return int(row.lastrowid)
 
@@ -1505,6 +1509,17 @@ class Store:
             self._conn.executemany(
                 "UPDATE reminders SET status = ? WHERE id = ? AND status = 'waiting'",
                 [(status, int(i)) for i in ids])
+            self._conn.commit()
+
+    def repeat_reminder(self, reminder_id: int, due: float, status: str) -> None:
+        """Keep this one as finished and move the series on, in one step."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO reminders (due, text, status, tries) SELECT due, text, ?, tries"
+                " FROM reminders WHERE id = ? AND status = 'waiting'", (status, reminder_id))
+            self._conn.execute(
+                "UPDATE reminders SET due = ?, tries = 0 WHERE id = ? AND status = 'waiting'",
+                (due, reminder_id))
             self._conn.commit()
 
     def retry_reminder(self, reminder_id: int, due: float) -> int:

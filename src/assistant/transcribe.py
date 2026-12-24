@@ -37,6 +37,7 @@ local TTS; this is the other half of the same rule, not a replacement.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 import uuid
@@ -133,6 +134,11 @@ class SilenceLadder:
         close after a check-in; without it, a close is silent.
         """
         return self._heard_speech
+
+    @property
+    def silent_s(self) -> float:
+        """Seconds since the last speech."""
+        return self._silent_s
 
     def observe(self, frame: bytes, frame_s: float) -> bool:
         """True exactly once per segment: time for the soft check-in."""
@@ -1947,6 +1953,52 @@ class DictationService:
             cost_usd=0.0, latency_ms=0.0, ok=0, verified=None, attempt=1,
             fixture_key=None, error=f"live {stage}: {error}",
             purpose="housekeeping:transcribe_live", is_user_turn=0)
+
+
+async def live_transcript(config, pcm: bytes, *, transport=None,
+                          connect_s: float = 4.0, final_s: float = 4.0) -> str:
+    """Words for a finished recording over the Live route, or "".
+
+    Push-to-talk's route, without the session around it: about a second, and
+    not one of the 25 batch transcriptions a day.
+    """
+    live = transport or asr.make_live_transport(config)
+    finals: list[str] = []
+    landed, over = asyncio.Event(), asyncio.Event()
+
+    async def collect() -> None:
+        try:
+            async for event in live.events():
+                if event.type == "final" and str(event.text or "").strip():
+                    finals.append(event.text.strip())
+                    landed.set()
+                elif event.type in ("turn_complete", "error"):
+                    over.set()
+        finally:
+            landed.set()
+            over.set()
+
+    async def send() -> None:
+        await live.connect()
+        await live.activity_start()
+        for at in range(0, len(pcm), 3200):
+            await live.send_audio(pcm[at:at + 3200])
+        await live.activity_end()
+
+    collector = None
+    try:
+        await asyncio.wait_for(send(), connect_s)
+        collector = asyncio.create_task(collect())
+        await asyncio.wait_for(landed.wait(), final_s)
+        with contextlib.suppress(TimeoutError):     # a second sentence may follow
+            await asyncio.wait_for(over.wait(), 0.4)
+        return " ".join(finals)
+    finally:
+        if collector is not None:
+            collector.cancel()
+            await asyncio.gather(collector, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(live.close(), 0.5)
 
 
 async def _noop_sink(event: dict) -> None:

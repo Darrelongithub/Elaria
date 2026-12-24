@@ -119,7 +119,7 @@ def test_present_hyprland_binds_are_ok(tmp_path):
         # (owner ruling 2026-11-15), so a deployment without it is NOT complete.
         "bind = SUPER, grave, exec, assist ptt start\n"
         "bindri = SUPER, grave, exec, assist ptt stop\n"
-        "bind = , Escape, exec, assist ptt cancel\n"
+        "bind = SUPER, Escape, exec, assist ptt cancel\n"
         "bind = SUPER SHIFT, F12, exec, assist halt\n")
     checks = _deployment_drift_checks(repo, home, {}, sound=SOUND)
     assert _by_name(checks, "hyprland binds")["status"] == "ok"

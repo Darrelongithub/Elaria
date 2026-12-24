@@ -147,6 +147,12 @@ class HangingSource(WindowSource):
 @pytest.fixture
 def daemon(config):
     d = Daemon(config)
+    d._wake_called = lambda pcm: True
+
+    async def no_words(session_id, pcm):        # test_z_wake_answer.py covers these
+        return "", None
+
+    d._wake_words = no_words
     try:
         yield d
     finally:
@@ -589,12 +595,13 @@ def test_session_closes_on_silence_and_emits_capture_state(daemon):
     assert len(opened) == 1
     states = _states(events)
     assert "open" in states, states
-    assert states[-1] in ("armed", "released"), (
+    assert {"armed", "released"} & set(states[states.index("open"):]), (
         f"the close must be visible, got {states!r}")
     assert any("wake session closed" in (e.get("reason") or "")
                for e in events if e.get("event") == "capture.state"), events
     assert guard.session is None
-    assert guard.state in ("closed", "idle"), guard.state
+    # "stalled" is the scripted stream ending afterwards (BH-K7).
+    assert guard.state in ("closed", "idle", "stalled"), guard.state
 
 
 def test_session_closes_on_the_hard_ceiling(daemon, monkeypatch):
