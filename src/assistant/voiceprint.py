@@ -37,6 +37,7 @@ import wave
 from pathlib import Path
 from typing import Protocol
 
+from .capture import frame_rms
 from .model_pins import PinMismatch, resolve_pinned_artifact
 
 ONNX_COMMANDS: frozenset[str] = frozenset({"onnx", "pinned", "builtin", "wespeaker"})
@@ -105,16 +106,28 @@ def cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def load_reference(path: str | os.PathLike | None) -> list[float] | None:
-    """Owner enrollment embedding: JSON list, `{"embedding": [...]}`, or `{"centroid": [...]}`."""
+#: Written into every voiceprint made here, so one from another speaker model
+#: is refused. Both kinds are 192 numbers long; only the scores give it away.
+ENROLL_MODEL = "wespeaker-ecapa512-lm"
+
+
+def load_reference(path: str | os.PathLike | None, *,
+                   model: str | None = None) -> list[float] | None:
+    """Owner enrollment embedding: JSON list, `{"embedding": [...]}`, or `{"centroid": [...]}`.
+
+    With `model`, a voiceprint that names a different one is refused.
+    """
     if not path:
         return None
+    path = os.path.expanduser(path)
     try:
         with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, ValueError):
         return None
     if isinstance(payload, dict):
+        if model and payload.get("model") not in (None, model):
+            return None
         payload = (
             payload.get("embedding")
             if "embedding" in payload
@@ -532,3 +545,39 @@ class EcapaCommandScorer:
             self.last_error = "no embedding in payload"
             return None
         return self._score_against_reference(payload.get("embedding"))
+
+
+def enroll_owner(clips: list[bytes], scorer: EcapaCommandScorer) -> dict:
+    """A voiceprint from several clips, or ValueError when they don't agree.
+
+    The loudest 2.5 seconds of each clip, which is all a real request offers,
+    is scored against a voiceprint made from the other clips. `pass_mark` is
+    what suits those scores. On the owner's laptop microphone they scored
+    0.35-0.55; five clips of other speakers scored 0.08 or less, which is too
+    few to rule out a similar voice. Nothing is written here.
+    """
+    def loudest(pcm: bytes, size: int = 80_000, step: int = 8_000) -> bytes:
+        return max((pcm[at:at + size] for at in range(0, max(1, len(pcm) - size + 1), step)),
+                   key=frame_rms)
+
+    vectors = [v for v in (_valid_vector(scorer.embed_pcm(c)) for c in clips) if v]
+    if len(vectors) < 3 or len(vectors) < len(clips):
+        raise ValueError(scorer.last_error or "not enough usable recordings")
+
+    def middle(rows: list[list[float]]) -> list[float]:
+        units = []
+        for row in rows:
+            norm = math.sqrt(sum(x * x for x in row)) or 1.0
+            units.append([x / norm for x in row])
+        return [sum(column) / len(units) for column in zip(*units)]
+
+    scores = [cosine(_valid_vector(scorer.embed_pcm(loudest(clip))) or [],
+                     middle(vectors[:i] + vectors[i + 1:]))
+              for i, clip in enumerate(clips)]
+    if min(scores) < 0.25:
+        raise ValueError("the recordings don't sound like one person "
+                         f"(lowest match {min(scores):.2f}); try somewhere quieter")
+    return {"model": ENROLL_MODEL, "dimension": len(vectors[0]),
+            "centroid": middle(vectors), "clips": len(vectors),
+            "scores": [round(s, 3) for s in scores],
+            "pass_mark": round(min(0.75, max(0.33, min(scores) - 0.05)), 2)}

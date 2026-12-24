@@ -17,6 +17,7 @@ governor and client are resident from boot.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import contextlib
 import hashlib
@@ -24,9 +25,11 @@ import itertools
 import json
 import math
 import os
+import re
 import signal
 import socket as socket_mod
 import sys
+import tempfile
 import time
 import uuid
 from contextvars import ContextVar
@@ -41,12 +44,16 @@ from .config import DEFAULTS, Config, load_config, load_humour_profile
 from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
+from .desk import AREAS as DESK_AREAS
+from .desk import VIA as DESK_VIA
+from .desk import Desk, aloud
 from .disclosure import (
     DisclosureService,
     detect_company_command,
     is_instruction,
 )
-from .gemini_client import GeminiClient
+from .gemini_client import GeminiClient, RateLimitError
+from .honesty import denies, honest_reply, limits_note, no_path_request
 from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
 from .journal_log import log_event
@@ -57,17 +64,20 @@ from .persona import (
     PersonaGovernor,
     TurnContext,
     build_chat_prompt,
+    character_note,
     chat_reply_violation,
     checkin_reply,
     daemon_now_stamp,
+    reads_heavy,
     timeout_fallback_reply,
+    wit_allowed,
 )
 from .phone_service import PhoneService
 from .presence import PresenceService
 from .safety import clear_halt, is_halted, set_halt
 from .showoff import ShowoffError, ShowoffService
 from .store import Store
-from .transcribe import HEARD_NOTHING, DictationService
+from .transcribe import HEARD_NOTHING, DictationService, live_transcript
 from .tts import SESSION_CUE_KIND, STANDARD_ACKS, SpeechResult, SpeechService
 from .wake_guard import ATTENDING, CONF_HIGH, OUTCOME_ATTENDING
 from .wake_guard import SAMPLE_RATE as WAKE_SAMPLE_RATE
@@ -92,6 +102,8 @@ WAKE_LISTEN_CEILING_S = 60.0
 #: threshold and never feeds one; `ecapa_high`, `ecapa_uncertain` and
 #: `MIN_WINDOW_S` are untouched by this lane.
 WAKE_LISTEN_WINDOW_S = 12.0
+#: This much quiet after speech means the request is finished.
+WAKE_END_SILENCE_S = 1.2
 
 
 # The fake-device seam. Tests patch capture classes either here (the BUG-6
@@ -115,6 +127,28 @@ def _capture_cls(name: str):
     if own is not None and own is not _CAPTURE_ORIGINALS.get(name):
         return own
     return getattr(capture_mod, name)
+
+
+def _quiet_voice_gain(head: bytes) -> float:
+    """How much to turn up a verified opening before judging silence.
+
+    This laptop's microphone puts speech at peaks of 0.05-0.10, right on the
+    silence floor, so most of a sentence counted as a pause. Only the silence
+    judgement is scaled; what is transcribed is untouched.
+    """
+    size = int(WAKE_SAMPLE_RATE * 0.03) * 2
+    peaks = sorted(capture_mod.pcm_peak(head[at:at + size])
+                   for at in range(0, len(head) - size + 1, size))
+    loud = peaks[int(len(peaks) * 0.95)] if peaks else 0.0
+    return min(8.0, max(1.0, 0.3 / loud)) if loud > 0 else 1.0
+
+
+def _louder(frame: bytes, gain: float) -> bytes:
+    if gain == 1.0:
+        return frame
+    samples = array.array("h", frame[:len(frame) // 2 * 2])
+    return array.array("h", (max(-32768, min(32767, int(s * gain)))
+                             for s in samples)).tobytes()
 
 
 def _is_verified_attending(result) -> bool:
@@ -172,7 +206,7 @@ class _WakeFrameSource:
     """
 
     def __init__(self, *, stop: asyncio.Event, ceiling_s: float,
-                 max_queued: int = 32):
+                 max_queued: int = 200):        # six seconds
         self.stop = stop
         self.ceiling_s = max(0.1, float(ceiling_s))
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(2, int(max_queued)))
@@ -282,6 +316,7 @@ class Daemon:
         from .provider_router import create_provider_router
         self.provider_router = create_provider_router(config, self.store)
         self.governor = PersonaGovernor.from_config(config, load_humour_profile(config))
+        self._plain_replies = 0     # replies since she was last allowed a joke
         self.client = GeminiClient(config, self.store)
         self.started_at = iso_now()
         self.started_monotonic = time.monotonic()
@@ -330,6 +365,8 @@ class Daemon:
         from .embeddings import make_embedder
         from .memory import Memory
         self.memory = Memory(self.store, make_embedder(config))
+        self._reminder_wake = asyncio.Event()
+        self.desk = Desk(config, self.store, on_reminder=self._wake_reminders)
         from .errand import ErrandRunner
         from .reach.service import ReachService
         from .reach.surface import InterestingnessGate
@@ -386,7 +423,7 @@ class Daemon:
             showoff=self.showoff,
             scorer=EcapaCommandScorer(
                 config.section("hotword").get("ecapa_cmd"),
-                load_reference(config.section("hotword").get("ecapa_reference")),
+                self._owner_voice(load_reference),
                 sample_rate=int(config.section("hotword").get("sample_rate", 16000))),
             phrase=str(config.section("hotword").get("phrase", "Elaria")),
             # SILENCE HOTFIX: the wake path's endpointing ladder shares the
@@ -395,6 +432,7 @@ class Daemon:
             silence_floor=float(config.section("voice").get(
                 "silence_floor", DEFAULTS["voice"]["silence_floor"])))
         self._hotword_task: asyncio.Task | None = None
+        self._hotword_wanted = config.section("hotword").get("autostart") is True
         # Round Z (2026-11-24): the ONE session a verified wake hit may open.
         # `wake_guard.feed()` returns a result only on the frame that closes a
         # verified command window; that result is acted on here (see
@@ -1183,6 +1221,7 @@ class Daemon:
             "ping": self._ping,
             "status": self._status,
             "cost": self._cost,
+            "tasks": self._tasks,
             "ack": self._ack,
             "halt": self._halt,
             "resume": self._resume,
@@ -1341,8 +1380,7 @@ class Daemon:
                 import shlex
 
                 from .browser_link.browser_mcp_host import BrowserMcpHost
-                from .browser_link.mcp_client import (McpClient,
-                                                      SubprocessLineTransport)
+                from .browser_link.mcp_client import McpClient, SubprocessLineTransport
                 from .browser_link.transport import ScopedTabTransport
 
                 command = section.get("browser_mcp_server")
@@ -1507,9 +1545,8 @@ class Daemon:
         interval = self._relay_poll_interval()
         judge = self._build_owner_judge()
         try:
+            from .hands.core import ConversationTarget, InstructionClause, OwnerInstructions
             from .owner_judge import owner_judgment_policy
-            from .hands.core import (ConversationTarget, InstructionClause,
-                                     OwnerInstructions)
         except Exception:
             raise PermissionError(
                 "the judge cannot run: judge module unavailable"
@@ -1940,6 +1977,7 @@ class Daemon:
         if state_dir is None:
             raise RuntimeError("relay durable storage is not configured")
         from pathlib import Path
+
         from .browser_link.storage import SQLiteSessionStorage
         from .browser_link.transport import ScopedTabTransport
 
@@ -2262,6 +2300,8 @@ class Daemon:
 
     async def _nus_point(self, params: dict) -> dict:
         self._require_ipc_owner()
+        if self.showoff.status().get("active"):     # BUG-B9: same rule as REACH
+            raise PermissionError("pointing is disabled during show-off mode")
         name = params.get("name")
         if not isinstance(name, str) or not name.strip() or len(name) > 140:
             raise ValueError("expected an accessible element name (1–140 characters)")
@@ -2274,6 +2314,12 @@ class Daemon:
             allow_local_frame=(params.get("allow_local_frame") is True),
         )
         res = outcome.resolution
+        # `ask` guards its reply on the way out; this path must do the same.
+        if self.disclosure.leak_in(outcome.reply,
+                                   company=self.disclosure.company()) is not None:
+            from dataclasses import replace
+
+            outcome = replace(outcome, reply=self.disclosure.deflection(guest=False))
         if not outcome.pointed or res is None:
             out = {"pointed": False, "reply": outcome.reply}
             if outcome.refusal:
@@ -2974,6 +3020,102 @@ class Daemon:
                               "action": "retired" if result["retired"] else "ignored"})
         return result
 
+    async def _read_for(self, text: str, *, offline: bool
+                        ) -> tuple[str, str, str | None] | None:
+        """Read one named file and answer from it: plain code, then one model call."""
+        found = await asyncio.to_thread(self.desk.file_question, text)
+        if found is None:
+            return None
+        from .desk import file_prompt, readable_text
+
+        never = list(self.config.section("privacy").get("never_send_to_cloud") or [])
+        content, problem = await asyncio.to_thread(readable_text, found, never)
+        if problem:
+            return problem, DESK_VIA, None
+        if offline:
+            return (f"I found {found['name']}, but I'm offline and need Gemini to read it.",
+                    DESK_VIA, None)
+        try:
+            result = await self._generate(
+                file_prompt(text, found["name"], content),
+                purpose="user_turn", is_user_turn=True)
+        except TimeoutError:
+            return f"I found {found['name']}, but Gemini didn't answer in time.", DESK_VIA, None
+        answer = str(result.text or "").strip()
+        if not answer:
+            return f"I found {found['name']}, but got no answer about it.", DESK_VIA, None
+        return f"{answer}\n(From {found['name']}.)", "gemini-file", result.model
+
+    def _desk_areas(self) -> frozenset:
+        return DESK_AREAS if self.desk.enabled else frozenset()
+
+    def _wake_reminders(self) -> None:
+        """Called from the desk's worker thread when a reminder is added."""
+        loop = self._reminder_loop_ref
+        if loop is not None:
+            loop.call_soon_threadsafe(self._reminder_wake.set)
+
+    _reminder_loop_ref = None
+
+    async def _reminder_loop(self) -> None:
+        """Deliver reminders when due, including any missed while switched off."""
+        self._reminder_loop_ref = asyncio.get_running_loop()
+        while True:
+            self._reminder_wake.clear()
+            wait = 30.0         # short enough that waking from sleep is noticed
+            try:
+                for reminder in self.store.reminders(due_by=time.time()):
+                    await self._deliver_reminder(reminder)
+                upcoming = self.store.reminders()
+                if upcoming:
+                    wait = min(wait, max(0.2, upcoming[0]["due"] - time.time()))
+            except Exception as exc:      # one bad row must not stop the others
+                print(f"[assistd] reminder check failed: {exc}", flush=True)
+            try:
+                await asyncio.wait_for(self._reminder_wake.wait(), wait)
+            except TimeoutError:
+                pass
+
+    def _finish_reminder(self, reminder: dict, status: str) -> None:
+        from .desk import next_due
+
+        if reminder.get("every"):
+            due = next_due(reminder["every"], datetime.fromtimestamp(reminder["due"]),
+                           datetime.now())
+            self.store.repeat_reminder(reminder["id"], due.timestamp(), status)
+        else:
+            self.store.close_reminders([reminder["id"]], status)
+
+    async def _deliver_reminder(self, reminder: dict) -> None:
+        from .initiative import notify_reminder
+
+        late = time.time() - reminder["due"]
+        text = ("You have a reminder." if self.disclosure.company()
+                else reminder["text"][:1].upper() + reminder["text"][1:] + ".")
+        if late > 120 and not reminder["tries"]:
+            due = datetime.fromtimestamp(reminder["due"])
+            text = f"Late, this was for {due:%-I:%M %p}: {text}"
+        problem = await asyncio.to_thread(notify_reminder)
+        if problem:
+            tries = self.store.retry_reminder(reminder["id"], time.time() + 30)
+            log_event("reminder.failed", level="error", verdict="retrying",
+                      detail=f"reminder={reminder['id']}; try={tries}; {problem[:120]}")
+            if tries == 1:
+                await self._maybe_speak_reply(text, {"speak": True})
+            if tries >= 20:
+                self._finish_reminder(reminder, "failed")
+            return
+        self._finish_reminder(reminder, "done")
+        log_event("reminder.delivered", verdict="shown",
+                  detail=f"reminder={reminder['id']}; late_s={late:.0f}")
+        await self.broadcast({"event": "reminder.due", "id": reminder["id"]})
+        if not self.presence.status().enabled:
+            await self._maybe_speak_reply(text, {"speak": True})
+
+    async def _tasks(self, params: dict) -> dict:
+        limit = max(1, min(1000, int(params.get("limit") or 200)))
+        return {"tasks": self.store.task_log(limit)}
+
     async def _knock_due_loop(self) -> None:
         """Wake the user's own commitments when they come due (§19.2).
 
@@ -3080,10 +3222,13 @@ class Daemon:
             return                      # uncertain / unverified / refused
         if getattr(self.wake_guard, "state", None) != ATTENDING:
             return                      # the guard must agree, not just the dict
-        if self._wake_capture_busy() is not None:
-            return                      # rule 3: busy mic -> dropped silently
-        if self._wake_listen_task is not None and not self._wake_listen_task.done():
-            return                      # one session at a time
+        if (self._wake_capture_busy() is not None       # rule 3: dropped silently
+                or (self._wake_listen_task is not None  # one session at a time
+                    and not self._wake_listen_task.done())):
+            # Left in ATTENDING the guard ignores every later hit and keeps
+            # the audio, so a dropped request must still be closed (BUG-B8).
+            self.wake_guard.endpoint_closed()
+            return
         # Rule 4: a VERIFIED hit is the only thing that may reach the wire
         # with "verifying", and it is followed by exactly one "open".
         await self._emit_capture_state("verifying", reason="owner voice")
@@ -3096,11 +3241,13 @@ class Daemon:
             # "verifying" over a microphone that was never opened.
             self._wake_log("wake.listen_refused",
                            error=f"{type(exc).__name__}: {exc}"[:200])
+            self.wake_guard.endpoint_closed()
             await self._emit_capture_state("released", reason="wake session refused")
             return
         if not isinstance(opened, dict) or opened.get("open") != "listening":
             # Class mode answers "console", not "listening" — an honest
             # non-session, and nothing to run.
+            self.wake_guard.endpoint_closed()
             await self._emit_capture_state("armed", reason="wake opened the console")
             return
         await self._emit_capture_state("open", reason="wake verified")
@@ -3175,8 +3322,16 @@ class Daemon:
         """
         session_id = self._wake_listen_session_id
         closed_by = "ceiling"
+        heard, spoken = bytearray(session.head), 0      # RAM only
+        # Checked while they are still talking, so it costs no waiting.
+        called = asyncio.ensure_future(asyncio.to_thread(
+            self._wake_called, session.wake + session.head[:WAKE_SAMPLE_RATE * 2]))
         try:
             ladder = session.ladder
+            gain = _quiet_voice_gain(session.head)
+            step = int(WAKE_SAMPLE_RATE * 0.03) * 2
+            for at in range(0, len(heard) - step + 1, step):
+                ladder.observe(_louder(bytes(heard[at:at + step]), gain), 0.03)
             async for frame in source.frames():
                 # Rule 3, mid-session: the mic was handed over free, but she
                 # starts speaking (or a PTT press lands) while it is open.
@@ -3189,7 +3344,12 @@ class Daemon:
                 # Audio time, never wall-clock: a stalled stream cannot age a
                 # session shut while holding no audio.
                 frame_s = len(frame) / float(WAKE_SAMPLE_RATE * 2)
-                if ladder.observe(frame, frame_s) or ladder.close_due():
+                heard += frame
+                asked = ladder.observe(_louder(frame, gain), frame_s)
+                if ladder.silent_s == 0.0:
+                    spoken = len(heard)
+                if (asked or ladder.close_due()
+                        or ladder.silent_s >= WAKE_END_SILENCE_S):
                     closed_by = "silence"
                     break
         except asyncio.CancelledError:
@@ -3229,6 +3389,85 @@ class Daemon:
                         reason=f"wake session closed ({closed_by})")
                 except Exception:  # noqa: S110 - capture state is advisory
                     pass
+        # Only a request that ended by itself is answered. One cut off at the
+        # ceiling was a room talking, not somebody asking.
+        if closed_by == "silence":
+            try:
+                if not await called:
+                    self._wake_log("wake.not_called", session_id=str(session_id or ""))
+                    return
+                await self._wake_answer(
+                    str(session_id or ""), bytes(heard), len(session.head),
+                    max(spoken, len(session.head)))
+            except Exception as exc:
+                self._wake_log("wake.answer_failed", session_id=str(session_id or ""),
+                               error=type(exc).__name__)
+
+    def _owner_voice(self, load_reference) -> list[float] | None:
+        """The enrolled voiceprint, if the speaker model in use made it."""
+        from .voiceprint import ENROLL_MODEL, _parse_onnx_target
+
+        hotword = self.config.section("hotword")
+        pinned, _ = _parse_onnx_target(str(hotword.get("ecapa_cmd") or "").strip(), None)
+        return load_reference(hotword.get("ecapa_reference"),
+                              model=ENROLL_MODEL if pinned else None)
+
+    async def _wake_answer(self, session_id: str, pcm: bytes, head: int,
+                           spoken: int) -> None:
+        """Turn a verified spoken request into words and answer it aloud."""
+        tail = pcm[head:spoken]
+        if len(tail) >= WAKE_SAMPLE_RATE * 2 * 2:
+            # The opening was checked. Two more seconds of speech is enough to
+            # notice that somebody else took over.
+            score = await asyncio.to_thread(self.wake_guard.scorer.score_owner, tail)
+            if score is None or score < self.wake_guard.gate.uncertain:
+                self._wake_log("wake.other_voice", session_id=session_id)
+                return
+        text, confidence = await self._wake_words(session_id, pcm)
+        text = self._strip_self_echo(text).strip()
+        self._wake_log("wake.heard", session_id=session_id, chars=len(text))
+        if not text or self._wake_capture_busy() is not None:
+            return
+        await self._ask({"text": text, "speak": True, "session_id": session_id,
+                         "voice_confidence": confidence})
+
+    def _wake_called(self, pcm: bytes) -> bool:
+        """Was her name said? Heard on this laptop; no audio leaves before a yes."""
+        from .hotword import called_by_name
+
+        return called_by_name(self.speech.listener.hear(pcm, WAKE_SAMPLE_RATE) or "")
+
+    async def _wake_words(self, session_id: str, pcm: bytes) -> tuple[str, float | None]:
+        """The fast live route, then this laptop (or batch) if that fails."""
+        connectivity = self.dictation._connectivity()
+        if not (connectivity and connectivity.is_offline):
+            started, text, problem = time.monotonic(), "", None
+            try:
+                text = await live_transcript(self.config, pcm)
+            except Exception as exc:
+                problem = type(exc).__name__
+                self._wake_log("wake.live_failed", session_id=session_id, error=problem)
+            self.dictation._ledger_live_session(
+                "gemini_live", len(pcm) / (WAKE_SAMPLE_RATE * 2), ok=bool(text),
+                error=problem)
+            self._wake_log("wake.live", session_id=session_id,
+                           ms=round((time.monotonic() - started) * 1000))
+            if text:
+                return text, None
+        return await asyncio.to_thread(self._wake_transcribe, session_id, pcm)
+
+    def _wake_transcribe(self, session_id: str, pcm: bytes) -> tuple[str, float | None]:
+        """Same recogniser as push-to-talk; the recording is deleted after."""
+        from .asr import transcribe_dictation
+
+        with tempfile.TemporaryDirectory(prefix="elaria-wake-") as folder:
+            path = capture_mod.write_wav(Path(folder) / "request.wav", [pcm])
+            connectivity = self.dictation._connectivity()
+            outcome = transcribe_dictation(
+                self.config, self.dictation.client, str(path),
+                offline=bool(connectivity and connectivity.is_offline),
+                local_backend=self.dictation.local_backend, session_id=session_id)
+        return outcome.text or "", outcome.confidence
 
     def _wake_log(self, event: str, **fields) -> None:
         """Metadata-only lifecycle marker — never audio, never a score."""
@@ -3275,14 +3514,25 @@ class Daemon:
                     # capture must be able to end the session it is feeding.
                     guard.note_frame(frame)
                     self._wake_listen_feed(frame)
+                    # After a hiccup the microphone delivers a burst without
+                    # pausing; without this the reader never gets a turn.
+                    await asyncio.sleep(0)
                     if guard.watchdog.check():
                         self._wake_listen_abort("stalled")
                         # The blocker below owns the disarm + the ONE stall
                         # announcement; the session closer emits its own state.
                         self._wake_listen_session_stalled = True
                 else:
+                    # On a thread: checking a voice takes half a second, and
+                    # nothing else in the daemon should wait for it.
+                    look = asyncio.ensure_future(
+                        asyncio.to_thread(guard.feed, frame))
                     try:
-                        result = guard.feed(frame)
+                        result = await asyncio.shield(look)
+                    except asyncio.CancelledError:
+                        # Let it finish, or it could hold audio after `disarm`.
+                        await asyncio.wait({look})
+                        raise
                     except Exception as exc:
                         # Rule 1: an exception means NO session. The always-on
                         # path survives it; nothing is opened from a failure.
@@ -3347,6 +3597,10 @@ class Daemon:
         from .wake_guard import KeywordModelUnavailable
 
         unsafe = bool(params.get("unsafe_energy_test"))
+        from .voiceprint import load_reference
+        if hasattr(self.wake_guard.scorer, "reference"):
+            self.wake_guard.scorer.reference = self._owner_voice(load_reference)
+        self._hotword_wanted = self.config.section("hotword").get("autostart") is True
         try:
             status = self.wake_guard.arm(unsafe_energy_test=unsafe)
         except KeywordModelUnavailable as exc:
@@ -3354,6 +3608,10 @@ class Daemon:
             await self._emit_capture_state("unavailable",
                                            reason=f"wake path unavailable: {exc}"[:256])
             raise ValueError(str(exc)) from exc
+        if not unsafe:
+            # Loading takes seconds; do it now, not in the first request.
+            self._track_task(asyncio.create_task(
+                asyncio.to_thread(self._wake_called, bytes(WAKE_SAMPLE_RATE))))
         if self._hotword_task is None or self._hotword_task.done():
             self._hotword_task = asyncio.create_task(self._hotword_loop())
         return {"hotword": status,
@@ -3361,7 +3619,23 @@ class Daemon:
                          "can never open command listening"
                          if unsafe else "armed with the real keyword model")}
 
+    async def _hotword_autostart(self) -> None:
+        """Keep listening from login, and again after a sleep stalls the mic."""
+        said = None
+        while True:
+            if (self._hotword_wanted
+                    and (self._hotword_task is None or self._hotword_task.done())):
+                try:
+                    await self._hotword_start({})
+                    said = None
+                except ValueError as exc:
+                    if str(exc) != said:
+                        said = str(exc)
+                        print(f"[assistd] wake word off: {said}", flush=True)
+            await asyncio.sleep(10)
+
     async def _hotword_stop(self, params: dict) -> dict:
+        self._hotword_wanted = False
         task = self._hotword_task
         self._hotword_task = None
         # Round Z: a wake session never outlives the path that feeds it. Its
@@ -5375,7 +5649,8 @@ class Daemon:
             prompt = self.showoff.build_guest_prompt(text)
             prompt, gen_config = build_chat_prompt(
                 prompt, daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    "Mention the time only when it matters to the answer."))
             connectivity = await self._connectivity_snapshot()
             if connectivity.is_offline:
                 reply = ("I'm offline, so the demo is text-only right now — "
@@ -5386,7 +5661,13 @@ class Daemon:
                     result = await self._generate(
                         prompt, gen_config=gen_config,
                         purpose="housekeeping:guest_turn", is_user_turn=0)
-                    reply, model = result.text, result.model
+                    checked = honest_reply(result.text, text)
+                    if checked["changed"]:
+                        self._log_reply_substitution(
+                            reason="honesty:" + ",".join(checked["rules"]),
+                            rule="honesty", original_len=len(result.text),
+                            replacement=checked["text"], turn=text)
+                    reply, model = checked["text"], result.model
                     via = "showoff"
                 except TimeoutError:
                     # A stalled transport must not freeze the demo (BH-I12).
@@ -5652,6 +5933,27 @@ class Daemon:
                 self._background_tasks.discard(task)
 
     async def _ask(self, params: dict) -> dict:
+        """One request, timed: how long, how many model calls, any question back."""
+        started, before = time.monotonic(), self.store.last_llm_call_id()
+        result: dict = {}
+        try:
+            result = await self._answer_turn(params)
+            return result
+        finally:
+            try:
+                reply = str(result.get("reply") or "")
+                self.store.log_task(
+                    ts=iso_now(), message_id=result.get("user_message_id"),
+                    via=result.get("via"), ms=(time.monotonic() - started) * 1000,
+                    after_call=before, questions=int(reply.rstrip().endswith("?")),
+                    ok=bool(reply) and result.get("via") not in (
+                        "local-timeout-fallback", "local-no-path", "local-refused",
+                        "local-rate-limited"))
+            except Exception as exc:        # a lost log line must not lose the answer
+                print(f"[assistd] task log failed: {exc}", flush=True)
+
+    async def _answer_turn(self, turn: dict) -> dict:
+        params = turn
         """Conversational turn on the §13.4 ladder: governor (local) →
         exact/grammar intents (local) → memory recall (local) → and only
         then the cheapest-first harness with assembled context (§17).
@@ -5694,19 +5996,25 @@ class Daemon:
         # The owner can tell her the room has company. That is awareness, not a
         # mode: nothing about voice, class mode or surfacing changes.
         unparsed_command = bool(params.get("unparsed_command"))
-        company_command = (None if unparsed_command
-                           else detect_company_command(text))
+        # Hearing "I'm not alone" must lock in every mode. Unlocking from a
+        # command-mode transcript that matched no command stays refused.
+        company_command = detect_company_command(route_text)
+        if unparsed_command and company_command is False:
+            company_command = None
         if company_command is not None:
             self.disclosure.set_company(company_command, source="owner speech")
 
-        decision = self.governor.decide(TurnContext(user_text=text))
+        prior_turns = self.sessions.history(limit=8).get("messages") or []
+        recent_user = [str(m.get("text") or "") for m in prior_turns
+                       if m.get("role") == "user"][-3:]
+        decision = self.governor.decide(TurnContext(
+            user_text=text, user_stressed=reads_heavy(text, *recent_user)))
         self.store.log_persona_event(
             iso_now(), "decision",
             json.dumps({"register": decision.register,
                         "serious_gate": decision.serious_gate,
                         "pushback": decision.pushback, "reason": decision.reason}))
         conversation_id = self.sessions.active_id(iso_now())
-        prior_turns = self.sessions.history(limit=8).get("messages") or []
         user_row = self.sessions.append("user", text, channel=channel,
                                         ts=iso_now()) or {}
 
@@ -5763,11 +6071,35 @@ class Daemon:
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
 
+        # Things nothing in this build can do are answered here, not improvised
+        # by a model that would say "Done." (honesty.py). A question about the
+        # calendar still goes on when a stored fact may hold the answer.
+        if reply is None and not params.get("errand"):
+            done = await asyncio.to_thread(self.desk.handle, route_text)
+            if done is not None:
+                reply, via = done.text, DESK_VIA
+        if reply is None and self.desk.enabled and not params.get("errand"):
+            read = await self._read_for(route_text, offline=connectivity.is_offline)
+            if read is not None:
+                reply, via, model = read
+        refusal = (no_path_request(route_text, able=self._desk_areas())
+                   if reply is None and not params.get("errand") else None)
+        if refusal is not None and refusal.whole and not (
+                refusal.area == "calendar" and any(
+                    h.source == "fact" for h in await asyncio.to_thread(
+                        self.memory.recall, route_text))):
+            reply, via = refusal.reply, "local-no-path"
+
         errand_started = None
         if reply is None and not unparsed_command:
             from .errand import is_errand_instruction
 
             wants_errand = bool(params.get("errand")) or is_errand_instruction(route_text)
+            if (wants_errand and self.desk.enabled and not params.get("errand")
+                    and not params.get("roots") and not self.config.discovery_roots()):
+                # With nowhere allowed to look it would "complete" having read nothing.
+                wants_errand = False
+                reply, via = ("I couldn't tell which file you mean. Which one?", DESK_VIA)
             if wants_errand:
                 errand_started = self.errands.start(
                     route_text,
@@ -5798,9 +6130,25 @@ class Daemon:
                 hits, guest=(speaker != "owner" or public_demo))
             context = "\n".join(f"- [{h.source} {h.ref}] {h.prompt_text()}" for h in kept)
             history_lines = ""
+            receipts = "\n".join(
+                str(m.get("text") or "") for m in prior_turns
+                if m.get("role") == "assistant"
+                and str(m.get("via") or "") in ("local-intent", "errand"))
             if prior_turns:
+                # An old invented "Set for seven." must not come back as
+                # evidence that something was set.
+                honest_turns = [
+                    m for i, m in enumerate(prior_turns)
+                    if str(m.get("via") or "") != DESK_VIA      # file names stay here
+                    and (m.get("role") != "assistant"
+                    or not str(m.get("via") or "").startswith("gemini")
+                    or not honest_reply(
+                        str(m.get("text") or ""),
+                        str(prior_turns[i - 1].get("text") or "") if i else "",
+                        receipts=receipts)["changed"])
+                ]
                 safe_turns = [
-                    m for m in prior_turns[-6:]
+                    m for m in honest_turns[-6:]
                     if m.get("text") and (
                         not restricted
                         or self.disclosure.leak_in(
@@ -5841,11 +6189,18 @@ class Daemon:
             disclosure_note = (self.disclosure.prompt_note(
                 guest=(speaker != "owner" or public_demo))
                 if restricted else None)
+            wit = (not decision.serious_gate and not unparsed_command
+                   and wit_allowed(route_text, self._plain_replies))
+            self._plain_replies = 0 if wit else self._plain_replies + 1
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
+                limits_note=limits_note(self._desk_areas()),
+                character=(None if unparsed_command else
+                           character_note(self.governor.profile, decision, wit=wit)),
                 daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}"))
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    "Mention the time only when it matters to the answer."))
             # For offline we still queue the full prompt (system + body) so
             # replay on reconnect is faithful
             if connectivity.is_offline:
@@ -5892,6 +6247,15 @@ class Daemon:
                         reason=f"deadline:{getattr(exc, 'reason', 'total')}",
                         original_len=None, replacement=reply, turn=route_text)
                     await self.broadcast({"event": "live.timeout", "text": text[:40]})
+                except RateLimitError as exc:
+                    # Said, not raised: a raw 429 is silence to someone talking.
+                    log_event("reply.rate_limited", level="warn", verdict="refused",
+                              detail=str(exc)[:200])
+                    reply = ("Gemini's free limit is used up for the moment, so I can't "
+                             "answer that one. Try again in a minute.")
+                    if self.desk.enabled:
+                        reply += " Files, sound and reminders still work."
+                    via = "local-rate-limited"
                 if unparsed_command and reply is not None:
                     via = "gemini-unparsed-command"
                 # Bug 8: a successful generation is delivered VERBATIM — but an
@@ -5902,6 +6266,21 @@ class Daemon:
                         replacement="", turn=route_text)
                     reply = timeout_fallback_reply(route_text)
                     via = "local-timeout-fallback"
+                if model is not None and via != "local-timeout-fallback":
+                    checked = honest_reply(
+                        reply, route_text, context=f"{context}\n{history_lines}",
+                        receipts=receipts)
+                    if checked["changed"]:
+                        self._log_reply_substitution(
+                            reason="honesty:" + ",".join(checked["rules"]),
+                            rule="honesty", original_len=len(reply),
+                            replacement=checked["text"], turn=route_text)
+                        reply = checked["text"]
+                        via = "gemini-corrected"
+                    if (refusal is not None
+                            and refusal.reply not in reply
+                            and not denies(reply, refusal.area)):
+                        reply = f"{reply.rstrip()} {refusal.reply}"
 
         # The outgoing guard: a model that ignores the prompt still cannot read a
         # stored secret, plan or owner fact back to the room.
@@ -5935,7 +6314,8 @@ class Daemon:
                               "channel": channel, "role": "assistant"})
         # Speech is async after response: return promptly, synthesize in background (BUG1)
         # This bounds Live work and prevents console.say hanging on slow TTS
-        speech = await self._maybe_speak_reply(reply, params)
+        speech = await self._maybe_speak_reply(
+            aloud(reply) if via in (DESK_VIA, "gemini-file") else reply, params)
         if params.get("reaction"):
             self.governor.note_user_reaction(str(params["reaction"]))
             self._save_relationship_state()
@@ -6024,6 +6404,12 @@ class Daemon:
         custom_plan = params.get("plan")
         if custom_plan is not None and not isinstance(custom_plan, list):
             raise ValueError("errand.start params.plan must be a list of steps")
+        from .errand import parse_point_instruction
+        if (custom_plan is None and parse_point_instruction(instruction) is None
+                and not self.errands._resolve_roots(roots)):
+            # It used to run, look nowhere and report "completed".
+            raise ValueError("no folders to look in: add --root, for example "
+                             "assist errand start --root ~/Documents \"...\"")
         started = self.errands.start(
             instruction,
             roots=roots,
@@ -6307,6 +6693,9 @@ class Daemon:
             receipt = await self._memory_remember({"text": intent.argument})
             named_fact = (f"Remembered as fact #{receipt['fact_id']} "
                           f"({receipt['kind']}, {receipt['source']}).")
+            if re.match(r"to\s+\w", intent.argument, re.IGNORECASE):
+                # "Remember to call mum" expects a nudge that will never come.
+                named_fact += " I can't remind you at a time yet, so don't rely on me for it."
             return (named_fact, "local-intent",
                     {"receipt": "remember", **receipt})
         if intent.kind == "forget" and intent.argument:
@@ -6347,7 +6736,35 @@ class Daemon:
                 purpose="nus_pointer.grounding",
             )
             return (outcome.reply, "local-intent", outcome.as_receipt())
+        if intent.kind == "capability":
+            from .intents import spoken_capability_answer
+
+            enabled = self.config.section("nus_pointer").get("enabled") is True
+            return (await asyncio.to_thread(
+                spoken_capability_answer, probes={"point": enabled},
+                desk=self.desk.enabled),
+                "local-intent", None)
+        if intent.kind == "confirm":
+            return (await asyncio.to_thread(self._confirm_last), "local-intent", None)
         return (None, "local-intent", None)
+
+    def _confirm_last(self) -> str:
+        """"Confirm?" — look, then answer. Only a stored fact can be looked up."""
+        from .intents import confirm_now
+
+        said = [m for m in self.sessions.history(limit=8).get("messages") or []
+                if m.get("role") == "assistant"]
+        last = said[-1] if said else {}
+        match = (re.match(r"Remembered as fact #(\d+)", str(last.get("text") or ""))
+                 if last.get("via") == "local-intent" else None)
+        if match is None:
+            return ("I can't confirm that: the last thing I said wasn't an action "
+                    "I can check.")
+        fact_id = int(match.group(1))
+        stored = any(int(f["id"]) == fact_id for f in self.store.list_facts())
+        checked = confirm_now((f"fact #{fact_id}", stored))
+        return (f"Checked: fact #{fact_id} is stored." if checked["all_confirmed"]
+                else f"No: fact #{fact_id} is not in memory any more.")
 
     async def _connectivity_tick(self) -> None:
         # refresh() itself returns immediately without probing when the owner
@@ -6454,6 +6871,12 @@ class Daemon:
                              on_disconnect=self._subscribers.discard)
         connectivity_task = asyncio.create_task(self._connectivity_loop())
         knock_task = asyncio.create_task(self._knock_due_loop())
+        reminder_task = asyncio.create_task(self._reminder_loop())
+        if self._hotword_wanted:
+            self._track_task(asyncio.create_task(self._hotword_autostart()))
+        if self.desk.enabled:
+            self._track_task(asyncio.create_task(
+                asyncio.to_thread(self.desk.index.ensure)))
         # WP0 watchdog (§4.2): auto-close a PTT/live session past the ceiling
         # with a visible marker (a missed release once held the mic ~9 min).
         watchdog_task = asyncio.create_task(self._session_watchdog_loop())
@@ -6472,6 +6895,7 @@ class Daemon:
                 await stop.wait()
         finally:
             await self.aclose(extra_tasks=(connectivity_task, warm_task, knock_task,
+                                           reminder_task,
                                            watchdog_task))
 
     async def aclose(self, *, extra_tasks=()) -> None:

@@ -128,6 +128,20 @@ def load_glossary(path: Path) -> list[str]:
     return terms
 
 
+_STUMBLE = re.compile(
+    r"\b(?:um+|uh+|er+m*|hmm+|you know|i mean|sort of like)\b|\b(\w+)[\s,]+\1\b|\.\.\.|…|--",
+    re.IGNORECASE)
+
+
+def already_clean(raw: str) -> bool:
+    """Short, punctuated and without a stumble: a model could only make it worse."""
+    text = raw.strip()
+    sentences = [s for s in re.split(r"[.!?]+", text) if s.strip()]
+    return (len(text) <= 300 and text[-1:] in ".!?" and text[:1] == text[:1].upper()
+            and not _STUMBLE.search(text)
+            and all(len(s.split()) <= 25 for s in sentences))
+
+
 class CleanupPass:
     def __init__(self, config, client):
         settings = config.section("cleanup")
@@ -146,6 +160,8 @@ class CleanupPass:
             # §13.4 token governor: short utterances aren't worth a call.
             return CleanupResult(None, None, False,
                                  f"below {self.min_chars} chars — not worth a model call")
+        if already_clean(raw):
+            return CleanupResult(None, None, False, "nothing to repair — no model call")
         prompt = CLEANUP_PROMPT.format(
             glossary=", ".join(self.glossary) or "(none)", raw=raw)
         result = self._client.generate(

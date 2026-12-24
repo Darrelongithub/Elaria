@@ -485,6 +485,8 @@ DEFAULTS: dict = {
     # crashes and logs. No energy fallback is a wake path.
     "hotword": {
         "phrase": "Elaria",
+        # Listen for her name from login. Off: only after `assist hotword start`.
+        "autostart": False,
         # Capture sample rate for the wake path (BH-K20: read by the
         # daemon, previously undeclared).
         "sample_rate": 16000,
@@ -510,6 +512,7 @@ DEFAULTS: dict = {
         "keyword_window_s": 1.0,
         # ECAPA backend (hardware-side): a command `cmd <clip.wav>` printing
         # {"embedding": [...]} (cosine vs ecapa_reference) or {"score": 0..1}.
+        # "onnx" = the pinned model in models/, no command needed.
         "ecapa_cmd": "",
         "ecapa_reference": "",
         "ecapa_high": 0.75,
@@ -797,6 +800,11 @@ DEFAULTS: dict = {
         "surface_path": "~/Elaria/ui/quickshell/nus",
         "reduced_motion": False,
         "ttl_ms": 12000,
+    },
+    # Plain-code actions on this laptop (desk.py): find and open files, apps,
+    # sound, brightness, media, reminders, playbooks. Off by default.
+    "desk": {
+        "enabled": False,
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
@@ -1416,6 +1424,7 @@ def validate_config(config: Config) -> dict:
             "wake_knock", "ignore"):
         errors.append("[hotword] missing_embedding_action must be "
                       "'wake_knock' or 'ignore'")
+    _bool_error(errors, "[hotword] autostart", hotword.get("autostart"))
     _bool_error(errors, "[hotword] save_wake_clips",
                 hotword.get("save_wake_clips"))
     _bool_error(errors, "[hotword] debug_save_failed",

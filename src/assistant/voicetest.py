@@ -433,13 +433,17 @@ class Runner:
         if forced is None and self.voiceprint is not None and self.embedding_of:
             embedding = self.embedding_of(self.ring.snapshot())
             spk_score = speaker_score(embedding, self.voiceprint) if embedding else None
-        accepted = spk_score is None or spk_score >= self.speaker_threshold
+        # A voiceprint that could not be scored is not a match (BUG-B10).
+        # With no voiceprint at all this is a test of the keyword alone.
+        accepted = (self.voiceprint is None if spk_score is None
+                    else spk_score >= self.speaker_threshold)
         event = ScoredEvent(
             ts=datetime.now(UTC).isoformat(timespec="milliseconds"),
             keyword_score=round(kw_score, 4),
             speaker_score=round(spk_score, 4) if spk_score is not None else None,
             latency_ms=round((time.monotonic() - started) * 1000, 2),
-            decision="accepted" if accepted else "rejected-speaker",
+            decision=("accepted" if accepted else "unverified-speaker"
+                      if spk_score is None else "rejected-speaker"),
         )
         self.log.append(event)
         if accepted:

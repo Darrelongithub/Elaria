@@ -10,10 +10,10 @@
 -- Without it the stop only fires in one release order and a Win-first release
 -- leaks the mic (scene 3b, 2026-10-26, hardware).
 --
--- `Escape` cancels the session in flight (F30): the partial buffer is zeroized
+-- `SUPER+Escape` cancels the session in flight (F30): the partial buffer is zeroized
 -- and the capture node released — a cancel is a stop with destruction.
 
 hl.bind("SUPER + grave", hl.dsp.exec_cmd("assist ptt start"))
 hl.bind("SUPER + grave", hl.dsp.exec_cmd("assist ptt stop --stop-source bind"), { release = true, ignore_mods = true })
-hl.bind("Escape", hl.dsp.exec_cmd("assist ptt cancel"))
+hl.bind("SUPER + Escape", hl.dsp.exec_cmd("assist ptt cancel"))
 hl.bind("SUPER + SHIFT + F12", hl.dsp.exec_cmd("assist halt"))

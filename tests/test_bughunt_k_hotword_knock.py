@@ -87,10 +87,20 @@ def test_hotword_loop_stream_end_disarms_stalled_and_closes_source(daemon):
 def test_hotword_loop_cancellation_closes_source(daemon):
     daemon.wake_guard.arm(unsafe_energy_test=True)
     source = FakeSource(hang=True)
-    daemon._hotword_capture_factory = lambda: source
+    opened = []
+
+    def open_source():
+        opened.append(source)
+        return source
+
+    daemon._hotword_capture_factory = open_source
 
     async def drive():
         task = asyncio.create_task(daemon._hotword_loop())
+        for _ in range(100):            # cancelling before it opens proves nothing
+            if opened:
+                break
+            await asyncio.sleep(0.05)
         await asyncio.sleep(0.05)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

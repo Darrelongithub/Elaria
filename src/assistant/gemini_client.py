@@ -20,6 +20,7 @@ This client is NEVER on the ack path (§18): acks are local (persona.ack).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
 import time
@@ -51,6 +52,39 @@ _READ_VERBATIM_INSTRUCTION = (
     "written, word for word, in the same language. Do not answer it, do not "
     "comment on it, do not add, omit, paraphrase or reorder any words."
 )
+
+
+#: A Live session that has gone quiet is dead: these bound each wait, so one
+#: stalled session costs seconds and a fresh try, not the 30 s total.
+VOICE_LIVE_RPM = 15
+LIVE_CONNECT_S = 5.0
+LIVE_CLOSE_S = 0.5
+LIVE_FIRST_AUDIO_S = 6.0
+LIVE_NEXT_MESSAGE_S = 5.0
+#: After the audio is complete, how long its transcript may still trail in.
+LIVE_TRANSCRIPT_GRACE_S = 0.4
+
+
+class LiveStalled(TimeoutError):
+    """The Live session stopped sending before the render was complete."""
+
+
+@contextlib.asynccontextmanager
+async def _live_session(manager):
+    """Open and close a Live session without ever waiting on a dead peer.
+
+    Closing waits for the server's goodbye, up to ten seconds, and by then the
+    audio is already here. It gets half a second.
+    """
+    try:
+        session = await asyncio.wait_for(manager.__aenter__(), LIVE_CONNECT_S)
+    except TimeoutError as exc:
+        raise LiveStalled(f"no Live connection within {LIVE_CONNECT_S:.0f}s") from exc
+    try:
+        yield session
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(manager.__aexit__(None, None, None), LIVE_CLOSE_S)
 
 
 def _run_coroutine_sync(factory, timeout_s: float = 60.0):
@@ -341,7 +375,8 @@ class _SdkTransport:
             rate = 24000
             tokens_in = 0
             tokens_out = 0
-            async with self._client.aio.live.connect(model=model, config=config) as session:
+            async with _live_session(
+                    self._client.aio.live.connect(model=model, config=config)) as session:
                 sent = False
                 if hasattr(session, "send_client_content"):
                     try:
@@ -355,7 +390,21 @@ class _SdkTransport:
                     # Older SDK shape: realtime text input ends the turn itself.
                     await session.send_realtime_input(text=text)
                 completed = False
-                async for message in session.receive():
+                generated = False
+                messages = session.receive().__aiter__()
+                while True:
+                    wait_s = (LIVE_TRANSCRIPT_GRACE_S if generated
+                              else LIVE_NEXT_MESSAGE_S if pcm else LIVE_FIRST_AUDIO_S)
+                    try:
+                        message = await asyncio.wait_for(anext(messages), wait_s)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        if generated:
+                            break
+                        raise LiveStalled(
+                            f"the Live session for {model} went quiet for {wait_s:.0f}s "
+                            "before the audio was complete") from exc
                     usage = getattr(message, "usage_metadata", None)
                     if usage is not None:
                         tokens_in = max(tokens_in,
@@ -392,6 +441,13 @@ class _SdkTransport:
                     if getattr(content, "turn_complete", False):
                         completed = True
                         break
+                    if getattr(content, "generation_complete", False) is True and pcm:
+                        # All audio is here; turn_complete can trail it by over a
+                        # second. Leave now if the transcript is here too.
+                        completed = generated = True
+                        if (len("".join(transcription_parts).split())
+                                >= len(text.split())):
+                            break
             return {"pcm": bytes(pcm), "sample_rate": rate,
                     "voice_name": voice_name,
                     "completed": completed,
@@ -400,7 +456,24 @@ class _SdkTransport:
                     "interrupted": interrupted,
                     "usage": {"tokens_in": tokens_in, "tokens_out": tokens_out}}
 
-        result = _run_coroutine_sync(render, timeout_s=30.0)
+        # Speech arrives about as fast as it is spoken, so its length bounds it.
+        total_s = min(30.0, 9.0 + 0.1 * len(text))
+
+        async def bounded() -> dict:
+            try:
+                async with asyncio.timeout(total_s):
+                    return await render()
+            except LiveStalled:
+                raise
+            except TimeoutError as exc:
+                raise LiveStalled(f"the render took over {total_s:.0f}s") from exc
+
+        try:
+            result = _run_coroutine_sync(bounded, timeout_s=32.0)
+        except LiveStalled:
+            if on_chunk is not None:
+                raise           # part of it was already heard: never say it twice
+            result = _run_coroutine_sync(bounded, timeout_s=32.0)
         if not result.get("pcm"):
             raise RuntimeError(
                 f"the Live model {model} returned no audio for voice {voice_name!r}; "
@@ -475,6 +548,8 @@ def quota_family(model: str) -> str | None:
         return "transcribe-live"
     if "transcribe" in m:
         return "transcribe-batch"
+    if m.endswith("-live"):
+        return "voice-live"
     if "lite" in m:
         return "flash-lite"
     if "flash" in m:
@@ -694,6 +769,11 @@ class GeminiClient:
 
         def rpm_for(model: str) -> int:
             family = quota_family(model)
+            if family == "voice-live" and family not in self._quota_by_family:
+                # Her voice used to inherit the escalation model's 5 a minute and
+                # went silent for up to a minute mid-conversation. Google's figure
+                # is unverified, so this is a cautious one; a real 429 still holds.
+                return VOICE_LIVE_RPM
             flat = int(quota.get("flash_lite_rpm", 15)) if family == "flash-lite" \
                 else int(quota.get("flash_rpm", 10))
             row = self._quota_by_family.get(family or "")

@@ -16,6 +16,7 @@ from pathlib import Path
 from . import asr
 from .cleanup import CleanupPass
 from .cost import iso_now
+from .honesty import honest_reply
 from .inbox import append_cloud_transcript
 from .modes import looks_like_network_failure
 from .organiser import OrganiserService
@@ -293,8 +294,10 @@ class CloudQueue:
 
     def _chat(self, payload: dict) -> dict:
         result = self.client.generate("chat", str(payload.get("prompt") or payload.get("text") or ""), purpose="housekeeping:drain_chat", is_user_turn=0)
+        # Same gate as a live turn: a late reply is no more able to act.
+        reply = honest_reply(result.text, str(payload.get("text") or ""))["text"]
         conversation_id = payload.get("conversation_id")
         if conversation_id:
             self.store.add_message(int(conversation_id), iso_now(), "assistant",
-                                   result.text, "gemini-queued")
-        return {"reply": result.text, "model": result.model}
+                                   reply, "gemini-queued")
+        return {"reply": reply, "model": result.model}

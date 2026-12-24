@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 from .cost import iso_now
 
@@ -63,6 +64,21 @@ SECRET_PATTERNS: tuple[str, ...] = (
     r"\bkeep\s+(?:this|it)\s+(?:quiet|between|secret)\b",
     r"\b(?:medical|diagnosis|prescription|medication|lithium)\b",
     r"\bvault\s+code\b",
+    # BUG-B5/B9: the same secrets under the labels real forms use.
+    r"\bcv[vc]2?\b",
+    r"\bcsc\b",
+    (r"\b(?:security|verification|authenti\w+|auth|one[\s-]?time|login|"
+     r"sign[\s-]?in|backup|recovery|access|unlock|sms|gate|door|alarm|safe|"
+     r"locker)[\s-]+codes?\b"),
+    r"\b(?:\d|six|four|eight)[\s-]?digit\s+code\b",
+    r"\bmnemonic\b",
+    r"\b(?:seed|recovery|backup)\s+(?:words?|phrases?|keys?)\b",
+    r"\bpass[\s-]?keys?\b",
+    r"\b(?:diagnosed|prescribed)\b",
+    r"\b\d+\s*(?:mg|mcg)\b",
+    r"\bnenosiri\b",
+    r"\bneno\s+la\s+siri\b",
+    r"\bnamba(?:ri)?\s+ya\s+siri\b",
 )
 
 # Plans and surprises: not credentials, still not for the room.
@@ -80,30 +96,99 @@ PLAN_PATTERNS: tuple[str, ...] = (
     r"\bkeep\s+it\s+a\s+secret\b",
 )
 
-# Owner commands that flip awareness. Matched on normalised text.
-COMPANY_ON = (
-    "im not alone", "i am not alone", "i have company",
-    "we have company", "someones here", "someone is here", "people are here",
-    "there are people here", "guests here", "i have guests", "company is here",
-    "theres someone here", "there is someone here",
-)
-COMPANY_OFF = (
-    "im alone", "i am alone", "we are alone", "were alone", "they left",
-    "theyve left", "theyre gone", "they are gone", "nobodys here",
-    "nobody is here",
-    "no one is here", "no ones here", "guests left", "company left",
-    "its just us", "it is just us", "we are alone now",
-)
+# Owner statements that flip awareness (BUG-B9). The two directions are NOT
+# symmetric. Locking too often costs a repeated sentence; unlocking wrongly
+# reads a secret to the room. So "I have company" is found anywhere in a
+# sentence, while "alone again" must be the WHOLE statement: no condition, no
+# question, no "except", nothing the grammar does not recognise.
+_PEOPLE = (r"(?:brother|sister|mum|mom|mama|mother|dad|baba|father|parents|wife|"
+           r"husband|girlfriend|boyfriend|partner|roommates?|flatmates?|friends?|"
+           r"cousins?|aunt|uncle|boss|family|kids|guests?|visitors?|neighbou?rs?|"
+           r"colleagues?|classmates?)")
+_COMPANY_ON = re.compile(
+    r"\b(?:"
+    r"(?:im|i am|were|we are) not (?:\w+ )?alone"
+    r"|we arent (?:\w+ )?alone"
+    r"|(?:im|i am|were|we are) no longer alone"
+    r"|(?:i|we) (?:have|got|have got) (?:company|guests|visitors)"
+    r"|(?:ive|weve) got (?:company|guests|visitors)"
+    r"|(?:someones|somebodys|(?:someone|somebody)(?: else)? is) (?:still )?here"
+    r"|(?:theres|there is|there are) (?:someone|somebody|people|guests) (?:still )?here"
+    r"|(?:people|guests|visitors) (?:are )?(?:still )?here"
+    r"|company is (?:still )?here"
+    rf"|(?:my|our) (?:\w+ )?{_PEOPLE} (?:is|are) (?:still )?(?:here|with (?:me|us))"
+    rf"|(?:im|i am) with (?:my (?:\w+ )?{_PEOPLE}|people|someone|friends|guests)"
+    r"|siko peke yangu|hatuko peke yetu|kuna (?:mtu|watu|wageni) hapa"
+    r"|(?:nina|tuna) wageni"
+    r")\b"
+    r"(?! in (?:thinking|feeling|believing|wanting|hoping|the universe|the world))")
+#: "if I have company, …" is a rule about later, not a report about now.
+_CONDITIONAL_BEFORE = re.compile(
+    r"\b(?:if|when|whenever|unless|until|till|once|before|after|in case|no|"
+    r"kama|ikiwa|wakati)(?: that)?\s*$")
 
+_ALONE_LEAD = (r"(?:(?:ok|okay|alright|all right|right|so|well|now|hey|hi|elaria|"
+               r"ellaria|yeah|yes|yep|good|great|cool|fine|phew|finally|and|"
+               r"just so you know|fyi|by the way|its fine|its ok|its okay|sawa|"
+               r"sasa)\s+)*")
+_ALONE_CORE = (r"(?:(?:im|i am|were|we are) (?:all |finally |home )?alone"
+               r"|(?:its|it is) just (?:us|me|the two of us|you and me|me and you)"
+               r"|(?:they|everyone|everybody|(?:the |my |our )?guests|"
+               r"(?:the |my |our )?visitors|(?:the )?company)"
+               r"(?:ve| have| has)?(?: all)?(?: just)?(?: finally)? left"
+               r"|(?:theyre|they are|theyve|they have)(?: all)?(?: finally)? gone"
+               r"|(?:nobodys|nobody is|no ones|no one is) here"
+               r"|niko peke yangu|tuko peke yetu|(?:wote )?(?:wameondoka|wameenda))")
+_ALONE_TAIL = (r"(?:\s+(?:now|again|finally|already|here|at last|at home|"
+               r"in here|in the room|in my room|elaria|ellaria|by the way|sasa))*")
+_ALONE = re.compile(f"{_ALONE_LEAD}{_ALONE_CORE}{_ALONE_TAIL}")
+_ALONE_FILLER = re.compile(f"{_ALONE_LEAD}(?:thanks|thank you|now|again|finally|"
+                           "elaria|ellaria|ok|okay|yes|yeah|alright|sawa)?")
+#: Another sentence in the same breath that takes the statement back.
+_ALONE_DOUBT = re.compile(
+    r"\b(?:but|except|still|not|no|until|unless|if|when|once|yet|almost|wait|"
+    r"actually|kidding|joking|someone|somebody|coming|back|soon|nearly|maybe|"
+    r"think|lakini|bado)\b|nt\b")
+
+_LABEL = (
+    r"(?:pass[\s-]?(?:word|phrase|code|key)s?|pin(?:\s*(?:code|number))?|"
+    r"cv[vc]2?|csc|otp|2fa|mnemonic|iban|ssn|credentials?|combination|"
+    r"(?:seed|recovery|backup)\s+(?:phrase|words?|codes?|keys?)|"
+    r"(?:security|verification|authentication|access|login|gate|door|alarm|safe|"
+    r"vault|locker|unlock)\s+code|"
+    r"api[\s_-]?key|(?:access|refresh)[\s_-]?token|(?:secret|private)[\s_-]?key|"
+    r"card\s*(?:number|details)|(?:bank\s+)?account(?:\s+(?:number|details))?|"
+    r"passport\s*(?:number|no)|id\s+(?:number|no)|"
+    r"nenosiri|neno\s+la\s+siri|namba(?:ri)?\s+ya\s+siri)")
+_CREDENTIAL_LABEL = re.compile(rf"\b{_LABEL}\b", re.IGNORECASE)
 _CREDENTIAL_IN_REPLY = re.compile(
-    r"\b(password|passphrase|passcode|pin|api[\s_-]?key|access[\s_-]?token|"
-    r"secret[\s_-]?key|private[\s_-]?key|seed\s+phrase|recovery\s+phrase|"
-    r"card\s*(?:number|details)|cvv|iban|bank\s+account|account\s+number|"
-    r"combination)\b\s*(?:is|was|:|=-?)\s*\S+",
+    rf"\b(?!account\s+(?:is|was)\b){_LABEL}\b"
+    r"(?:\s+(?:for|to|of|on)\s+(?:[\w'’-]+\s+){0,3}?[\w'’-]+)?"
+    r"\s*(?:\bis\b|\bwas\b|\bni\b|:|=-?)\s*\S+",
     re.IGNORECASE,
 )
-_VALUE_AFTER_IS = re.compile(r"(?:is|was|:|=)\s*([^\s,;]{4,})", re.IGNORECASE)
-_DIGIT_RUN = re.compile(r"\b(?:\d[ -]?){6,}\d\b")
+_CONNECTOR = re.compile(r"\b(?:is|was|are|ni)\b|:|=", re.IGNORECASE)
+_VALUE_AFTER_IS = re.compile(r"(?:\b(?:is|was|are|ni)\b|:|=)\s*([^\s,;]+)", re.IGNORECASE)
+_VALUE_BEFORE_IS = re.compile(
+    rf"([^\s,;]+)\s+(?:is|was)\s+(?:my|the|our)\s+(?:[\w'’-]+\s+){{0,3}}?{_LABEL}\b",
+    re.IGNORECASE)
+_DIGIT_GROUP = re.compile(r"(?<!\w)\d(?:[ -]?\d){2,}(?!\w)")
+_MEDICAL_VALUE = re.compile(
+    r"\b(?:take|takes|taking|prescribed|diagnosed\s+with|diagnosis\s+is|"
+    r"prescription\s+(?:is|for)|medication\s+is)\s+([A-Za-z-]+)", re.IGNORECASE)
+_DOSED = re.compile(r"\b([A-Za-z-]{4,})\s+\d+\s*(?:mg|mcg)\b", re.IGNORECASE)
+_STOP = frozenset("""
+a an and are as at be been but by can could did do does dont for from had has have
+he her him his i if in into is it its just me my no not of on or our out she so
+some that the their them then there these they this those to too up us was we were
+what when where which who will with would you your yours same tell between keep
+ya na ni wa kwa la yangu yako
+""".split())
+_DIGIT_WORDS = {
+    word: str(i) for words in (
+        "zero one two three four five six seven eight nine",
+        "sifuri moja mbili tatu nne tano sita saba nane tisa")
+    for i, word in enumerate(words.split())}
 
 COMPANY_NOTE = (
     "COMPANY IS PRESENT. You may speak about the user's general habits, "
@@ -145,15 +230,100 @@ def is_sensitive(text: str) -> bool:
     return classify(text) != "behaviour"
 
 
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_][\w'’-]*", str(text or "").lower())
+
+
+def _content(text: str) -> set[str]:
+    return {w for w in _words(text) if len(w) >= 3 and w not in _STOP}
+
+
+def _phrase_words(text: str) -> list[str]:
+    """The words of a stored seed/recovery/pass phrase, or [] if there is none."""
+    raw = str(text or "")
+    label = _CREDENTIAL_LABEL.search(raw)
+    if label is None or not re.search(r"phrase|mnemonic|words?\Z", label.group(0),
+                                      re.IGNORECASE):
+        return []
+    tail = re.split(r"[.!?\n](?:\s|$)", raw[label.end():], maxsplit=1)[0]
+    connector = _CONNECTOR.search(tail)
+    words = [w for w in _words(tail[connector.end():] if connector else tail)
+             if w not in _STOP]
+    # One word said alone proves nothing ("that's correct"); two of them do.
+    return words if len(words) >= 2 else []
+
+
 def sensitive_values(text: str) -> list[str]:
-    """The parts of a secret fact that must never appear in a reply."""
+    """The parts of a secret fact that must never appear in a reply.
+
+    BUG-B9: three-digit codes, values with no "is" ("PIN 4821", "hunter2 is my
+    password"), multi-word phrases and medication names all count. A phrase is
+    returned as its adjacent word pairs, so quoting a piece of it still trips.
+    """
+    raw = str(text or "")
+    phrase = _phrase_words(raw)
+    if phrase:
+        return [f"{a} {b}" for a, b in pairwise(phrase)]
+    label = _CREDENTIAL_LABEL.search(raw)
     values: list[str] = []
-    for match in _VALUE_AFTER_IS.finditer(str(text or "")):
-        value = match.group(1).strip(".,;:!?\"'")
-        if len(_flat(value)) >= 4:
+
+    def add(value: str) -> None:
+        value = value.strip(".,;:!?\"'()")
+        flat = _flat(value)
+        if not flat or value.lower() in _STOP or _CREDENTIAL_LABEL.fullmatch(value):
+            return
+        if len(flat) >= 4 or label:
             values.append(value)
-    values.extend(match.group(0) for match in _DIGIT_RUN.finditer(str(text or "")))
+
+    for match in _VALUE_AFTER_IS.finditer(raw):
+        add(match.group(1))
+    for match in _VALUE_BEFORE_IS.finditer(raw):
+        add(match.group(1))
+    values.extend(match.group(0) for match in _DIGIT_GROUP.finditer(raw))
+    if label:
+        tail = re.split(r"[.!?\n](?:\s|$)", raw[label.end():], maxsplit=1)[0]
+        connector = _CONNECTOR.search(tail)
+        words = _words(tail[connector.end():] if connector else tail)
+        if len(words) == 1 or (connector is None and words
+                               and any(c.isdigit() for c in words[-1])):
+            add(words[-1])
+        elif len(words) >= 2 and not any(w in _STOP for w in words):
+            values.extend(f"{a} {b}" for a, b in pairwise(words))
+    for match in (*_MEDICAL_VALUE.finditer(raw), *_DOSED.finditer(raw)):
+        if len(match.group(1)) >= 4 and not re.fullmatch(
+                r"medications?|medicines?|pills?|tablets?|care|time", match.group(1),
+                re.IGNORECASE) and classify(raw) == "secret":
+            add(match.group(1))
     return list(dict.fromkeys(values))
+
+
+def _digits_spoken(text: str) -> str:
+    """"seven three nine" / "7 3 9" / "7-39" → "739", other text untouched."""
+    lowered = re.sub(r"[^\W\d_]+", lambda m: _DIGIT_WORDS.get(m.group(0), m.group(0)),
+                     str(text or "").lower())
+    return re.sub(r"(?<=\d)[\s,.-]+(?=\d)", "", lowered)
+
+
+def _states(value: str, reply: str) -> bool:
+    """Does `reply` say `value`, however it is spaced, cased or spelled out?"""
+    flat = _flat(value)
+    if not flat:
+        return False
+    if flat.isdigit():
+        whole = re.compile(rf"(?<!\d){flat}(?!\d)")
+        return bool(whole.search(reply) or whole.search(_digits_spoken(reply))
+                    or (len(flat) >= 6 and flat in _digits_spoken(reply)))
+    if len(flat) < 4:
+        return re.search(rf"\b{re.escape(_normalise(value))}\b",
+                         _normalise(reply)) is not None
+    return flat in _flat(reply)
+
+
+def _retells(fact: str, reply: str, *, share: float, least: int) -> bool:
+    """Most of the fact's own words are in the reply: told, just not verbatim."""
+    wanted = _content(fact)
+    return (len(wanted) >= least
+            and len(wanted & _content(reply)) >= max(least, share * len(wanted)))
 
 
 _INSTRUCTION = re.compile(
@@ -169,19 +339,22 @@ def is_instruction(text: str) -> bool:
 
 def detect_company_command(text: str) -> bool | None:
     """True = company arrived, False = alone again, None = not that command."""
-    normalised = _normalise(text)
-    if normalised in {_normalise(p) for p in COMPANY_OFF}:
-        return False
-    if normalised in {_normalise(p) for p in COMPANY_ON}:
-        return True
-    # A sentence may wrap the command ("just so you know, I'm not alone").
-    for phrase in COMPANY_OFF:
-        if re.search(rf"\b{re.escape(_normalise(phrase))}\b", normalised):
-            return False
-    for phrase in COMPANY_ON:
-        if re.search(rf"\b{re.escape(_normalise(phrase))}\b", normalised):
+    raw = str(text or "")
+    normalised = _normalise(raw)
+    for match in _COMPANY_ON.finditer(normalised):
+        if not _CONDITIONAL_BEFORE.search(normalised[:match.start()]):
             return True
-    return None
+    alone = False
+    for sentence in re.findall(r"[^.!?\n]+[.!?]*", raw):
+        pieces = [_normalise(piece) for piece in re.split(r"[,;:]", sentence)]
+        pieces = [piece for piece in pieces if piece]
+        if ("?" not in sentence and any(_ALONE.fullmatch(p) for p in pieces)
+                and all(_ALONE.fullmatch(p) or _ALONE_FILLER.fullmatch(p)
+                        for p in pieces)):
+            alone = True
+        elif _ALONE_DOUBT.search(_normalise(sentence)):
+            return None
+    return False if alone else None
 
 
 @dataclass
@@ -299,12 +472,19 @@ class DisclosureService:
             if classification == "behaviour" and not guest:
                 continue
             if classification == "secret":
-                for value in sensitive_values(fact_text):
-                    if len(_flat(value)) >= 4 and _flat(value) in flat_reply:
-                        return {"fact_id": fact["id"], "kind": "secret",
-                                "why": "stored secret value"}
+                values = sensitive_values(fact_text)
+                phrase = set(_phrase_words(fact_text))
+                if (any(_states(value, text) for value in values)
+                        or len(phrase & set(_words(text))) >= 2):
+                    return {"fact_id": fact["id"], "kind": "secret",
+                            "why": "stored secret value"}
+                # Something told in confidence has no single "value".
+                if not values and _retells(fact_text, text, share=0.6, least=2):
+                    return {"fact_id": fact["id"], "kind": "secret",
+                            "why": "stored confidence retold"}
             elif (classification == "plan" and _flat(fact_text)
-                  and _flat(fact_text) in flat_reply):
+                  and (_flat(fact_text) in flat_reply
+                       or _retells(fact_text, text, share=0.75, least=3))):
                 return {"fact_id": fact["id"], "kind": "plan",
                         "why": "stored plan text"}
             # A guest gets no owner fact verbatim, whatever its class.

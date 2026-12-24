@@ -16,7 +16,8 @@ The rule here, in order:
    generated from `emit_binds()` and pinned byte-for-byte, so documentation
    cannot drift from what the installer hands the owner.
 
-`assist ptt cancel` is the F30/Escape line: a cancel is a stop with destruction
+`assist ptt cancel` is the F30 line, on SUPER+Escape because a bare global
+Escape takes the key away from every application. A cancel is a stop with destruction
 (the partial buffer is zeroized and the capture node released), and it is part
 of the canonical set here so it cannot be forgotten again.
 """
@@ -43,7 +44,7 @@ BINDS: tuple[dict, ...] = (
      "release": False, "note": "push-to-talk: press starts"},
     {"chord": "SUPER + grave", "command": "assist ptt stop --stop-source bind",
      "release": True, "note": "push-to-talk: release stops"},
-    {"chord": "Escape", "command": "assist ptt cancel",
+    {"chord": "SUPER + Escape", "command": "assist ptt cancel",
      "release": False, "note": "F30 cancel: stop + zeroize + release the node"},
     {"chord": "SUPER + SHIFT + F12", "command": "assist halt",
      "release": False, "note": "panic switch (§4.4)"},

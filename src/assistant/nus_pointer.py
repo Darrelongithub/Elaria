@@ -613,6 +613,10 @@ def _resolve_atspi(
         matched_elems = [e for e in frame.elements if e.name.strip().casefold() == low]
         if any(observation._sensitive(e) for e in matched_elems):
             return None, None, "sensitive"
+        # BUG-B6: the name is written by whatever app is on screen and is
+        # spoken back in the reply, so it gets the same screen as VLM text.
+        if any(_injection_suspected(e.name) for e in matched_elems):
+            return None, None, "injection"
         target = observation.semantic_target(frame, low)
         if target is not None:
             return target, matched_elems[0].name, None
@@ -917,8 +921,9 @@ class Pointer:
                     (target_name, raw_target),
                     role_hint=role_hint,
                 )
-                if atspi_refusal == "sensitive":
+                if atspi_refusal in ("sensitive", "injection"):
                     pixels = None
+                    injected = atspi_refusal == "injection"
                     _jpair(
                         "nus_pointer.point",
                         OUTCOME_REFUSED,
@@ -926,14 +931,18 @@ class Pointer:
                         correlation_id=corr,
                         consent_present=True,
                         consent_via=consent_via,
-                        detail={"reason": "sensitive_atspi_element", "frame_id": frame.frame_id},
+                        detail={
+                            "reason": ("injection_atspi_element" if injected
+                                       else "sensitive_atspi_element"),
+                            "frame_id": frame.frame_id,
+                        },
                     )
                     return PointOutcome(
                         pointed=False,
-                        reply=SENSITIVE_REFUSAL,
+                        reply=INJECTION_REFUSAL if injected else SENSITIVE_REFUSAL,
                         query=raw_query,
                         target_name=target_name,
-                        refusal="sensitive",
+                        refusal=atspi_refusal,
                         duration_ms=_elapsed_ms(),
                     )
 

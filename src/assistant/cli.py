@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -207,15 +208,17 @@ def _deployment_drift_checks(repo_root: Path, home: Path, environ: dict, *,
                                  f"sound check skipped: {exc}", warn_only=True))
 
     # Hyprland binds are appended, not copied: check load-bearing markers.
-    for hypr_cfg in (config_home / "hypr" / "hyprland.conf",
-                     config_home / "hypr" / "hyprland.lua"):
+    # Hyprland reads the Lua file when both exist, so it is the one checked.
+    # Escape-to-cancel is not required: bound globally it takes Escape from every app.
+    for hypr_cfg in (config_home / "hypr" / "hyprland.lua",
+                     config_home / "hypr" / "hyprland.conf"):
         if hypr_cfg.exists():
             try:
                 text = hypr_cfg.read_text()
             except OSError:
                 break
             missing = [m for m in ("assist ptt start", "assist ptt stop",
-                                   "assist ptt cancel", "assist halt")
+                                   "assist halt")
                        if m not in text]
             checks.append(_check(
                 "hyprland binds", not missing,
@@ -672,6 +675,7 @@ def run_doctor(config) -> dict:
         f"{voice.get('dormant_local_voice', {}).get('enable_with', '')} to un-dormant; "
         f"endgame switch: {voice.get('switch_back')}"),
         warn_only=bool(voice["available"]) and bool(identity.get("allowed", True))))
+    checks.append(_running_code_check(config))
     # VB-10: a player or recorder that outlived its daemon holds the sink and the
     # microphone, and the symptom is "the hotkey does nothing". Name the pids.
     from .proc import audio_child_names, orphaned_audio_children
@@ -834,9 +838,102 @@ def _memory_command(args, config) -> int:
     return 0
 
 
+#: Each starts with her name, so the same recordings also test the name.
+ENROLL_LINES = (
+    "Elaria, what have I been working on this week?",
+    "Elaria, open my downloads folder and turn the volume down.",
+    "Elaria, remind me to call home tomorrow at six in the evening.",
+    "Elaria, tell me something interesting about the planet Jupiter.",
+    "Elaria, find my notes and read me the first part, please.",
+)
+
+
+def _record_pcm(config, seconds: float) -> bytes:
+    """Microphone audio in memory; nothing touches the disk."""
+    import subprocess
+
+    from .capture import pw_record_pcm_stream_command
+
+    want = int(seconds * 16000) * 2
+    proc = subprocess.Popen(
+        pw_record_pcm_stream_command(config.section("capture").get("mic_target") or None),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stop = threading.Timer(seconds + 3, proc.kill)      # a dead mic never fills the read
+    stop.start()
+    try:
+        return proc.stdout.read(want)
+    finally:
+        stop.cancel()
+        proc.kill()
+        proc.wait()
+
+
+def _hotword_enroll(config, record=None, ask=None) -> int:
+    record, ask = record or _record_pcm, ask or input
+    from .voiceprint import EcapaCommandScorer, enroll_owner
+    from .voicetest import _write_voiceprint_atomic
+    from .wake_guard import KeywordModelUnavailable, OpenWakeWordModel, speech_seconds
+
+    hotword = config.section("hotword")
+    try:
+        model = OpenWakeWordModel.load(
+            hotword.get("keyword_model"), hotword.get("keyword_melspec_model"),
+            hotword.get("keyword_embedding_model"))
+    except KeywordModelUnavailable as exc:
+        model = None
+        print(f"Your voice can still be learned, but not her name: {exc}")
+    print("Five sentences, six seconds each. Press Enter, then read the line aloud.\n"
+          "The recordings stay in memory and are thrown away; only a voiceprint is kept.")
+    clips, heard = [], 0
+    for line in ENROLL_LINES:
+        for _ in range(3):
+            ask(f"\n  {line}\n[Enter] ")
+            try:
+                pcm = record(config, 6.0)
+            except OSError as exc:
+                print(f"The microphone can't be opened: {exc}", file=sys.stderr)
+                return 1
+            if speech_seconds(pcm) >= 1.5:
+                break
+            print("I barely heard that. Once more, a little louder.")
+        else:
+            print("The microphone isn't picking you up. Nothing was saved.", file=sys.stderr)
+            return 1
+        clips.append(pcm)
+        if model is not None:
+            step = 32000 // 10          # her name in any second of it
+            heard += any(model.score_window(pcm[at:at + 32000]) >= float(
+                             hotword.get("keyword_threshold", 0.5))
+                         for at in range(0, max(1, len(pcm) - 32000), step))
+    try:
+        made = enroll_owner(clips, EcapaCommandScorer("onnx"))
+    except ValueError as exc:
+        print(f"Nothing was saved: {exc}", file=sys.stderr)
+        return 1
+    out = Path(hotword.get("ecapa_reference")
+               or config.data_dir / "persona" / "voiceprint-wake.json").expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _write_voiceprint_atomic(out, json.dumps(made).encode())
+    high = float(hotword.get("ecapa_high", 0.75))
+    passed = sum(score >= high for score in made["scores"])
+    print(f"\nSaved. Your voice passes {passed} of {len(clips)} times"
+          + (f"; I caught my name {heard} of {len(clips)} times." if model else "."))
+    wanted = {"ecapa_cmd": "onnx", "ecapa_reference": str(out),
+              "ecapa_high": min(high, made["pass_mark"])}
+    missing = [f"{key} = {json.dumps(value)}" for key, value in wanted.items()
+               if hotword.get(key) != value]
+    if missing:
+        print("Put these under [hotword] in your config, then restart her:\n  "
+              + "\n  ".join(missing))
+    print("Start listening with: assist hotword start")
+    return 0
+
+
 def _hotword_command(args, config) -> int:
     """Wake-knock package: status / arm / disarm / clip purge."""
     action = args.hotword_action
+    if action == "enroll":
+        return _hotword_enroll(config)
     params: dict = {}
     if action == "start" and getattr(args, "unsafe_energy_test", False):
         params["unsafe_energy_test"] = True
@@ -1643,6 +1740,22 @@ def _mode_command(args, config) -> int:
         store.close()
     print(json.dumps(out, indent=2))
     return 0
+
+
+def _running_code_check(config) -> dict:
+    """Is the running daemon older than the code on disk? Then fixes aren't live."""
+    name = "running code"
+    try:
+        status = call(config.socket_path, "status", timeout=3.0)
+        started = time.time() - float(status["uptime_s"])
+    except Exception:
+        return _check(name, True, "daemon not running — nothing to compare", warn_only=True)
+    newest = max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py"))
+    if newest <= started:
+        return _check(name, True, "the running daemon started after the last code change")
+    return _check(name, False,
+                  "the running daemon started before the last code change, so it is still "
+                  "the old Elaria — systemctl --user restart assistant", warn_only=True)
 
 
 def _voice_command(args, config) -> int:
@@ -2642,6 +2755,10 @@ def build_parser() -> argparse.ArgumentParser:
         "cost",
         help="ledger spend: totals, today's per-provider/per-purpose rows, "
              "degradation-ladder rung + reason")
+    tasks_p = sub.add_parser(
+        "tasks", help="your recent requests: time taken, model calls, questions asked back")
+    tasks_p.add_argument("--limit", type=int, default=20)
+    tasks_p.add_argument("--json", action="store_true")
     talk_p = sub.add_parser(
         "talk", help="her console: one conversation, voice + text (CLI parity)")
     talk_p.add_argument("text", nargs="?",
@@ -2813,6 +2930,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--unsafe-energy-test", action="store_true",
         help="plumbing tests ONLY: energy scorer; can never open command "
              "listening")
+    hotword_sub.add_parser(
+        "enroll", help="learn your voice: five short sentences at the mic")
     hotword_sub.add_parser("stop", help="disarm and zero the RAM buffers")
     hotword_sub.add_parser("purge", help="delete saved wake clips now")
     ptt_p.add_argument("action", choices=["start", "stop", "cancel", "toggle"])
@@ -3243,6 +3362,23 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(status, indent=2))
             return 0 if status.get("running") else 1
+
+        if args.command == "tasks":
+            rows = call(config.socket_path, "tasks", {"limit": args.limit}, timeout=5.0)["tasks"]
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            for row in rows:
+                print(f"{row['ms'] / 1000:6.1f}s  {row['model_calls']} model call(s)  "
+                      f"{row['questions']} question(s)  {'ok    ' if row['ok'] else 'failed'}  "
+                      f"{str(row['via'] or '-'):22}  {str(row['request'] or '')[:60]}")
+            if rows:
+                times = sorted(row["ms"] for row in rows)
+                print(f"\n{len(rows)} requests, typical {times[len(times) // 2] / 1000:.1f}s, "
+                      f"slowest {times[-1] / 1000:.1f}s, "
+                      f"{sum(row['model_calls'] for row in rows)} model calls, "
+                      f"{sum(row['questions'] for row in rows)} questions")
+            return 0
 
         if args.command == "cost":
             try:

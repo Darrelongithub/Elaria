@@ -477,8 +477,11 @@ class Memory:
             inferred = fact.get("source") == "inferred"
             # An inference contradicted/covered by any stated fact in its kind
             # is omitted; stated knowledge always wins over tentative material.
+            # Covered means about the same thing: one shared word is not that
+            # (BUG-A5: "likes coffee" hid every guess with "likes" in it).
             contradicted = inferred and any(
-                bool(fact_terms & stated_terms)
+                len(fact_terms & stated_terms) * 2
+                >= max(2, min(len(fact_terms), len(stated_terms)))
                 for stated_terms in stated_by_kind.get(fact["kind"], []))
             if contradicted:
                 continue

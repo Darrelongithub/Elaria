@@ -281,7 +281,8 @@ class PersonaGovernor:
 # the model — the bug that produced "*A soft rustle...*" (2026-10-20).
 CHAT_SYSTEM_PROMPT = (
     "You are Elaria, the user's personal assistant. "
-    "You are loyal, candid, occasionally funny, but restraint is default. "
+    "You are loyal, candid and dry: a friend with opinions, not a helpdesk and "
+    "not a comedian. "
     "HARD RULES (from humour.toml and delivery spec, non-negotiable): "
     "No roleplay narration, no stage directions, no asterisk-enclosed actions "
     "(*...*), no describing your own physical actions, no 'soft rustle' "
@@ -297,6 +298,96 @@ CHAT_SYSTEM_PROMPT = (
     "Do not wrap replies in quotes or asterisks. "
     "For longer tasks you may use up to 3 short lines, but never narrate a scene."
 )
+
+# "My grandmother died" must switch the jokes off, and keep them off for the
+# next few turns: grief does not end because the next message is short.
+_HEAVY = re.compile(
+    r"\b(?:(?:passed\s+away|funeral|burial|grie(?:f|ving)|cancer|miscarriage|"
+    r"suicid\w*|self[\s-]?harm|kill\s+myself|end\s+it\s+all|depress(?:ed|ion)|"
+    r"panic\s+attack|abus(?:ed|ive)|assault(?:ed)?|heartbroken|devastated)"
+    r"|(?:mum|mom|mother|dad|father|brother|sister|friend|grand\w+|uncle|aunt|cousin|"
+    r"dog|cat|he|she|they)\s+(?:just\s+)?(?:died|is\s+dying|is\s+in\s+hospital)"
+    r"|(?:i|we)\s+(?:just\s+)?(?:broke\s+up|got\s+(?:fired|dumped)|lost\s+my\s+job)"
+    r"|i(?:'?m|\s+am|\s+feel)\s+(?:so\s+|really\s+|just\s+|feeling\s+)*(?:useless|"
+    r"worthless|hopeless|lonely|scared|overwhelmed|not\s+ok(?:ay)?|stressed)"
+    r"|(?:failed|failing)\s+(?:my|the)\s+\w+|can'?t\s+(?:stop\s+crying|cope|go\s+on)"
+    r"|amefariki|amekufa|msiba|nimechoka\s+na\s+maisha)\b", re.IGNORECASE)
+
+
+def reads_heavy(*texts: str) -> bool:
+    """Is something really wrong in any of these messages from the user?"""
+    return any(_HEAVY.search(str(text or "").replace("\u2019", "'")) for text in texts)
+
+
+_ASKS_FOR_WIT = re.compile(
+    r"\b(?:roast|joke|make\s+me\s+laugh|be\s+funny|say\s+something\s+funny|"
+    r"nichekeshe)\b", re.IGNORECASE)
+_BANTER = re.compile(r"\b(?:lol|lmao|lmfao|rofl|(?:ha){2,}h?|(?:he){2,})\b|[😂🤣💀]",
+                     re.IGNORECASE)
+#: Unprompted, she may crack one after this many ordinary replies. A friend who
+#: performs every line is tiring, and the model cannot count its own jokes.
+WIT_EVERY = 5
+
+
+def wit_allowed(text: str, plain_replies: int) -> bool:
+    """May this reply be funny? Asked: yes. Bantering: not twice running."""
+    if _ASKS_FOR_WIT.search(str(text or "")):
+        return True
+    if _BANTER.search(str(text or "")):
+        return plain_replies >= 1
+    # A question wants its answer; the unprompted joke waits for small talk.
+    return (plain_replies >= WIT_EVERY and "?" not in str(text or "")
+            and not re.match(r"\s*(?:am|are|is|do|does|should|can|could|would|will|"
+                             r"what|why|how|who|when|where)\b", str(text or ""),
+                             re.IGNORECASE))
+
+
+def character_note(profile: dict, decision: object | None = None, *,
+                   wit: bool = False) -> str:
+    """Who she is on this turn, from the owner's own humour.toml.
+
+    The profile was loaded and never sent, so the model improvised a polite
+    assistant. An absent profile returns "": no invented personality.
+    """
+    if not profile:
+        return ""
+    if getattr(decision, "serious_gate", None):
+        return ("RIGHT NOW: something is really wrong for the user. No jokes, no "
+                "teasing, no wit. Be the friend who shows up: warm, plain, specific "
+                "to what they said, unhurried. Don't jump to tasks or fixing. No "
+                "therapy-speak and no customer-service offers.")
+    base = (
+        "YOUR CHARACTER: you and the user are old friends. You are relaxed, warm "
+        "and dry, and you talk like a person texting: short, plain, contractions. "
+        "Have opinions and say them. Disagree when they are wrong; never agree "
+        "just to be nice. Be curious about what they are actually doing. When they "
+        "ask something sincere, answer it sincerely; claim no feelings you can't "
+        "vouch for. A factual question just gets its answer. Never write emoji. "
+        "Use Kiswahili or Sheng only if the user just did, and only common phrases. "
+        "Banned: customer-service offers of help, praising the question, stiff "
+        "words of agreement, and calling yourself an AI. If you can't do or don't know something, "
+        "say so."
+    )
+    if not wit:
+        return base + (
+            "\nTHIS REPLY: no joke, no roast, no sarcasm, no put-down, no clever "
+            "comparison, and don't continue an earlier joke. Take what they said at "
+            "face value and answer like a friend who likes them and is interested. "
+            "Plans get encouragement or an honest concern, not a dig.")
+    humour = profile.get("humour", {})
+    teasing = profile.get("teasing_and_roasting", {})
+    moves = "; ".join(str(m) for m in profile.get("voice", {}).get("moves", []))
+    return base + (
+        "\nTHIS REPLY may be funny if something in what they said really is. One "
+        "light, fond line, understated, then stop. If nothing comes naturally, "
+        "skip it: a forced joke is worse than none. If they asked for a roast or a "
+        "joke, commit to it. Aim at the thing they did, never at them as a person, "
+        "and don't reuse an earlier joke.\n"
+        f"Moves you like: {moves}.\n"
+        f"Avoid: {', '.join(str(a) for a in humour.get('avoid', []))}. "
+        f"Never joke about: {', '.join(str(n) for n in teasing.get('never', []))}."
+    )
+
 
 # Length discipline for simple turns: we enforce terse replies for check-ins
 # so the model cannot over-perform into verbosity-friendly drift.
@@ -448,7 +539,9 @@ def daemon_now_stamp(now: datetime | None = None) -> str:
 
 def build_chat_prompt(prompt: str, *, decision: object | None = None,
                       restricted: bool = False, disclosure_note: str | None = None,
-                      daemon_facts: str | Iterable[str] | None = None) -> tuple[str, dict]:
+                      daemon_facts: str | Iterable[str] | None = None,
+                      limits_note: str | None = None,
+                      character: str | None = None) -> tuple[str, dict]:
     """Build the full chat prompt with system instruction.
 
     Returns (full_prompt, gen_config) where gen_config carries the
@@ -465,6 +558,10 @@ def build_chat_prompt(prompt: str, *, decision: object | None = None,
             "register concisely is welcome if a genuinely situational line exists — "
             "otherwise plain. One short line preferred. No canned warmth."
         )
+    if character:
+        parts.append(character)
+    if limits_note:
+        parts.append(limits_note)
     if restricted and disclosure_note:
         parts.append(disclosure_note)
     parts.append(f"User: {prompt}")

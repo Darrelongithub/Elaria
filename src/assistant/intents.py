@@ -149,7 +149,10 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     # the honest answer is a local, provable one instead of a model brag
     # (build order 1). Anchored like every other pattern, so a negation or a
     # quoted report ("he said what can you do") never routes.
-    ("capability", re.compile(r"^\s*(?:what can you do|what are your (?:capabilities|skills)|"
+    ("capability", re.compile(r"^\s*(?:(?:so\s+)?what (?:else )?can you (?:actually |really )?do(?: for me)?"
+                              r"|what can you help (?:me )?with|"
+                              r"what are you capable of|"
+                              r"what are your (?:capabilities|skills|abilities)|"
                               r"what are you able to do|what'?s possible for you|"
                               r"what do you do)\s*[?.!]*\s*$", re.IGNORECASE)),
     ("confirm", re.compile(r"^\s*(?:confirm(?:\s+(?:rn|right now|now))?|"
@@ -185,6 +188,37 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("confirm", re.compile(r"^\s*(?:thibitisha(?:\s+sasa)?|unaweza kuthibitisha)\s*[?.!]*\s*$",
                            re.IGNORECASE)),
 ]
+
+
+# BUG-A9: "Remember that time we went to Mombasa?" asks; it does not state. A
+# question must never become a permanent fact, so it goes up the ladder where
+# recall answers it.
+_CONSENT_TAG = re.compile(
+    r"\s*,?\s*\b(?:ok|okay|please|alright|yeah|will you|can you|could you|would you|sawa)"
+    r"\s*\?+\s*$", re.IGNORECASE)
+_RECALL = re.compile(
+    r"^\s*(?:remember|kumbuka)\s+(?:"
+    r"(?:that|the|those|this)\s+(?:one\s+)?(?:time|day|night|trip|times|days)\s+"
+    r"(?:when|that|we|i|you|he|she|they|in|at|with)\b"
+    r"|when\s+(?!to\b)|(?:what|who|how|why|where)\s+(?!to\b)[^:]*$"
+    r"|(?:ile|yale|wakati|siku\s+ile)\b|(?:tuli|nili|uli)\w+)", re.IGNORECASE)
+_FORGET_IT = re.compile(
+    r"^\s*(?:forget|sahau)\s+(?:about\s+|kuhusu\s+)?"
+    r"(?:it|that|this|them|me|you|him|her|everything|all|hiyo|hilo)?\s*[.!?]*\s*$",
+    re.IGNORECASE)
+
+
+def _memory_statement(kind: str, text: str) -> str | None:
+    """The text to match a memory write against, or None if it is not one."""
+    if kind == "remember":
+        stated = _CONSENT_TAG.sub("", text)
+        if stated.rstrip().endswith("?") or _RECALL.match(stated):
+            return None
+        return stated
+    # "Forget it" is an idiom. As a topic it is LIKE '%it%': nearly every fact.
+    if _FORGET_IT.match(text) or text.rstrip().endswith("?"):
+        return None
+    return text
 
 
 def normalise_source(source: str) -> tuple[str, bool]:
@@ -229,7 +263,10 @@ def route(text: str, *, source: str = "owner-typed") -> Intent | None:
                     raw=text,
                 )
                 break
-        match = pattern.match(stripped)
+        candidate: str | None = stripped
+        if kind in ("remember", "forget"):
+            candidate = _memory_statement(kind, stripped)
+        match = pattern.match(candidate) if candidate else None
         if match:
             argument = ""
             if match.groups():
@@ -399,6 +436,15 @@ CAPABILITIES: tuple[Capability, ...] = (
                "assistant.showoff:ShowoffService.demo_write", mutating=True),
     Capability("ladder", "report which binds and sensors are actually live",
                "assistant.ladder:main"),
+    Capability("reach", "fetch one public web page you name (`assist reach`)",
+               "assistant.reach.service:ReachService.fetch",
+               needs="[reach] enabled = true"),
+    Capability("phone", "show phone texts and draft replies that wait for your "
+               "approval (`assist phone`)",
+               "assistant.phone_service:PhoneService.approve_draft", mutating=True,
+               needs="the phone link connected"),
+    Capability("errand", "read through files you point me at and report back — read-only",
+               "assistant.errand:ErrandRunner.start"),
     Capability("point", "point at a visible control on your screen without clicking it",
                "assistant.nus_pointer:Pointer.point_instruction",
                needs="[nus_pointer] enabled = true"),
@@ -410,7 +456,7 @@ NO_PATH_CLAIMS: tuple[tuple[str, str, str], ...] = (
     ("send messages",
      (r"\b(?:send|sending|fire off|reply to|text|email|message|dm|whatsapp)\b.{0,40}"
       r"\b(?:messages?|sms|texts?|emails?|dms?|whatsapps?|people|him|her|them|contact)\b"),
-     "no outbound messaging path is wired into me"),
+     "chat has no outbound path; phone SMS replies need `assist phone` and your approval"),
     ("hand over files",
      (r"\b(?:send|share|email|upload|post|give|forward)\b.{0,40}"
       r"\b(?:files?|documents?|photos?|attachments?|folders?)\b"),
@@ -420,26 +466,68 @@ NO_PATH_CLAIMS: tuple[tuple[str, str, str], ...] = (
       r"\b(?:lights?|devices?|home|thermostat|appliances?|doors?|tv)\b"),
      "there is no device-control path in this build"),
     ("buy or pay",
-     r"\b(?:buy|purchase|order|pay|transfer|checkout)\b",
+     (r"\b(?:buy|purchase|transfer|checkout)\b|\bpay\b(?!\s+(?:close\s+)?attention)"
+      r"|\border\s+(?:you|me|us|it|them|an?|some|food|pizza|groceries|things?|stuff|online)\b"),
      "there is no payment path, and none is planned before the draft tier"),
     ("run commands",
      r"\b(?:run|execute|eval)\b.{0,30}\b(?:commands?|scripts?|shells?|code)\b",
      "no interpreter is allowlisted — that rule is permanent"),
+    ("set reminders",
+     (r"\b(?:set|create|schedule|remind)\b.{0,30}"
+      r"\b(?:reminders?|alarms?|timers?|you\s+(?:to|at|when|about))\b"),
+     "nothing in me keeps a clock for you"),
+    ("manage a calendar",
+     (r"\b(?:manage|check|see|update|add|book|schedule)\b.{0,30}"
+      r"\b(?:calendar|schedule|appointments?|agenda)\b"),
+     "no calendar is connected"),
+    ("open apps or change the volume",
+     (r"\b(?:open|launch|play|change|adjust|control|turn)\b.{0,30}"
+      r"\b(?:apps?|applications?|music|volume|brightness|browser)\b"),
+     "no code here touches your apps or sound"),
+    ("see live information",
+     (r"\b(?:check|give|get|look up|see|tell you (?:the|today's))\b.{0,30}"
+      r"\b(?:weather|forecast|news|stock prices?|live scores?|traffic)\b"),
+     "a chat reply has no live source"),
     ("browse the web",
      r"\b(?:browse|search|scrape|open)\b.{0,30}\b(?:the web|the internet|websites?|urls?|links?)\b",
-     "no network egress is wired into the planning path yet (Wave 2)"),
+     "a chat reply reads no pages — `assist reach` fetches one public page you name"),
     ("make calls",
-     r"\b(?:call|phone|dial)\b.{0,30}\b(?:people|him|her|them|numbers?)\b",
+     r"(?<!\bi )\b(?:call|phone|dial)\b.{0,30}\b(?:people|him|her|them|numbers?)\b",
      "there is no dialler path"),
 )
 
 _ABILITY = re.compile(
     r"\b(i|i'm|i am|i've|i can|i could|i'll|i will|able to|my job is|i handle|i manage)\b",
     re.IGNORECASE)
+_MODAL = re.compile(r"\b(?:can|could|will|able to|i'?ll|i)\b", re.IGNORECASE)
+_CLAUSE = re.compile(r"[,;:—–]|\bbut\b|\bthough\b|\bhowever\b", re.IGNORECASE)
 _NEGATED = re.compile(
     r"\b(can'?t|cannot|won'?t|will not|don'?t|do not|never|not|no|unable|nothing|none)\b",
     re.IGNORECASE)
 _SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _claimed_areas(sentence: str) -> list[str]:
+    """No-path areas this sentence claims, judged clause by clause (BUG-A9).
+
+    "I can't cook, but I can buy things" denies the first half only. A clause
+    with no verb of its own ("…, send emails, or call people") carries on the
+    claim or the denial before it.
+    """
+    areas: list[str] = []
+    able = denied = False
+    for clause in _CLAUSE.split(sentence):
+        if not clause.strip():
+            continue
+        if _ABILITY.search(clause):
+            able = True
+        if _MODAL.search(clause) or _NEGATED.search(clause):
+            denied = bool(_NEGATED.search(clause))
+        if not able or denied:
+            continue
+        areas += [area for area, pattern, _why in NO_PATH_CLAIMS
+                  if re.search(pattern, clause, re.IGNORECASE)]
+    return list(dict.fromkeys(areas))
 
 
 def resolve_symbol(path: str):
@@ -510,6 +598,39 @@ def answer_capability_question(report: dict | None = None, *,
     return "\n".join(lines)
 
 
+#: The same ledger said the way a person would say it out loud.
+_SPOKEN = (
+    (("where", "search"), "find and search your files and notes"),
+    (("remember", "forget"), "remember or forget facts you tell me"),
+    (("errand",), "read through files and report back"),
+    (("organise",), "draft a sorting plan for a folder for you to review"),
+    (("point",), "point at a button on your screen"),
+    (("meeting",), "record a meeting with the meeting command"),
+    (("status", "cost"), "tell you the time, my status and what I've spent"),
+)
+
+
+def spoken_capability_answer(report: dict | None = None, *,
+                             probes: dict | None = None, desk: bool = False) -> str:
+    """"What can you do?" in chat: short enough to say, still only proven claims."""
+    report = report or capability_report(probes=probes)
+    have = {entry["id"] for entry in report["available"]}
+    can = [text for ids, text in _SPOKEN if have.issuperset(ids)]
+    if desk:
+        can[:1] = ["find and open your files, projects and apps",
+                   "set reminders, alarms and timers",
+                   "change the volume and brightness, and play or pause music"]
+        return ("I can " + ", ".join(can[:-1]) + ", and " + can[-1]
+                + ". And talk things through.\nI can't yet see a calendar, send messages, "
+                "make calls, control other devices, pay for things, or check live info "
+                "like the weather.")
+    return ("I can " + ", ".join(can[:-1]) + (", and " if len(can) > 1 else "")
+            + "".join(can[-1:]) + ". And talk things through.\n"
+            "I can't yet set reminders or alarms, see a calendar, send messages, make "
+            "calls, open apps, change the volume, control devices, pay for things, or "
+            "check live info like the weather.")
+
+
 def honest_claims(text: str, *, report: dict | None = None) -> dict:
     """Strip any claim of an ability this build has no path for.
 
@@ -522,15 +643,10 @@ def honest_claims(text: str, *, report: dict | None = None) -> dict:
     removed: list[str] = []
     kept: list[str] = []
     for sentence in [s for s in _SENTENCE.split(str(text or "")) if s.strip()]:
-        if not _ABILITY.search(sentence) or _NEGATED.search(sentence):
+        hits = _claimed_areas(sentence)
+        if not hits:
             kept.append(sentence.strip())
-            continue
-        hit = next((area for area, pattern, _why in NO_PATH_CLAIMS
-                    if re.search(pattern, sentence, re.IGNORECASE)), None)
-        if hit is None:
-            kept.append(sentence.strip())
-        elif hit not in removed:
-            removed.append(hit)
+        removed.extend(area for area in hits if area not in removed)
     body = " ".join(kept).strip()
     denials = [f"I can't {entry['area']} — {entry['why']}."
                for entry in report["no_path"] if entry["area"] in removed]

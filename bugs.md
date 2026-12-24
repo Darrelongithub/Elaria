@@ -23,33 +23,33 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 |---|---|---|---|
 | BUG-A3 | `provider_router.py`, `daemon.py` | Router instances overwrite each other's quota state; `material()` skips 429 cooldowns; `personality()` leaks reservations; `assist cost` wrong at cap exhaustion | OPEN |
 | BUG-A4 | `config.py`, `cost.py`, `provider_router.py` | TOML `inf`/`nan` crashes validation and grants unlimited provider quota (`rpd=inf`) | OPEN |
-| BUG-A5 | `memory.py` | `recall()` suppresses unrelated inferred facts sharing one query word; `forget()` leaves namespace rows active | OPEN |
+| BUG-A5 | `memory.py` | `recall()` suppresses unrelated inferred facts sharing one query word; `forget()` leaves namespace rows active | FIXED 2026-12-24 for `recall()`; the namespace half of `forget()` stays OPEN but nothing in the daemon creates a namespace |
 | BUG-A6 | `errand.py` | Structured/batch reads bypass `max_read_bytes`; `content.analyze` bypasses ProviderRouter + deadline; no in-flight step timeout | OPEN |
 | BUG-A7 | `errand.py` | Pause/resume/cancel + restart lifecycle strands errands; failed errands can still promote facts | OPEN |
 | BUG-A8 | `gemini_client.py`, `config.py` | SDK batch transcription/`generate_voice()` bypass daily cap (mock-masked); verification/runtime files created world-readable (I5) | OPEN |
-| BUG-A9 | `intents.py` | `honest_claims()` passes false claims containing "no/can't"; "Remember …?" questions misrouted to permanent writes | OPEN |
+| BUG-A9 | `intents.py` | `honest_claims()` passes false claims containing "no/can't"; "Remember …?" questions misrouted to permanent writes | **FIXED** (`test_d_honesty_and_privacy.py`) |
 | BUG-B4 | `hands/runner.py` | Post-click verification passes on stale frames; loop detection misses period ≥4 loops | FIX-IN-FLIGHT (with FIX-B2) |
-| BUG-B5 | `_observation_linux.py`, `observation.py`, `hands/runner.py` | Sensitive-target refusal evaded by renamed labels ("CVC", "Verification code"…); prompt/click budget burned before sensitivity check | OPEN |
-| BUG-B6 | `nus_pointer.py`, `hands/runner.py`, `daemon.py` | AT-SPI labels never injection-screened, echo into prompts/history; sensitive overlap falls to VLM with wiped pixels | OPEN |
+| BUG-B5 | `_observation_linux.py`, `observation.py`, `hands/runner.py` | Sensitive-target refusal evaded by renamed labels ("CVC", "Verification code"…); prompt/click budget burned before sensitivity check | PARTIAL — labels fixed (`test_d_honesty_and_privacy.py`); `hands/runner.py` budget order still OPEN |
+| BUG-B6 | `nus_pointer.py`, `hands/runner.py`, `daemon.py` | AT-SPI labels never injection-screened, echo into prompts/history; sensitive overlap falls to VLM with wiped pixels | PARTIAL — `nus_pointer.py` names screened (`test_d_honesty_and_privacy.py`); `hands/runner.py` and the wiped-pixel VLM fallback still OPEN |
 | BUG-B7 | `hands/headless/*` | Consent journals AFTER acting (I6); danger verbs dropped unlogged; watcher skipped without daemon_pid; `~` unexpanded in runtime_dir | OPEN |
-| BUG-B8 | `daemon.py`, `wake_guard.py` | Half-duplex/show-off/class-mode drops strand WakeGuard in ATTENDING (hotword deadlocked); 80 KB room audio retained unzeroed | OPEN |
-| BUG-B9 | `disclosure.py`, `daemon.py` | `detect_company_command()` fails open on conditional/negated sentences; `leak_in()` misses 3-digit CVV/seed phrases; `nus.point` bypasses showoff+disclosure | OPEN |
-| BUG-B10 | `voicetest.py`, `voiceprint.py`, `wake_guard.py` | Voice test FAILS OPEN when speaker score is None; external scorer bypasses missing enrollment; `.onnx` loaders lack SHA pins (I2), swallow corrupt models | OPEN |
+| BUG-B8 | `daemon.py`, `wake_guard.py` | Half-duplex/show-off/class-mode drops strand WakeGuard in ATTENDING (hotword deadlocked); 80 KB room audio retained unzeroed | **FIXED** 2026-12-24 — a dropped or refused wake request closes the guard and zeroes its audio (`test_z_wake_answer.py`) |
+| BUG-B9 | `disclosure.py`, `daemon.py` | `detect_company_command()` fails open on conditional/negated sentences; `leak_in()` misses 3-digit CVV/seed phrases; `nus.point` bypasses showoff+disclosure | **FIXED** (`test_d_honesty_and_privacy.py`) |
+| BUG-B10 | `voicetest.py`, `voiceprint.py`, `wake_guard.py` | Voice test FAILS OPEN when speaker score is None; external scorer bypasses missing enrollment; `.onnx` loaders lack SHA pins (I2), swallow corrupt models | PARTIAL 2026-12-24 — an unscored voice no longer passes the voice test, and a voiceprint from another speaker model is refused; the keyword `.onnx` files still have no SHA pins and an external `{"score"}` command needs no enrolment |
 | BUG-C1 | `reach/egress.py` | robots.txt 3xx treated as "no rules" → fetch proceeds against a redirected `Disallow:` (fail-open) | FIXED in [REACH-WIRE](reports/RPT-REACH-WIRE.md) (fixture-tested) |
 | BUG-C2 | `alive_sync.py`, `alive/envelope.py` | Signed envelopes deduped by filename, not envelope ID — rename-copy replays an instruction into `awaiting_approval` | OPEN |
 | BUG-C3 | `alive/webhook.py`, `heartbeat.py` | Monthly WhatsApp service-message cap counts only stranger turns; owner acks uncounted (runbook invariant unenforced) | OPEN |
-| BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | OPEN |
+| BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | FIXED 2026-12-24 — trim and purge both reconfirm the remote by hash first |
 
 ## P2 — edge-case wrong
 
 | ID | Where | Failure | Status |
 |---|---|---|---|
 | BUG-A10 | `config.py` vs `nus_pointer.py` | `[nus_pointer] ttl_ms` read but absent from DEFAULTS/example → `validate_config()` fails | OPEN |
-| BUG-A11 | `planner_llm.py` | Greedy `\[.*\]` regex discards valid JSON batches with trailing `]` text | OPEN |
+| BUG-A11 | `planner_llm.py` | Greedy `\[.*\]` regex discards valid JSON batches with trailing `]` text | FIXED earlier (row was stale) |
 | BUG-A12 | `provider_router.py`, `cost.py` | Personality calls ledgered `is_user_turn=False`, `cost_usd=0.0`; provider rpm/tpm/tpd caps parsed, never enforced | OPEN |
 | BUG-B11 | `safety_journal.py`, `safety.py` | `JournalLog.verify()` overwrites duplicate action IDs; overwrite of dangling symlinks allowed | OPEN |
 | BUG-B12 | `hands/core.py`, test AST check | AST safety test misses `from subprocess import …`/subpackages; single-step mismatches double-counted to halt | OPEN |
-| BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | OPEN |
+| BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | FIXED earlier (row was stale) |
 | BUG-C6 | `alive/mirror.py`, `concierge.py` | Free/busy answers count past-due commitments (also leaks coarse past counts to strangers) | OPEN |
 
 ## SUSPECTS (static only — needs ruling or hardware repro; not asserted)
@@ -104,6 +104,18 @@ alive receipt bookkeeping gap · S-C5 backup purge target when
 | ID | Where | Failure | Status |
 |---|---|---|---|
 | BUG-HW9 | `gemini_client.py` (`generate_audio` Live transport) + `tts.py` (no fidelity check) | **Her spoken words are not her written words** (owner hardware proof, 2026-11-27). Stored reply: "Darrel. Unless you changed it in the last five minutes." The played + cached audio (`voice-cache/speech-09d253dee254acee2f4a.wav`, owner-confirmed on replay) says instead: "I definitely haven't changed it, Darrel. Good to know — how are you doing today?" Root cause: speech synthesis opens a Gemini Live session (`response_modalities=["AUDIO"]`, voice Flare) and sends the reply text as a conversational user turn (`send_client_content(turns={"role":"user", parts:[{"text": text}]})`). A Live conversational model ANSWERS a user turn; it does not read it aloud. So every online spoken reply is an unrecorded second improvisation by a different model than the one that wrote (and the store kept) the reply — explaining the owner's "she speaks nonsense" while transcripts and stored replies are sane. The transport even requests `output_audio_transcription` but nothing compares it against the source text before the audio is played/cached. Fix requirements: audio that reaches the speaker must be verifiably the stored reply — capture the render's own output transcription, compare against the source (normalised), and on mismatch refuse playback with the F33 labelled-text outcome + `speech.mismatch` journal (never play an unverified improvisation; streaming-to-ear before verification must not bypass the gate). A dedicated verbatim TTS route or a system-instructed read-exactly Live prompt may be part of the fix, but the acceptance gate is the transcription match, not the prompt's good intentions. | OPEN → FIX-HW9 |
+
+## Found and fixed 2026-12-24 (owner laptop)
+
+| ID | Where | Failure | Status |
+|---|---|---|---|
+| BUG-V1 | `tts.py`, `listener.py` | Gemini sent no transcript for 5 of 8 good renders, so the fidelity gate muted them | FIXED — a local listener checks the audio itself; one retake; unverified audio is still never played |
+| BUG-V2 | `gemini_client.py` | One stalled Live session cost the full 30 s | FIXED — each wait is bounded, one fresh try; long replies render as two halves at once |
+| BUG-V3 | `transcribe.py`, `capture.py` | The microphone was read only after the Live connection opened: the first seconds were lost, short commands entirely | FIXED — `EarlyFrames`; checked with recorded speech, a person at the microphone is still to do |
+| BUG-V4 | `transcribe.py` (`SilenceLadder`) | Fixed 0.01 gate sits below a noisy room (0.013), so silence was never detected | FIXED — the gate follows the room |
+| BUG-V5 | `hotword.py` | "Ellaria", "Hilaria", "Elijah" were not her, so clock questions went to the model and came back wrong | FIXED |
+| BUG-V6 | `initiative.py` | Urgent knocks used `notify-send -u urgent`, which it rejects: none ever appeared | FIXED — `critical` |
+| BUG-V7 | `daemon.py` (`_ask`) | With no discovery roots a read errand reported "completed" having read nothing | FIXED when `[desk]` is on; `assist errand start` without roots still does it |
 
 ## Hunt scoreboard
 

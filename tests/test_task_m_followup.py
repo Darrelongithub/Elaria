@@ -248,7 +248,7 @@ def test_f28_a_refused_late_claim_journals_the_suppression(config):
 def test_binds_are_emitted_in_lua_by_default():
     snippet = emit_binds()
     assert snippet == emit_binds(LUA)
-    assert 'hl.bind("Escape", hl.dsp.exec_cmd("assist ptt cancel"))' in snippet
+    assert 'hl.bind("SUPER + Escape", hl.dsp.exec_cmd("assist ptt cancel"))' in snippet
     assert 'hl.bind("SUPER + grave", hl.dsp.exec_cmd("assist ptt start"))' in snippet
     assert "release = true" in snippet and "ignore_mods = true" in snippet
     assert "bindri" not in snippet and "bind =" not in snippet, (
@@ -258,7 +258,7 @@ def test_binds_are_emitted_in_lua_by_default():
 def test_legacy_syntax_is_emitted_only_for_a_detected_old_hyprland():
     legacy = emit_binds(LEGACY)
     assert "bindri = SUPER, grave, exec, assist ptt stop --stop-source bind" in legacy
-    assert "bind = , Escape, exec, assist ptt cancel" in legacy
+    assert "bind = SUPER, Escape, exec, assist ptt cancel" in legacy
     assert "hl.bind" not in legacy
 
 
@@ -301,7 +301,7 @@ def test_doctor_reports_the_emitted_snippet_for_the_detected_syntax(monkeypatch)
     monkeypatch.setattr("assistant.hypr_binds.shutil.which", lambda _b: "/usr/bin/hyprctl")
     info = hyprland_info(runner=runner)
     assert "lua" in info["syntax"]
-    assert 'hl.bind("Escape"' in info["emit"]
+    assert 'hl.bind("SUPER + Escape"' in info["emit"]
     assert "bind =" not in info["emit"]
 
 
@@ -321,7 +321,7 @@ def test_docs_teach_lua_first_and_carry_the_cancel_bind():
     getting_started = (REPO / "GETTING-STARTED.md").read_text()
     step6 = getting_started.split("## Step 6", 1)[1].split("## Step 7", 1)[0]
     assert "assist ptt cancel" in step6, "Step 6 must carry the Escape cancel bind"
-    assert 'hl.bind("Escape"' in step6
+    assert 'hl.bind("SUPER + Escape"' in step6
     assert "0.57" in step6 and "Lua" in step6
     ui_readme = (REPO / "ui/README.md").read_text()
     assert "elaria-binds.lua" in ui_readme

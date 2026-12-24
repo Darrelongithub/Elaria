@@ -326,6 +326,7 @@ retention_days = 30
 # grants command authority: the voiceprint verdict or a human accept does.
 [hotword]
 phrase = "Elaria"
+autostart = false                   # true = listen for her name from login
 sample_rate = 16000                 # wake capture sample rate
 unit_path = ""                      # installed unit path (crash-safety report); "" = standard
 ring_window_s = 2.0                 # pre-wake ring, RAM only (hard cap 2.0s)
@@ -342,6 +343,8 @@ keyword_threshold = 0.5
 keyword_window_s = 1.0              # trailing audio scored per frame (<= ring)
 # ECAPA backend (hardware-side): command `cmd <clip.wav>` printing either
 # {"embedding": [...]} (cosine vs ecapa_reference) or {"score": 0..1}.
+# "onnx" uses the pinned model in models/; `assist hotword enroll` makes the
+# reference and suggests an ecapa_high that suits your voice.
 ecapa_cmd = ""
 ecapa_reference = ""                # owner enrollment embedding (JSON)
 ecapa_high = 0.75                   # >= this + verified = ATTENDING
@@ -565,6 +568,12 @@ surface_path = "~/Elaria/ui/quickshell/nus"
 reduced_motion = false
 # Marker lifetime in milliseconds (1,000–30,000).
 ttl_ms = 12000
+
+[desk]
+# Plain-code actions on this laptop: find and open files, projects and apps,
+# volume, brightness, media, screenshots, reminders and playbooks. No model is
+# involved and file names never leave the machine. Off by default.
+enabled = false
 
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
