@@ -60,6 +60,13 @@ def test_a_request_in_the_same_breath_keeps_its_first_words():
     assert max(array.array("h", caller.request[-3200:])) < 3000
 
 
+def test_people_talking_further_off_do_not_keep_her_listening():
+    others = seconds(tone(600), 12)
+    _, events = play(CALL + seconds(TALK, 2) + others)
+    assert [e for e, _ in events][:2] == ["called", "asked"]
+    assert events[1][1] == pytest.approx(2.6 + 2 + 1.6, abs=0.3)
+
+
 def test_silence_after_her_name_ends_quietly_and_she_can_be_called_again():
     caller, events = play(CALL + seconds(HUM, 10) + CALL)
     assert [e for e, _ in events] == ["called", "nothing", "called"]

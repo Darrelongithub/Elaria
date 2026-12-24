@@ -33,7 +33,10 @@ class CallListener:
     #: The end of her name, and her own tone, are not the request.
     TONE_S = 0.5
     #: How long to wait for the first word; the pause that ends a request; the most.
-    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 45.0
+    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 30.0
+    #: People further off, or a television, are this much quieter than whoever
+    #: is at the laptop. Without it a room with company never falls silent.
+    FURTHER_OFF = 0.3
     #: Less voice than this is a cough.
     WORD_S = 0.3
     #: Too little to know a voice by, so her name is counted in.
@@ -54,9 +57,18 @@ class CallListener:
         self._elapsed = self._said = self._silent = 0.0
         self._first = self._last = None
         self._straight_on = False
+        self._levels: deque[float] = deque(maxlen=round(10 / FRAME_S))
 
     def _speaking(self, frame: bytes) -> bool:
-        return frame_rms(self.cleaner.feed(frame)) >= self.VOICE_RMS
+        level = frame_rms(self.cleaner.feed(frame))
+        if not self.listening:
+            return level >= self.VOICE_RMS
+        if level >= self.VOICE_RMS:
+            self._levels.append(level)
+        # The speaker is the loud part of what was heard since her name.
+        ranked = sorted(self._levels)
+        near = ranked[int(len(ranked) * 0.9)] if len(ranked) >= 10 else 0.0
+        return level >= max(self.VOICE_RMS, near * self.FURTHER_OFF)
 
     def feed(self, frame: bytes) -> str | None:
         voice = self._speaking(frame)
@@ -80,6 +92,7 @@ class CallListener:
         self._first = self._last = None
         self._straight_on = False
         self._heard = bytearray()
+        self._levels.clear()
         return "called"
 
     def _listen(self, frame: bytes, voice: bool) -> str | None:
