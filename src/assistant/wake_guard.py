@@ -57,8 +57,10 @@ import json
 import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from .capture import frame_rms
 from .config import DEFAULTS
@@ -246,6 +248,8 @@ class OpenWakeWordModel:
     #: Frames between looks. One look costs about 24 ms and a frame lasts 30,
     #: so looking at every frame falls behind the microphone.
     EVERY_FRAMES = 4
+    #: Not looking at a room where nothing stands out from its own background.
+    SKIPS_A_QUIET_ROOM = True
     MEL_WINDOW = 76
     MEL_STEP = 8
     DEFAULT_HEAD_FRAMES = 16
@@ -792,6 +796,9 @@ class WakeGuard:
     buffers, one metadata record, back to idle.
     """
 
+    #: Louder than the background by this much and it might be somebody speaking.
+    STANDS_OUT: ClassVar[float] = 1.25
+
     settings: dict = field(default_factory=dict)
     store: object = None
     initiative: object = None
@@ -815,6 +822,7 @@ class WakeGuard:
         # BH-K23: the keyword model scores a trailing WINDOW of the ring,
         # not the single 30 ms frame just received (no spotter can hear a
         # phrase in one frame). Capped by the ring residence (<= 2.0 s).
+        self._levels: deque = deque(maxlen=333)     # ten seconds of loudness, no audio
         self.keyword_window_bytes = bytes_for(min(
             2.0, max(0.05, float(s.get("keyword_window_s", 1.0)))))
         self.pending = PendingWindow(float(s.get("pending_window_s", 2.5)))
@@ -1019,12 +1027,16 @@ class WakeGuard:
         # score the trailing window so hit timing is not shifted past the
         # phrase. The frame is already in the ring; `speech_rms` (0.01) keeps
         # its role in `speech_seconds()` and `SilenceLadder`.
-        if frame_rms(frame) <= 0.0:
+        level = frame_rms(frame)
+        self._levels.append(level)
+        if level <= 0.0:
             return None
         self._since_look += 1
         if self._since_look < getattr(self.keyword_model, "EVERY_FRAMES", 1):
             return None
         self._since_look = 0
+        if getattr(self.keyword_model, "SKIPS_A_QUIET_ROOM", False) and self._quiet_room():
+            return None
         window = self.ring.snapshot()[-self.keyword_window_bytes:] or frame
         try:
             score = float(self.keyword_model.score_window(window))
@@ -1042,6 +1054,19 @@ class WakeGuard:
         if self.window_due():
             return self.verify()
         return None
+
+    def _quiet_room(self) -> bool:
+        """Has the last window been nothing but this room's steady background?
+
+        Against the quietest tenth of the last ten seconds, not a fixed level:
+        this laptop's owner can be quieter than another room's fan.
+        """
+        window = max(1, self.keyword_window_bytes // bytes_for(0.03))
+        if len(self._levels) < window * 2:
+            return False
+        levels = list(self._levels)
+        floor = sorted(levels)[len(levels) // 10]
+        return max(levels[-window:]) < floor * self.STANDS_OUT
 
     # -- state machine -----------------------------------------------------
     def trigger(self, *, keyword_score: float,

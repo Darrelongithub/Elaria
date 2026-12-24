@@ -272,3 +272,28 @@ def test_the_transcriber_is_opened_early_only_for_her_name(config, monkeypatch):
     assert words == ("Open it.", None) and opened == early and len(early) == 1
     assert early[0].sent and early[0].closed
     d.store.close()
+
+
+def test_an_empty_room_is_not_examined_but_a_quiet_voice_is():
+    from assistant.wake_guard import WakeGuard
+
+    class Spotter:
+        name, SKIPS_A_QUIET_ROOM = "spotter", True
+        looks = 0
+
+        def score_window(self, pcm):
+            self.looks += 1
+            return 0.0
+
+    spotter = Spotter()
+    guard = WakeGuard(settings={})
+    guard.keyword_model, guard.armed = spotter, True
+    room, voice = speech_frame(100), speech_frame(160)      # a fan; barely above it
+    for _ in range(200):
+        guard.feed(room)
+    before = spotter.looks
+    for _ in range(100):
+        guard.feed(room)
+    assert spotter.looks == before
+    guard.feed(voice)
+    assert spotter.looks == before + 1
