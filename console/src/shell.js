@@ -181,14 +181,31 @@
   let liveTR = null, liveAU = null, liveMEM = null;   // real data, once the wire feeds it
   const hist = []; let hi = 0;
 
+  /* The engine draws as fast as the screen refreshes, which cost half a core all day. It asks for
+     each frame by a function named `frame`; only those are paced. Its motion is by elapsed time. */
+  function calmFrames() {
+    const ask = window.requestAnimationFrame.bind(window), drop = window.cancelAnimationFrame.bind(window);
+    let timer = 0, raf = 0, last = 0;
+    window.requestAnimationFrame = (cb) => {
+      if (cb.name !== 'frame') return ask(cb);
+      const moving = state === 'speaking' || state === 'listening' || state === 'thinking';
+      const gap = moving ? 33 : document.hasFocus() ? 42 : 50;
+      timer = setTimeout(() => { raf = ask((now) => { last = performance.now(); cb(now); }); },
+        Math.max(0, gap - 8 - (performance.now() - last)));
+      return -1;
+    };
+    window.cancelAnimationFrame = (id) => { if (id !== -1) return drop(id); clearTimeout(timer); drop(raf); };
+  }
+
   /* visualizer bridge */
   function bootVisualizer() {
     if (!window.THREE) return Promise.reject(new Error('[ERR] three.js is missing from this file.'));
     if (!window.Elaria) return Promise.reject(new Error('[ERR] the visualizer engine is missing from this file.'));
-    // The maker's embed snippet, verbatim: { fit: 1.8 } — his own number for a narrow side panel.
+    // fit 1.8 was the maker's number for a narrow panel; it cut her off top and bottom in ours.
+    calmFrames();
     // simulate: true is the maker's designed option for a synthetic signal; the console needs it
     // until the wire exists so she is honest ("simulated") instead of frozen. Nothing else.
-    try { return Promise.resolve(window.Elaria.create(el.stage, { simulate: true, fit: 1.8 })); }
+    try { return Promise.resolve(window.Elaria.create(el.stage, { simulate: true, fit: 2.25 })); }
     catch (err) { return Promise.reject(new Error((err && err.message) || 'WebGL unavailable')); }
   }
   function paintState(s) {
@@ -257,8 +274,8 @@
     let s = '', sim = false;
     if (l.role) {
       if (l.source === 'live') s = l.role === 'input' ? 'microphone' : 'audio';
-      else if (l.source === 'external') s = l.role === 'input' ? 'keystrokes' : 'text cadence';
-      else if (l.source === 'simulated') { s = 'simulated'; sim = true; }
+      else if (l.source === 'external') s = l.role === 'input' ? 'your typing' : 'her words';
+      else if (l.source === 'simulated') { s = 'ambient'; sim = true; }
     }
     if (s !== lastSrc) { el.rsrc.textContent = s; el.rsrc.classList.toggle('sim', sim); lastSrc = s; }
   }, 150);
@@ -460,6 +477,8 @@
       b.append(h('span', 'ix', String(i + 1).padStart(2, '0')), h('span', 'ti', s.name),
         h('span', 'ct', s.msgs.length + ' msg'));
       b.title = 'switch to ' + s.name;
+      const first = s.msgs.find((m) => m.r === 'me');
+      if (first) b.append(h('span', 'pv', first.t));
       if (s.id === data.active) b.setAttribute('aria-current', 'true');
       b.addEventListener('click', () => switchTo(i));
       el.sList.append(b);
@@ -538,7 +557,7 @@
   const nonempty = (rows) => Array.isArray(rows) && rows.length > 0 ? rows : null;
   const paneLive = (p) => nonempty(p === 'transcript' ? liveTR : p === 'audio' ? liveAU : liveMEM);
   const badgeFor = (p) => paneLive(p) ? ['sm', 'live']
-    : p === 'memory' ? ['cp', 'shell copy'] : demoOn ? ['sm', 'sample'] : ['st', 'pending'];
+    : p === 'memory' ? ['cp', 'built in'] : demoOn ? ['sm', 'sample'] : ['st', 'empty'];
   function syncBadges() {
     ['transcript', 'memory', 'audio'].forEach((p) => {
       const b = $('badge-' + p), [cls, txt] = badgeFor(p);
@@ -695,8 +714,8 @@
      and nothing on screen pretends otherwise. */
   function syncOrb() {
     const cap = captureStateText();
-    el.orbnote.textContent = (cap ? cap + ' · text output: ' : '') +
-        'synthesised text cadence, not measured audio · text-only, no speech';
+    el.orbnote.textContent = (cap ? cap + ' · ' : '') +
+        'the orb moves with her words, not with measured sound';
   }
 
   /* ---- chrome toggles ---- */
@@ -989,7 +1008,7 @@
   let abortType = null;
   function typeInto(body, text) {
     return new Promise((res) => {
-      let i = 0; const per = Math.max(1, Math.ceil(text.length / 260));
+      let i = 0; const per = Math.max(1, Math.ceil(text.length / (daemon ? 24 : 260)));
       const finish = () => {
         clearTimeout(typeT); typeT = 0; abortType = null;
         body.innerHTML = paintHer(text); if (!wireRequested) setLevels('output', 0); pin(); res();
@@ -1249,7 +1268,7 @@
     try {
       const t0 = performance.now();
       const rep = daemon ? await daemon.send(text, { session: s.name, history: s.msgs.slice(-20) }) : respond(text);
-      const left = 700 - (performance.now() - t0);   // hold "thinking" long enough to read as a state change
+      const left = (daemon ? 0 : 700) - (performance.now() - t0);   // hold "thinking" long enough to read as a state change
       if (left > 0) await sleep(left);
       if (rep && (rep.hands || rep.hands_error)) {
         if(rep.hands)renderHands(rep.hands,(performance.now()-t0)/1000);else handsError(rep.hands_error);

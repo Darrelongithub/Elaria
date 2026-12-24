@@ -190,12 +190,16 @@ class LocalListener:
                 segments, _info = model.transcribe(
                     io.BytesIO(buffer.getvalue()), language="en", beam_size=1,
                     without_timestamps=True, condition_on_previous_text=False,
-                    temperature=0.0, chunk_length=10 if len(pcm) < sample_rate * 18
-                    else None)
+                    temperature=0.0, chunk_length=self._window(len(pcm) / 2 / sample_rate))
                 return " ".join(str(s.text).strip() for s in segments).strip()
             except Exception as exc:
                 self._why = f"{type(exc).__name__}: {exc}"[:160]
                 return None
+
+    @staticmethod
+    def _window(seconds: float) -> int | None:
+        """How much audio to look at: Whisper's time goes on this, not on words."""
+        return next((size for size in (5, 10) if seconds < size - 1), None)
 
     @property
     def available(self) -> bool:

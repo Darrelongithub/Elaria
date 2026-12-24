@@ -346,6 +346,7 @@ class DictationService:
     # budget is measured from VOICE-END (the speculative start), not from
     # the gate, so the raise hides under the final wait on the healthy
     # path.
+    FALLBACK_HEAD_START_S = 1.2
     FALLBACK_TIMEOUT_S = 8.0
     CLEANUP_TIMEOUT_S = 3.0
     PERSIST_TIMEOUT_S = 6.0
@@ -632,6 +633,7 @@ class DictationService:
         # must be initialized at entry).
         wav_pre_closed = False
         speculative_fallback = None
+        fallback_needed = asyncio.Event()
         # F3c: the fallback chain's outcome class (landed/empty/timeout/
         # error) — read at the gate's starvation check; initialized at
         # entry (the final_wait_note lesson).
@@ -1104,15 +1106,23 @@ class DictationService:
                           detail=(f"at=voice-end; "
                                   f"budget_s={self.FALLBACK_TIMEOUT_S:g}; "
                                   f"file={Path(audio_path).name}"))
-                speculative_fallback = asyncio.create_task(
-                    asyncio.wait_for(
+                async def saved_file_leg(path=str(audio_path),
+                                         offline=offline_at_start or network_drop):
+                    # The live words nearly always land within a second. Once this
+                    # thread starts it can't be stopped, and it used to spend a
+                    # core and a batch call on every turn while she was trying to
+                    # answer. With no live route there is nothing to wait for.
+                    if not offline and not live_failed:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(fallback_needed.wait(),
+                                                   self.FALLBACK_HEAD_START_S)
+                    return await asyncio.wait_for(
                         asyncio.to_thread(
-                            _dictation_leg, self.config, self.client,
-                            str(audio_path),
-                            offline=offline_at_start or network_drop,
-                            local_backend=self.local_backend,
+                            _dictation_leg, self.config, self.client, path,
+                            offline=offline, local_backend=self.local_backend,
                             session_id=session_id),
-                        timeout=self.FALLBACK_TIMEOUT_S))
+                        timeout=self.FALLBACK_TIMEOUT_S)
+                speculative_fallback = asyncio.create_task(saved_file_leg())
 
             # PTT released / source exhausted: close the utterance. A Live
             # server may omit its final/turn_complete after activity_end, so
@@ -1565,8 +1575,9 @@ class DictationService:
             if audio_path is not None:
                 try:
                     if speculative_fallback is not None:
-                        # W6: the leg already started at voice-end — await
-                        # it (its own budget runs from there).
+                        # Prepared at voice-end; if it is still holding back
+                        # for the live words, it starts now, budget and all.
+                        fallback_needed.set()
                         fallback = await self._await_lifecycle(
                             "dictate.saved_wav_fallback",
                             speculative_fallback,
@@ -1610,7 +1621,7 @@ class DictationService:
                               session_id=session_id, verdict="timeout",
                               detail=(f"file-transcription leg exceeded "
                                       f"{self.FALLBACK_TIMEOUT_S:g}s "
-                                      "(budget runs from voice-end)"))
+                                      "(budget runs from its start)"))
                     await emit_lifecycle_event(
                         "dictate.fallback_error_emit",
                         {"event": "error",
@@ -1955,7 +1966,7 @@ class DictationService:
             purpose="housekeeping:transcribe_live", is_user_turn=0)
 
 
-async def live_transcript(config, pcm: bytes, *, transport=None,
+async def live_transcript(config, pcm: bytes, *, transport=None, connected: bool = False,
                           connect_s: float = 4.0, final_s: float = 4.0) -> str:
     """Words for a finished recording over the Live route, or "".
 
@@ -1979,7 +1990,8 @@ async def live_transcript(config, pcm: bytes, *, transport=None,
             over.set()
 
     async def send() -> None:
-        await live.connect()
+        if not connected:
+            await live.connect()
         await live.activity_start()
         for at in range(0, len(pcm), 3200):
             await live.send_audio(pcm[at:at + 3200])

@@ -263,6 +263,16 @@ def test_every_way_of_asking_is_read_back_then_sent_once(desk, ask, text):
     assert desk.whatsapp.sent == [("254712345678", text)]
 
 
+@pytest.mark.parametrize("ask", [
+    "Open whatsapp text 0712 345 678 how are you", "open whatsapp and text 0712345678 how are you",
+    "text 0712345678 how are you", "Open WhatsApp, send a message to 0712 345 678 saying how are you",
+    "whatsapp +254712345678: how are you"])
+def test_a_number_can_be_dialled_in_one_breath(desk, ask):
+    assert "+254712345678" in desk.handle(ask).text
+    desk.handle("yes")
+    assert desk.whatsapp.sent == [("254712345678", "how are you")]
+
+
 def test_no_means_no(desk):
     desk.whatsapp.remember("Mum", "0712 345 678")
     desk.handle("whatsapp mum: hi")

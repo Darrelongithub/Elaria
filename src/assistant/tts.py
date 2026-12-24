@@ -157,14 +157,15 @@ def speech_words(text: str) -> list[str]:
 
 
 def split_speech(text: str) -> list[str]:
-    """Two halves of a long reply, cut between sentences; else the text itself."""
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+", str(text or "").strip()) if s]
-    if len(text) < 70 or len(sentences) < 2:
+    """A long reply in up to four parts, cut between sentences; else the text itself."""
+    parts = [s for s in re.split(r"(?<=[.!?])\s+", str(text or "").strip()) if s]
+    if len(text) < 70 or len(parts) < 2:
         return [text]
-    lengths = [len(s) for s in sentences]
-    cut = min(range(1, len(sentences)),
-              key=lambda i: abs(sum(lengths[:i]) - sum(lengths[i:])))
-    return [" ".join(sentences[:cut]), " ".join(sentences[cut:])]
+    # Join the shortest neighbours until the parts are few and worth a call each.
+    while len(parts) > 2 and (len(parts) > 4 or min(map(len, parts)) < 25):
+        at = min(range(len(parts) - 1), key=lambda i: len(parts[i]) + len(parts[i + 1]))
+        parts[at:at + 2] = [f"{parts[at]} {parts[at + 1]}"]
+    return parts
 
 
 def transcription_verdict(source: str, audio: dict) -> tuple[bool, str]:
@@ -1042,18 +1043,21 @@ class SpeechService:
         return audio, ok, why
 
     def _render_parts(self, client, text: str) -> tuple[dict, bool, str]:
-        """Render `text`, a long reply as two halves at once.
+        """Render `text`, a long reply as several parts at once.
 
-        A render takes as long as the speech lasts, so two halves are ready in
-        half the time. Both must pass the gate before either is played: half a
-        reply can mean the opposite of the whole one.
+        A render takes as long as the speech lasts, so parts are ready sooner.
+        All must pass the gate before any is played: half a reply can mean the
+        opposite of the whole one. Parts that came without a transcript are
+        joined and listened to once, since listening costs the same each time.
         """
         parts = split_speech(text)
         if len(parts) == 1:
             return self._render_one(client, text)
         with ThreadPoolExecutor(max_workers=len(parts),
                                 thread_name_prefix="voice") as pool:
-            done = list(pool.map(lambda part: self._render_one(client, part), parts))
+            takes = list(pool.map(
+                lambda part: client.generate_voice(part, correlation_id="voice"), parts))
+        done = self._judge_parts(client, parts, takes)
         for audio, ok, why in done:
             if not ok:
                 return audio, ok, why
@@ -1063,6 +1067,30 @@ class SpeechService:
         pause = b"\x00\x00" * int(rate * 0.12)
         return ({"pcm": pause.join(audio["pcm"] for audio, _ok, _why in done),
                  "sample_rate": rate}, True, done[-1][2])
+
+    def _judge_parts(self, client, parts: list[str], takes: list[dict]) -> list:
+        verdicts = [transcription_verdict(part, take)
+                    for part, take in zip(parts, takes, strict=True)]
+        unheard = [i for i, (ok, _why) in enumerate(verdicts)
+                   if not ok and isinstance(takes[i], dict) and takes[i].get("pcm")
+                   and not takes[i].get("interrupted")
+                   and not speech_words(takes[i].get("transcription") or "")]
+        rates = {int(takes[i].get("sample_rate") or 24000) for i in unheard}
+        if len(unheard) > 1 and len(rates) == 1:
+            rate = rates.pop()
+            heard = self.listener.hear(
+                (b"\x00\x00" * int(rate * 0.3)).join(takes[i]["pcm"] for i in unheard), rate)
+            same, detail = same_speech(" ".join(parts[i] for i in unheard), heard or "")
+            if same:
+                for i in unheard:
+                    verdicts[i] = (True, f"heard locally: {detail}")
+        done = []
+        for part, take, (ok, why) in zip(parts, takes, verdicts, strict=True):
+            if not ok:
+                ok, why = self._render_verdict(part, take)
+            done.append((take, ok, why) if ok or not self._can_retry_render(take)
+                        else self._render_one(client, part))
+        return done
 
     def _can_retry_render(self, audio) -> bool:
         """Only retake when we could actually hear the first one."""

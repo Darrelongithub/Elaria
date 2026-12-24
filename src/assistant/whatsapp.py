@@ -37,6 +37,10 @@ _SEND = tuple(map(_p, (
     rf"whats\s?app\s+{_WHO}",
 )))
 _BARE = _p(rf"{_WORD}\s+(?:my\s+)?(?P<rest>.+)")
+_OPENED = _p(r"(?:open|launch|go\s+to|on|in|using|use)\s+(?:my\s+)?whats\s?app(?:\s+web)?\s*(?:,|\band\b|\bthen\b|\bto\b|\s)+\s*"
+             rf"(?P<rest>(?:{_WORD}|send|tell)\s+.+)")
+#: "text 0712 345 678 how are you": the digits end where the words begin.
+_DIALLED = _p(rf"{_WORD}\s+(?P<who>\+?\d[\d\s-]{{6,}}\d)[\s,:]+(?:saying\s+|that\s+)?(?P<text>[^\d\s].*)")
 _NUMBER = _p(r"(?:save\s+|remember\s+(?:that\s+)?)?(?:my\s+)?(?P<who>[^\W\d_][\w'’ -]{0,30}?)(?:'s|’s|s')\s+(?:whats\s?app\s+|phone\s+)?"
              r"number\s+(?:is|as)\s+(?P<num>\+?[\d\s()-]{7,20})")
 _FORGET = _p(r"(?:forget|delete|remove)\s+(?:my\s+)?(?P<who>[^\W\d_][\w'’ -]{0,30}?)(?:'s|’s|s')\s+(?:phone\s+)?number")
@@ -104,6 +108,9 @@ class WhatsApp:
     # -- understanding ------------------------------------------------------
 
     def parse(self, ask: str) -> tuple[str, dict] | None:
+        # "Open WhatsApp, text Sam hi" is one request: the window opens to send it.
+        if (m := _OPENED.match(ask)) and (inner := self.parse(m["rest"])):
+            return inner
         if m := _NUMBER.match(ask):
             return "number", {"who": m["who"], "num": m["num"]}
         if (m := _FORGET.match(ask)) and words(m["who"]) in self.contacts():
@@ -122,6 +129,8 @@ class WhatsApp:
                     text = re.sub(r"^(?:saying|to\s+say|that\s+says|that)\s+(?:that\s+)?", "",
                                   said[hit.end():].strip(), flags=_I)
                     return "message", {"who": name, "text": text}
+        if m := _DIALLED.match(ask):
+            return "message", {"who": m["who"], "text": m["text"].strip("\"“”")}
         for pattern in _SEND:
             if m := pattern.match(ask):
                 if words(m["who"]) in ("me", "it", "this", "that", "them", "someone", "back", "messages"):

@@ -103,7 +103,7 @@ WAKE_LISTEN_CEILING_S = 60.0
 #: `MIN_WINDOW_S` are untouched by this lane.
 WAKE_LISTEN_WINDOW_S = 12.0
 #: This much quiet after speech means the request is finished.
-WAKE_END_SILENCE_S = 1.2
+WAKE_END_SILENCE_S = 1.0
 
 
 # The fake-device seam. Tests patch capture classes either here (the BUG-6
@@ -3387,6 +3387,7 @@ class Daemon:
         # Checked while they are still talking, so it costs no waiting.
         called = asyncio.ensure_future(asyncio.to_thread(
             self._wake_called, session.wake + session.head[:WAKE_SAMPLE_RATE * 2]))
+        line = asyncio.ensure_future(self._wake_line(called))
         try:
             ladder = session.ladder
             gain = _quiet_voice_gain(session.head)
@@ -3459,10 +3460,43 @@ class Daemon:
                     return
                 await self._wake_answer(
                     str(session_id or ""), bytes(heard), len(session.head),
-                    max(spoken, len(session.head)))
+                    max(spoken, len(session.head)), line)
             except Exception as exc:
                 self._wake_log("wake.answer_failed", session_id=str(session_id or ""),
                                error=type(exc).__name__)
+            finally:
+                self._track_task(asyncio.ensure_future(self._drop_line(line)))
+
+    async def _wake_line(self, called):
+        """Open the transcriber while they talk, once her name was heard.
+
+        Nothing is sent on it here: the words wait for the checks at the end.
+        """
+        if not await asyncio.shield(called):
+            return None
+        connectivity = self.dictation._connectivity()
+        if connectivity and connectivity.is_offline:
+            return None
+        from . import asr
+
+        live = asr.make_live_transport(self.config)
+        try:
+            await asyncio.wait_for(live.connect(), 4.0)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(live.close(), 0.5)
+            raise
+        return live
+
+    @staticmethod
+    async def _drop_line(line) -> None:
+        """Close a line nobody took. One that was used is already closed."""
+        if not line.done():
+            line.cancel()
+        live = (await asyncio.gather(line, return_exceptions=True))[0]
+        if live is not None and not isinstance(live, BaseException):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(live.close(), 0.5)
 
     def _owner_voice(self, load_reference) -> list[float] | None:
         """The enrolled voiceprint, if the speaker model in use made it."""
@@ -3474,7 +3508,7 @@ class Daemon:
                               model=ENROLL_MODEL if pinned else None)
 
     async def _wake_answer(self, session_id: str, pcm: bytes, head: int,
-                           spoken: int) -> None:
+                           spoken: int, line=None) -> None:
         """Turn a verified spoken request into words and answer it aloud."""
         tail = pcm[head:spoken]
         if len(tail) >= WAKE_SAMPLE_RATE * 2 * 2:
@@ -3484,7 +3518,7 @@ class Daemon:
             if score is None or score < self.wake_guard.gate.uncertain:
                 self._wake_log("wake.other_voice", session_id=session_id)
                 return
-        text, confidence = await self._wake_words(session_id, pcm)
+        text, confidence = await self._wake_words(session_id, pcm, line)
         text = self._strip_self_echo(text).strip()
         self._wake_log("wake.heard", session_id=session_id, chars=len(text))
         if not text or self._wake_capture_busy() is not None:
@@ -3498,13 +3532,19 @@ class Daemon:
 
         return called_by_name(self.speech.listener.hear(pcm, WAKE_SAMPLE_RATE) or "")
 
-    async def _wake_words(self, session_id: str, pcm: bytes) -> tuple[str, float | None]:
+    async def _wake_words(self, session_id: str, pcm: bytes, line=None) -> tuple[str, float | None]:
         """The fast live route, then this laptop (or batch) if that fails."""
         connectivity = self.dictation._connectivity()
         if not (connectivity and connectivity.is_offline):
             started, text, problem = time.monotonic(), "", None
             try:
-                text = await live_transcript(self.config, pcm)
+                live = None
+                if line is not None:
+                    live = (await asyncio.gather(asyncio.shield(line),
+                                                 return_exceptions=True))[0]
+                ready = live is not None and not isinstance(live, BaseException)
+                text = await (live_transcript(self.config, pcm, transport=live, connected=True)
+                              if ready else live_transcript(self.config, pcm))
             except Exception as exc:
                 problem = type(exc).__name__
                 self._wake_log("wake.live_failed", session_id=session_id, error=problem)

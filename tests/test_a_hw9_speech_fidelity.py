@@ -650,3 +650,46 @@ def test_midstream_player_failure_still_delivers_the_verified_wav(config, tmp_pa
         "audio is never lost: the verified wav reaches the ear on stream failure"
     # What fallback playback receives is the verified render, not the stream tail.
     assert result.audio_path and Path(result.audio_path).read_bytes()[44:] == client.pcm
+
+
+def _parts(config, monkeypatch, heard, spoken=None):
+    """Judge three renders that came back without a transcript."""
+    texts = ["Send it to Sam now.", "Do not send it to Mum.", "Then call the bank."]
+    takes = [{"pcm": _pcm(), "sample_rate": 24000, "transcription": t} for t in
+             (spoken or ["", "", ""])]
+    service = _service(config, _VoiceClient(transcription=""))
+    listens: list = []
+
+    def hear(pcm, rate):
+        listens.append(len(pcm))
+        return heard if len(listens) == 1 else ""
+
+    monkeypatch.setattr(service.listener, "hear", hear)
+    monkeypatch.setattr(service, "_can_retry_render", lambda audio: False)
+    return service._judge_parts(None, texts, takes), listens
+
+
+def test_untranscribed_parts_are_listened_to_once_together(config, monkeypatch):
+    done, listens = _parts(config, monkeypatch,
+                           "Send it to Sam now. Do not send it to Mum. Then call the bank.")
+    assert [ok for _take, ok, _why in done] == [True] * 3 and len(listens) == 1
+
+
+def test_a_lost_not_in_one_part_is_never_passed(config, monkeypatch):
+    done, _ = _parts(config, monkeypatch,
+                     "Send it to Sam now. Do send it to Mum. Then call the bank.")
+    assert not any(ok for _take, ok, _why in done)
+
+
+def test_a_part_with_wrong_words_is_not_saved_by_its_neighbours(config, monkeypatch):
+    done, _ = _parts(config, monkeypatch, "Send it to Sam now. Then call the bank.",
+                     ["", "Do send it to Mum.", ""])
+    assert [ok for _take, ok, _why in done] == [True, False, True]
+
+
+def test_a_long_reply_is_cut_into_a_few_parts_that_keep_every_word():
+    from assistant.tts import split_speech
+
+    text = " ".join(f"This is sentence number {n}, and it goes on a bit." for n in range(9))
+    assert " ".join(split_speech(text)) == text and 2 <= len(split_speech(text)) <= 4
+    assert split_speech("Done. It's open.") == ["Done. It's open."]

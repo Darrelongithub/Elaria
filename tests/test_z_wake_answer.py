@@ -46,11 +46,14 @@ def daemon(config):
         d.asked.append(params)
         return {"reply": "ok"}
 
-    async def words(session_id, pcm):
+    async def words(session_id, pcm, line=None):
         d.clips.append(pcm)
         return "what time is it", 0.9
 
-    d._ask, d._wake_words = ask, words
+    async def no_line(called):          # the real one dials out
+        return None
+
+    d._ask, d._wake_words, d._wake_line = ask, words, no_line
     d._wake_called = lambda pcm: True
     yield d
     d.store.close()
@@ -240,3 +243,32 @@ def test_a_quiet_voice_is_heard_to_the_end_of_the_sentence(daemon):
     _run_hotword(daemon, PacedSource(quiet + SILENCE * 400))
     assert len(daemon.clips) == 1
     assert len(daemon.clips[0]) / 32000 >= 200 * FRAME_S - 0.2
+
+
+def test_the_transcriber_is_opened_early_only_for_her_name(config, monkeypatch):
+    opened = []
+
+    class Early(Live):
+        async def connect(self):
+            opened.append(self)
+
+    monkeypatch.setattr("assistant.asr.make_live_transport",
+                        lambda config: Early(("final", "Open it."), ("turn_complete", "")))
+    d = Daemon(config)
+    d.dictation._connectivity = lambda: None
+
+    async def go(name_heard):
+        called = asyncio.ensure_future(asyncio.sleep(0, name_heard))
+        line = asyncio.ensure_future(d._wake_line(called))
+        await asyncio.sleep(0.01)
+        early = list(opened)
+        assert all(live.sent == b"" for live in early)      # nothing leaves yet
+        words = await d._wake_words("s", b"\1" * 6400, line) if name_heard else None
+        await d._drop_line(line)
+        return early, words
+
+    assert asyncio.run(go(False)) == ([], None)
+    early, words = asyncio.run(go(True))
+    assert words == ("Open it.", None) and opened == early and len(early) == 1
+    assert early[0].sent and early[0].closed
+    d.store.close()
