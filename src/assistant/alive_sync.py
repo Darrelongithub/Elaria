@@ -86,6 +86,7 @@ class AliveSyncState:
     def __init__(self, state_dir: Path | str):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.state_dir.chmod(0o700)
         self.path = self.state_dir / "alive_sync_state.sqlite3"
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -499,6 +500,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             result.queued.append({"job_id": job_id, "name": name,
                                   "id": envelope.get("id"),
                                   "body": body,
+                                  "sent_at": envelope.get("sent_at"),
                                   "suspected_injection": bool(
                                       envelope.get("suspected_injection"))})
             journal_log.log_event("alive_instruction_replayed", verdict="awaiting_approval",

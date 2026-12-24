@@ -12,6 +12,8 @@
   "compatibility_flags": [
     "python_workers"
   ],
+  "workers_dev": true,
+  "preview_urls": false,
   "d1_databases": [
     {
       "binding": "DB",

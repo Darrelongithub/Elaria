@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - exercised only off-Workers
             self.body = body
             self.status = status
 
+from alive import cf_link
 from alive.cf_r2 import to_bytes
 from alive.cf_worker import (
     deps_from_env,
@@ -63,6 +64,9 @@ class Default(WorkerEntrypoint):
         method = getattr(request, "method", "GET")
         method = str(getattr(method, "value", method))
         raw = await request.bytes()
+        if urlparse(str(request.url)).path == cf_link.PATH:
+            status, body = await cf_link.handle(method, _headers_dict(request), to_bytes(raw), deps=deps)
+            return Response(body, status=status)
         status, body = await handle_webhook(
             method, _headers_dict(request), to_bytes(raw),
             deps=deps, query=_query_dict(request))

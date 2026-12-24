@@ -399,11 +399,11 @@ def reads_heavy(*texts: str) -> bool:
 _ASKS_FOR_WIT = re.compile(
     r"\b(?:roast|joke|make\s+me\s+laugh|be\s+funny|say\s+something\s+funny|"
     r"nichekeshe)\b", re.IGNORECASE)
-_BANTER = re.compile(r"\b(?:lol|lmao|lmfao|rofl|(?:ha){2,}h?|(?:he){2,})\b|[😂🤣💀]",
+_BANTER = re.compile(r"\b(?:lol|lmao|lmfao|rofl|(?:ha){2,}h?|(?:he){2,})\b|[😂🤣💀😭]",
                      re.IGNORECASE)
 #: Unprompted, she may crack one after this many ordinary replies. A friend who
 #: performs every line is tiring, and the model cannot count its own jokes.
-WIT_EVERY = 5
+WIT_EVERY = 3
 
 
 def wit_allowed(text: str, plain_replies: int) -> bool:

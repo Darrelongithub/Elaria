@@ -887,6 +887,9 @@ class Desk:
         """Mid-question: the next words are an answer, not a new request."""
         return bool(self._waiting or self._pending)
 
+    def drop_question(self) -> None:
+        self._waiting = self._pending = None
+
     def show(self, files: list[Path]) -> None:
         """So "open it" means what was just made."""
         order = {".html": 0, ".pdf": 1, ".md": 2}

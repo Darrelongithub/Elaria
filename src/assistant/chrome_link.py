@@ -51,11 +51,10 @@ class SignedInBrowser(Browser):
 
     async def listen(self) -> None:
         self.line.unlink(missing_ok=True)
-        before = os.umask(0o177)
-        try:
-            self._server = await asyncio.start_unix_server(self._joined, path=str(self.line), limit=MOST)
-        finally:
-            os.umask(before)
+        self._server = await asyncio.start_unix_server(self._joined, path=str(self.line), limit=MOST)
+        # Not a umask: that is the whole process's, and other threads are making
+        # files now. `_joined` turns away other users in the meantime.
+        self.line.chmod(0o600)
 
     async def _joined(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         _pid, uid, _gid = struct.unpack("3i", writer.get_extra_info("socket").getsockopt(

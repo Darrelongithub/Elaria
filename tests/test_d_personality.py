@@ -70,7 +70,7 @@ def test_jokes_are_rationed_not_constant():
         wit = wit_allowed("I went to the shop", plain)
         plain = 0 if wit else plain + 1
         jokes += wit
-    assert jokes == 4
+    assert jokes == 6
 
 
 def test_a_joke_that_was_asked_for_is_always_allowed():

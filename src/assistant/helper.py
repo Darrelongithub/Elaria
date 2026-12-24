@@ -52,6 +52,14 @@ YES_OR_NO = re.compile(
     r"no|nope|no thanks|don't|do not|stop|leave it|cancel)[\s.!]*$", _I)
 STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please)[\s,]+)*(?:stop|cancel|drop|forget)\s+(?:(?:the|that|this|my|all|your)\s+)?(?:jobs?|tasks?|research|work)[\s.!]*$", _I)
 
+JUST_STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please|no)[\s,]+)*(?:stop|cancel|abort)(?:\s+(?:it|that|now|please))*[\s.!]*$", _I)
+#: Something told, not asked for. A model must not turn it into work.
+TELLING = re.compile(
+    r"^\s*(?:(?:bro|bruh|yo|so|and|but|well|like|lol|no|yeah|yea|ok|okay|elaria|cause|because|coz)[\s,]+)*"
+    r"(?:it'?s|its|it (?:is|was|will|has)|that'?s|this is|that (?:is|was)|there'?s|he|she|they|we|you|someone|people|"
+    r"i(?:'?m|'?ve| am| was| have| had| just| think| thought| love| hate| like| got| did| didn'?t| don'?t| slept| went| used| guess| feel))\b"
+    r"(?!.{0,40}\b(?:you to|so (?:please )?(?:find|make|write|do|get|open|look))\b)", _I)
+
 
 def is_job(text: str) -> bool:
     """Work for a while, not one action or a chat."""

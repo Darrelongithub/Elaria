@@ -573,6 +573,13 @@ reduced_motion = false
 # Marker lifetime in milliseconds (1,000–30,000).
 ttl_ms = 12000
 
+[whatsapp_line]
+# Her own WhatsApp number: what you write to it is collected while the laptop is
+# on. Needs the service in src/alive/cloudflare and scripts/whatsapp_keys.py.
+enabled = false
+url = ""
+every_s = 30
+
 [desk]
 # Plain-code actions on this laptop: find and open files, projects and apps,
 # volume, brightness, media, screenshots, reminders and playbooks. No model is

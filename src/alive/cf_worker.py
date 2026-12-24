@@ -76,6 +76,7 @@ _FREE_TEXT = ("error", "detail", "reason")
 _KV_SNAPSHOT_KEYS = (
     "clock_suspect", "platform_blocked", "inbox_full_acked",
     "t1_hashes_cache", "t1_hashes_cached_at", "stale_notified", "heartbeat_at",
+    "laptop_seen",
 )
 
 

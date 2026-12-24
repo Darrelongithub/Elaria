@@ -69,11 +69,11 @@ The first run needs Cloudflare's Python build: set
    (`/webhook`), set the verify token to `ALIVE_VERIFY_TOKEN`, and point
    the WhatsApp callback at it. Meta requires the callback over HTTPS —
    the Worker's `*.workers.dev`/custom domain URL satisfies this.
-6. Laptop side: point the existing rclone remote at the same R2 bucket
-   (S3-compatible endpoint + API token). Prefixes and signed-envelope
-   formats are unchanged, so `alive_sync` ingests Worker envelopes
-   exactly as it ingested host envelopes; the `heartbeat/` object it
-   reads for line status is written by the Worker's cron tick.
+6. Laptop side: in `~/.config/assistant/config.toml` set `[whatsapp_line]`
+   `enabled = true` and `url` to the Worker's address, then restart `assistd`.
+   It collects messages through a signed request (`cf_link.py`), so no R2 key
+   or rclone is needed. From WhatsApp only reminders are done straight away;
+   everything else waits for a yes at the laptop.
 7. Billing sanity: templates default **OFF** (`ALIVE_PAID_TEMPLATES_ENABLED`
    is not set, so it stays false). Service replies are capped at 100/day
    and 900/month (Meta only charges service messages beyond 1,000/month

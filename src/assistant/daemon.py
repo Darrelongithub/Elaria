@@ -53,6 +53,7 @@ from .desk import AREAS as DESK_AREAS
 from . import agent, browser, chrome_link, helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
+from .knows import Knows
 from .desk import Desk, aloud
 from .disclosure import (
     DisclosureService,
@@ -395,6 +396,7 @@ class Daemon:
         from .memory import Memory
         self.memory = Memory(self.store, make_embedder(config))
         self._reminder_wake = asyncio.Event()
+        self.knows = Knows(config.data_dir / "knows")
         self.desk = Desk(config, self.store, on_reminder=self._wake_reminders)
         from .errand import ErrandRunner
         from .reach.service import ReachService
@@ -3238,7 +3240,9 @@ class Daemon:
         if waiting is not None and not waiting.done() and (answer := helper.YES_OR_NO.match(text)):
             waiting.set_result(bool(answer["yes"]))
             return ("Okay, going ahead." if answer["yes"] else "Okay, I won't."), DESK_VIA, None
-        if helper.STOP.match(text) and self.helper.jobs:
+        if helper.STOP.match(text) and not self.helper.jobs:
+            return "No job is running.", DESK_VIA, None
+        if self.helper.jobs and (helper.STOP.match(text) or helper.JUST_STOP.match(text)):
             count = await self.helper.stop()
             return ("Stopped it." if count == 1 else f"Stopped {count} jobs."), DESK_VIA, None
         if helper.HOW_GOES.match(text) and self.helper.jobs:
@@ -3393,7 +3397,7 @@ class Daemon:
         except Exception as exc:        # it only helps; the chat turn still answers
             log_event("tooluse.failed", level="warn", detail=type(exc).__name__)
             return None
-        if self.helper.ready() and tooluse.wants_job(str(result.text or "")):
+        if self.helper.ready() and not helper.TELLING.match(text) and tooluse.wants_job(str(result.text or "")):
             return self._start_job(text, recent)
         commands, ask = tooluse.read(str(result.text or ""))
         if commands:
@@ -3424,6 +3428,48 @@ class Daemon:
             loop.call_soon_threadsafe(self._reminder_wake.set)
 
     _reminder_loop_ref = None
+
+    async def _phone_line_loop(self) -> None:
+        """Collect what the owner wrote to her WhatsApp number, while this laptop is on."""
+        from .phone_line import PhoneLine
+
+        settings = self.config.section("whatsapp_line")
+        try:
+            line = PhoneLine(str(settings.get("url") or ""), self.config.config_path.parent / "whatsapp.env",
+                             self.config.data_dir / "whatsapp-line", desk=self.desk, queue=self.cloud_queue,
+                             store=self.store)
+        except Exception as exc:
+            log_event("phone.line", level="error", verdict="off", detail=type(exc).__name__)
+            return
+        every, failed = max(15.0, float(settings.get("every_s") or 30)), 0
+        while True:
+            if not (self.mode_manager.status(refresh=False).is_offline
+                    or is_halted(self.config.socket_path.parent) or self.showoff.status().get("active")):
+                try:
+                    for news in await asyncio.to_thread(line.tick):
+                        await self._phone_news(news)
+                    failed = 0
+                except Exception as exc:
+                    failed += 1
+                    if failed in (1, 20):
+                        log_event("phone.line", level="warn", verdict="unreachable", detail=type(exc).__name__)
+            await asyncio.sleep(min(600.0, every * 2 ** min(failed, 5)))
+
+    async def _phone_news(self, news: dict) -> None:
+        """Shown, never spoken: it can come at any hour."""
+        if news["kind"] == "plan":
+            # A stranger's words go in a file, not in her conversation.
+            file = Path.home() / "Elaria Jobs" / "WhatsApp messages.md"
+            file.parent.mkdir(exist_ok=True)
+            file.touch(mode=0o600)
+            who = str(news["plan"].get("display_name_claimed") or "someone")
+            turns = "\n".join(f"> {str(t)[:500]}" for t in news["plan"].get("turns") or [])
+            with file.open("a") as out:
+                out.write(f"\n## {datetime.now():%A %-d %B, %H:%M}, says they are {who}\n{turns}\n")
+            text = "Someone left you a plan on WhatsApp. It's in WhatsApp messages, in your Elaria Jobs folder."
+        else:
+            text = f"From your WhatsApp: {news['text']}"
+        self.sessions.append("assistant", text, channel="phone", via=DESK_VIA, ts=iso_now())
 
     async def _reminder_loop(self) -> None:
         """Deliver reminders when due, including any missed while switched off."""
@@ -6818,6 +6864,13 @@ class Daemon:
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
 
+        if reply is None and speaker == "owner" and not params.get("errand"):
+            from .phone_line import held_request
+
+            asked, answer = held_request(route_text, self.store)
+            if answer:
+                reply, via = answer, DESK_VIA
+            route_text = asked or route_text
         if (reply is None and speaker == "owner" and self.helper.ready()
                 and not unparsed_command and not params.get("errand") and not self.desk.expecting()):
             job = await self._job_for(route_text, prior_turns, offline=connectivity.is_offline)
@@ -6956,12 +7009,15 @@ class Daemon:
             wit = (not decision.serious_gate and not unparsed_command
                    and wit_allowed(route_text, self._plain_replies))
             self._plain_replies = 0 if wit else self._plain_replies + 1
+            character = None if unparsed_command else character_note(self.governor.profile, decision, wit=wit)
+            if character and speaker == "owner" and not restricted:
+                known = await asyncio.to_thread(self.knows.note, route_text, serious=bool(decision.serious_gate))
+                character = "\n\n".join(filter(None, (character, known)))
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
                 limits_note=limits_note(self._desk_areas()),
-                character=(None if unparsed_command else
-                           character_note(self.governor.profile, decision, wit=wit)),
+                character=character,
                 daemon_facts=(
                     f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
                     "Mention the time only when it matters to the answer."))
@@ -7644,6 +7700,8 @@ class Daemon:
         connectivity_task = asyncio.create_task(self._connectivity_loop())
         knock_task = asyncio.create_task(self._knock_due_loop())
         reminder_task = asyncio.create_task(self._reminder_loop())
+        if self.config.section("whatsapp_line").get("enabled") is True:
+            self._track_task(asyncio.create_task(self._phone_line_loop()))
         if self._hotword_wanted:
             self._track_task(asyncio.create_task(self._hotword_autostart()))
         if isinstance(self.helper.browser, chrome_link.SignedInBrowser):

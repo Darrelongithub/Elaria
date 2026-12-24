@@ -809,6 +809,12 @@ DEFAULTS: dict = {
         "reduced_motion": False,
         "ttl_ms": 12000,
     },
+    # Her own WhatsApp number (phone_line.py, src/alive). Keys: scripts/whatsapp_keys.py.
+    "whatsapp_line": {
+        "enabled": False,
+        "url": "",
+        "every_s": 30,
+    },
     # Plain-code actions on this laptop (desk.py): find and open files, apps,
     # sound, brightness, media, reminders, playbooks. Off by default.
     "desk": {
