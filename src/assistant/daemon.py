@@ -70,8 +70,10 @@ from .persona import (
     chat_reply_violation,
     checkin_reply,
     daemon_now_stamp,
+    needs_working_out,
     reads_heavy,
     timeout_fallback_reply,
+    turns_that_matter,
     wit_allowed,
 )
 from .phone_service import PhoneService
@@ -6427,7 +6429,9 @@ class Daemon:
         if company_command is not None:
             self.disclosure.set_company(company_command, source="owner speech")
 
-        prior_turns = self.sessions.history(limit=8).get("messages") or []
+        prior_turns = turns_that_matter(
+            self.sessions.history(limit=120).get("messages") or [], route_text,
+            datetime.now().astimezone())
         recent_user = [str(m.get("text") or "") for m in prior_turns
                        if m.get("role") == "user"][-3:]
         decision = self.governor.decide(TurnContext(
@@ -6573,7 +6577,7 @@ class Daemon:
                         receipts=receipts)["changed"])
                 ]
                 safe_turns = [
-                    m for m in honest_turns[-6:]
+                    m for m in honest_turns[-12:]
                     if m.get("text") and (
                         not restricted
                         or self.disclosure.leak_in(
@@ -6584,7 +6588,8 @@ class Daemon:
                 ]
                 if safe_turns:
                     history_lines = "\n".join(
-                        f"- {m['role']}: {m['text']}" for m in safe_turns
+                        f"- {'(' + m['when'] + ') ' if m.get('when') else ''}"
+                        f"{m['role']}: {m['text']}" for m in safe_turns
                     )
             # Build user-facing prompt body (context + history + user text).
             # route_text: the wake phrase addresses her and is stripped before
@@ -6626,6 +6631,8 @@ class Daemon:
                 daemon_facts=(
                     f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
                     "Mention the time only when it matters to the answer."))
+            if needs_working_out(route_text):
+                gen_config = {**gen_config, "thinking_config": {"thinking_level": "medium"}}
             # For offline we still queue the full prompt (system + body) so
             # replay on reconnect is faithful
             if connectivity.is_offline:

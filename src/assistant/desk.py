@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from . import screen as hands
 from .discovery import EXCLUDED_DIRNAMES
@@ -429,7 +430,22 @@ _SITES = {"youtube": "https://www.youtube.com", "gmail": "https://mail.google.co
           "google": "https://www.google.com", "github": "https://github.com",
           "whatsapp": "https://web.whatsapp.com", "netflix": "https://www.netflix.com",
           "chatgpt": "https://chatgpt.com", "claude": "https://claude.ai",
-          "reddit": "https://www.reddit.com", "wikipedia": "https://www.wikipedia.org"}
+          "reddit": "https://www.reddit.com", "wikipedia": "https://www.wikipedia.org",
+          "facebook": "https://www.facebook.com", "instagram": "https://www.instagram.com",
+          "twitter": "https://x.com", "x": "https://x.com", "tiktok": "https://www.tiktok.com",
+          "linkedin": "https://www.linkedin.com", "spotify": "https://open.spotify.com",
+          "gemini": "https://gemini.google.com", "google drive": "https://drive.google.com",
+          "google docs": "https://docs.google.com", "google maps": "https://maps.google.com"}
+#: "Chrome YouTube", "Chrome and go to YouTube", "YouTube in Chrome".
+_BROWSER = r"(?:google\s+)?chrome|firefox|chromium|brave|(?:the\s+|my\s+)?browser"
+_IN_BROWSER = re.compile(
+    rf"(?P<b1>{_BROWSER})(?:\s*,?\s+(?:and|then|to|on|for|with|go\s+to|open|at))*\s+(?P<s1>.+)"
+    rf"|(?P<s2>.+?)\s+(?:in|on|with|using)\s+(?P<b2>{_BROWSER})", _I)
+_SEARCH_ON = {"youtube": "https://www.youtube.com/results?search_query=",
+              "google": "https://www.google.com/search?q="}
+_SEARCH = re.compile(
+    r"(?:search|look\s+up|find|play|put\s+on)\s+(?:for\s+)?(?P<q1>.+?)\s+(?:on|in)\s+(?P<w1>youtube|google)"
+    r"|(?:open\s+)?(?:search\s+)?(?P<w2>youtube|google)\s+(?:and\s+)?(?:search\s+)?for\s+(?P<q2>.+)", _I)
 _APP_NAMES = {"browser": ("google-chrome", "firefox", "chromium", "brave"),
               "terminal": ("kitty", "foot", "konsole", "org.gnome.Terminal"),
               "file manager": ("org.kde.dolphin", "org.gnome.Nautilus", "thunar"),
@@ -754,6 +770,11 @@ class Desk:
             return Step("open_shown", {"n": nth})
         if (m := _CLOSE.match(ask)) and (app := self.desktop.app(m[2])):
             return Step("close", {"id": app[0], "name": app[1], "all": bool(m[1])})
+        if m := _SEARCH.fullmatch(ask):
+            where, what = (m["w1"] or m["w2"]).lower(), m["q1"] or m["q2"]
+            return Step("url", {"url": _SEARCH_ON[where] + quote_plus(what),
+                                "name": f"{'YouTube' if where == 'youtube' else 'Google'} "
+                                        f"search for {what}"})
         if m := _OPEN.match(ask):
             return self._parse_open(m[1], explicit=ask.lower().startswith(
                 ("open", "launch", "go to", "visit")))
@@ -774,6 +795,12 @@ class Desk:
             return Step("app", {"id": app[0], "name": app[1]})
         if plain.lower() in _SITES:
             return Step("url", {"url": _SITES[plain.lower()], "name": plain})
+        if (m := _IN_BROWSER.fullmatch(plain)) and (
+                site := self._parse_open(m["s1"] or m["s2"], explicit=True)) \
+                and site.kind == "url":
+            browser = re.sub(r"^(?:the|my|google)\s+", "", m["b1"] or m["b2"], flags=_I)
+            if app := self.desktop.app(browser):
+                return Step("url", {**site.args, "app": app[0]})
         if m := re.fullmatch(_NAMED, target, _I):
             return Step("path", {"path": str(self.home / _folder(m[1])), "name": _folder(m[1])})
         found = self.index.ensure().find(target)
@@ -1172,8 +1199,8 @@ class Desk:
             return Result(f"{name} is still open. It may be asking you to save something.", False)
         return f"{name} is closed." if len(found) == 1 else f"Closed {len(found)} {name} windows."
 
-    def _do_url(self, url: str, name: str):
-        return self._opened(name, ["xdg-open", url])
+    def _do_url(self, url: str, name: str, app: str = ""):
+        return self._opened(name, ["gtk-launch", app, url] if app else ["xdg-open", url])
 
     def _do_path(self, path: str, name: str, others: int = 0):
         target = Path(path)

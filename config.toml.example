@@ -45,6 +45,8 @@ allowed_voices             = ["Flare"]
 # doctrine (free ~20 RPD — do not point housekeeping at it).
 escalation_ladder    = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 escalate_after_failures = 2
+chat_backup = ""                    # asked too when model_chat is slow to start; first to speak wins
+chat_backup_after_s = 1.5
 max_scaffold_calls      = 6
 # BUG F / Bug 8: two deadlines, not one. The FIRST-TOKEN deadline catches a
 # dead transport (nothing streamed = fail fast with a turn-aware fallback);

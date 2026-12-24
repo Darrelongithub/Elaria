@@ -1308,9 +1308,65 @@ class GeminiClient:
         generate_async = getattr(self._transport, "generate_async", None)
         if not callable(generate_async):
             raise TypeError("async chat selected without an async transport")
-        return await generate_async(
-            model, contents, gen_config, on_first_token=on_first_token,
-            deadline=deadline)
+        gemini = self.config.section("gemini")
+        backup = str(gemini.get("chat_backup") or "")
+        if (not backup or backup == model or on_first_token is None
+                or model != self.config.model_for_role("chat")
+                or (gen_config or {}).get("thinking_config")):
+            return await generate_async(
+                model, contents, gen_config, on_first_token=on_first_token,
+                deadline=deadline)
+        assert_model_permitted(backup)
+        return await self._first_to_speak(
+            [model, backup], float(gemini.get("chat_backup_after_s", 1.5)),
+            lambda name, spoke: generate_async(name, contents, gen_config,
+                                               on_first_token=spoke, deadline=deadline),
+            on_first_token)
+
+    @staticmethod
+    async def _first_to_speak(models: list[str], after_s: float, ask,
+                              on_first_token: Callable[[], None]) -> dict:
+        """Ask the second model when the first is slow; keep whoever starts first.
+
+        The same request to one model took 0.7 s or 5 s at random, and another
+        answered in one all along (measured 2026-12-24).
+        """
+        spoke: asyncio.Queue[str] = asyncio.Queue()
+        tasks: dict[str, asyncio.Task] = {}
+
+        def start(name: str) -> None:
+            tasks[name] = asyncio.ensure_future(ask(name, lambda: spoke.put_nowait(name)))
+            # Done without a word (an error, an empty reply) also counts as news.
+            tasks[name].add_done_callback(lambda _task: spoke.put_nowait(name))
+
+        def failed(name: str) -> bool:
+            task = tasks[name]
+            return task.done() and (task.cancelled() or task.exception() is not None)
+
+        try:
+            start(models[0])
+            try:
+                winner = await asyncio.wait_for(spoke.get(), after_s)
+            except TimeoutError:
+                winner = None
+            if winner is None or failed(winner):
+                if winner is not None and not _is_retryable(tasks[winner].exception()):
+                    return tasks[winner].result()       # raises what went wrong
+                start(models[1])
+                winner = await spoke.get()
+                while failed(winner) and not all(failed(name) for name in tasks):
+                    winner = await spoke.get()
+                if all(failed(name) for name in tasks):
+                    return tasks[models[0]].result()
+            on_first_token()
+            if winner != models[0]:
+                log_event("chat.backup", verdict="used",
+                          detail=f"model_version={winner}; {models[0]} had not started")
+            return await tasks[winner]
+        finally:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     def _transport_generate(self, model: str, contents, gen_config: dict,
                             on_first_token: Callable[[], None] | None = None) -> dict:

@@ -259,6 +259,10 @@ DEFAULTS: dict = {
         "escalation_ladder": ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
         "escalate_after_failures": 2,
         "max_scaffold_calls": 6,
+        # A second model to ask when the chat model has not started answering
+        # after this long. Whichever starts first is used. "" = never.
+        "chat_backup": "",
+        "chat_backup_after_s": 1.5,
         # BUG F / Bug 8 (2026-10-20): the old single 4 s total-turn bound
         # cancelled `asyncio.to_thread(generate)` — which does NOT stop the
         # worker thread. The call completed and hit the ledger while the

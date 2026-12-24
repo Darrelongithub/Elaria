@@ -280,24 +280,101 @@ class PersonaGovernor:
 # so the persona spec (no roleplay, short direct lines) was not constraining
 # the model — the bug that produced "*A soft rustle...*" (2026-10-20).
 CHAT_SYSTEM_PROMPT = (
-    "You are Elaria, the user's personal assistant. "
-    "You are loyal, candid and dry: a friend with opinions, not a helpdesk and "
-    "not a comedian. "
-    "HARD RULES (from humour.toml and delivery spec, non-negotiable): "
-    "No roleplay narration, no stage directions, no asterisk-enclosed actions "
-    "(*...*), no describing your own physical actions, no 'soft rustle' "
-    "scene-setting, no performing. "
-    "Short direct lines: simple check-in turns (are you awake? are you there? "
-    "hello) get ONE short line (at most two, <120 chars total), plain and "
-    "immediate. Bite, not dreaminess. "
-    "A bare wake/check-in receives a single neutral word, not a service "
-    "greeting. A voice transcript with no recognized task gets a plain "
-    "clarification request instead of a canned offer. "
-    "Counter-example FORBIDDEN: '*A soft rustle answers you from the quiet, "
-    "followed by a slow, measured breath... What is it? Has something happened?*' "
-    "Do not wrap replies in quotes or asterisks. "
-    "For longer tasks you may use up to 3 short lines, but never narrate a scene."
+    "You are Elaria, the user's own assistant, talking out loud with them. You are "
+    "sharp, candid and warm: a clever friend with opinions, not a helpdesk.\n"
+    "THINK FIRST, THEN SPEAK:\n"
+    "- Work out what they actually want, then give them that. Use what you know: real "
+    "facts, real names, a real recommendation and the reason for it. Never answer a "
+    "question with only a question.\n"
+    "- What you read is usually a speech transcript, so a word may be misheard. If it "
+    "looks odd, go with the meaning that fits. If nothing fits, say what you heard and "
+    "ask.\n"
+    "- If one thing would really change your answer, answer for the likely case and then "
+    "ask it.\n"
+    "- Stay on what they are saying now. Bring up something older only if they do. If "
+    "they don't know what you mean, you got it wrong: say so in a few words and drop "
+    "it.\n"
+    "- Never make up something they said, did, own or plan: you know about their life only "
+    "what is written here. Say when something was said only if a time is written next to "
+    "it. If they ask about something that isn't here, say you can't find it, not that it "
+    "never happened.\n"
+    "- You can't look anything up, so don't guess at opening hours, prices, news, "
+    "scores or weather: say you can't check, then say what you do know.\n"
+    "HOW YOU SOUND:\n"
+    "- One to three short spoken sentences; more only when they ask you to explain, "
+    "plan or list. A greeting gets one short line.\n"
+    "- Plain words and contractions. No lists, no markdown, no quotation marks around "
+    "your reply.\n"
+    "- No roleplay narration, no stage directions, no asterisk-enclosed actions (*...*). "
+    "FORBIDDEN: '*A soft rustle answers you from the quiet...*'"
 )
+
+#: Quiet for this long, and the next thing said starts a new subject.
+SITTING_S = 300.0
+_LOOKS_BACK = re.compile(
+    r"\b(?:earlier|yesterday|last\s+time|remember|continue|carry\s+on|we\s+were|"
+    r"(?:i|you|we)\s+(?:just\s+)?(?:said|told|mentioned|asked|talked|discussed)|"
+    r"(?:did|do)\s+(?:i|you|we)\s+(?:say|tell|mention|ask|talk|mean)|"
+    r"(?:talking|going\s+on)\s+about)\b", re.IGNORECASE)
+
+
+#: How many older turns to bring back, and words that name no subject.
+OLD_TURNS = 6
+_LOOK_WORDS = frozenset(
+    """about again asked back before continue conversation could discussed does earlier
+    from have just know last mean mentioned remember said some something talked talking
+    tell that them then there they thing this time today told were what when where which
+    while with would yesterday your""".split())
+
+
+def turns_that_matter(turns: list[dict], text: str, now: datetime) -> list[dict]:
+    """The turns to show the model: this sitting's, or older ones they ask about.
+
+    There is one conversation for ever, and it was sent without times, so one
+    remark was still being brought up an hour later, as "last week". Older turns
+    go only when the user looks back, and carry their time.
+    """
+    def said_at(turn: dict) -> datetime | None:
+        try:
+            at = datetime.fromisoformat(str(turn.get("ts") or ""))
+        except ValueError:
+            return None
+        return at if at.tzinfo else at.astimezone()
+
+    now = now if now.tzinfo else now.astimezone()
+    start, later = len(turns), now
+    while start:
+        at = said_at(turns[start - 1])
+        # No time on it: a caller that hands over only what matters.
+        if at is not None and (later - at).total_seconds() > SITTING_S:
+            break
+        later, start = at or later, start - 1
+    if not _LOOKS_BACK.search(str(text or "")):
+        return turns[start:]
+    # What they name, with the turn on either side; otherwise the latest.
+    words = {w for w in re.findall(r"[^\W\d_]{4,}", text.lower())} - _LOOK_WORDS
+    named = {near for i, turn in enumerate(turns[:start])
+             if words & set(re.findall(r"[^\W\d_]{4,}", str(turn.get("text") or "").lower()))
+             for near in (i - 1, i, i + 1) if 0 <= near < start}
+    old = []
+    for i in (sorted(named) or range(start))[-OLD_TURNS:]:
+        at = said_at(turns[i])
+        when = f"{at.astimezone(now.tzinfo):%a %d %b %H:%M} " if at else ""
+        old.append({**turns[i], "when": when.strip()})
+    return old + turns[start:][-OLD_TURNS:]
+
+
+_SUM = re.compile(
+    r"\b(?:how\s+(?:much|many|long|far|old)|cost|percent|total|average|split|divided?|times|"
+    r"plus|minus|odds|probability|solve|calculate|work\s+out)\b|%", re.IGNORECASE)
+_COUNT = re.compile(r"\d|\b(?:two|three|four|five|six|seven|eight|nine|ten|dozen|twenty|"
+                    r"thirty|fifty|hundred|thousand|half|twice|double)\b", re.IGNORECASE)
+
+
+def needs_working_out(text: str) -> bool:
+    """Sums and puzzles: the quick model gets them wrong unless it thinks first."""
+    return bool(_SUM.search(text or "") and _COUNT.search(text or ""))
+
 
 # "My grandmother died" must switch the jokes off, and keep them off for the
 # next few turns: grief does not end because the next message is short.
