@@ -90,7 +90,7 @@ def daemon(config, monkeypatch):
     async def ask(params):
         d.asked.append(params["text"])
 
-    async def words(session_id, pcm, line=None):
+    async def words(session_id, pcm, line=None, *, last_resort=True):
         d.sent.append(pcm)
         return "what time is it", None
 
@@ -274,3 +274,115 @@ def test_a_warm_voice_line_is_used_once_and_a_dead_one_falls_back():
     assert len(dialled) == 2
     with pytest.raises(LookupError):
         lines.run("another voice", work, 2)
+
+
+# -- conversation: no name needed once they are talking --------------------
+class Voices:
+    """The lock knows the owner by loudness here: TALK passes, others do not."""
+
+    def score_owner(self, pcm):
+        return 0.5 if max(array.array("h", pcm)) > 2500 else 0.0
+
+
+def converse(daemon, *steps):
+    """Play sound, or run a step, through the daemon's own frame path."""
+    async def go():
+        daemon._caller = caller = CallListener(Spotter(), Plain())
+        for step in steps:
+            if callable(step):
+                await step()
+                continue
+            for frame in step:
+                await daemon._call_feed(caller, frame)
+                if daemon._call_task is not None and not daemon._call_task.done():
+                    await daemon._call_task
+        return caller
+    return asyncio.run(go())
+
+
+ASK = seconds(TALK, 1.5) + seconds(HUM, 1.8)
+
+
+@pytest.fixture
+def talker(daemon):
+    daemon.wake_guard.scorer = Voices()
+    daemon.wake_guard.armed = True
+    daemon._require_ipc_owner = lambda: None
+    return daemon
+
+
+def press(daemon, action="toggle"):
+    async def step():
+        daemon.pressed = await daemon._talk_switch({"action": action})
+    return step
+
+
+def test_after_an_answer_the_next_request_needs_no_name(talker):
+    converse(talker, CALL, ASK, seconds(HUM, 6), ASK, seconds(HUM, 6), ASK)
+    assert len(talker.asked) == 3 and talker.tones == [True]
+
+
+def test_the_conversation_ends_by_itself_and_says_so(talker):
+    converse(talker, CALL, ASK, seconds(HUM, 13), ASK)
+    assert len(talker.asked) == 1 and talker.tones == [True, False]
+    assert talker._talk is None
+
+
+def test_other_people_are_neither_answered_nor_scolded_in_a_conversation(talker):
+    other = seconds(tone(2000), 1.5) + seconds(HUM, 1.8)
+    converse(talker, CALL, ASK, other, ASK)
+    assert len(talker.asked) == 2 and talker.tones == [True]
+
+
+def test_people_talking_do_not_keep_a_conversation_open_for_ever(talker):
+    other = seconds(tone(2000), 1.5) + seconds(HUM, 1.8)
+    converse(talker, CALL, ASK, other * 5, seconds(HUM, 1))
+    assert talker._talk is None and len(talker.asked) == 1
+
+
+def test_goodbye_ends_it_without_asking_a_model(talker):
+    async def words(session_id, pcm, line=None, *, last_resort=True):
+        return "Thanks, that's all.", None
+
+    talker._wake_words = words
+    converse(talker, CALL, ASK, ASK)
+    assert talker.asked == [] and talker._talk is None
+
+
+@pytest.mark.parametrize("text, ends", [
+    ("That's all.", True), ("Okay, stop listening, Elaria.", True), ("Bye!", True),
+    ("That's all I know about it.", False), ("Say goodbye to Sam for me", False),
+    ("Is that everything on my list?", False)])
+def test_only_a_plain_goodbye_is_a_goodbye(text, ends):
+    from assistant.daemon import _GOODBYE
+
+    assert bool(_GOODBYE.match(text)) is ends
+
+
+def test_the_button_starts_and_stops_a_conversation(talker):
+    converse(talker, seconds(HUM, 1), press(talker), seconds(HUM, 60), ASK)
+    assert len(talker.asked) == 1 and talker._talk == "button"
+    converse(talker, press(talker), ASK)
+    assert talker.pressed == {"talking": False} and len(talker.asked) == 1
+    assert talker.tones == [True, False]
+
+
+def test_switching_off_while_they_talk_drops_what_was_said(talker):
+    caller = converse(talker, press(talker, "on"), seconds(HUM, 1), seconds(TALK, 1),
+                      press(talker, "off"), seconds(HUM, 2))
+    assert talker.asked == [] and not caller.listening and caller.request == b""
+
+
+def test_a_long_wait_keeps_one_second_of_sound(talker):
+    caller = converse(talker, press(talker, "on"), seconds(HUM, 100))
+    assert caller.listening and len(caller._heard) <= 32000
+
+
+@pytest.mark.parametrize("text, done", [
+    ("What time is it?", True), ("Remind me to call the bank tomorrow.", True),
+    ("Remind me to.", False), ("What about the", False), ("Open the browser and.", False),
+    ("Um.", False), ("I was thinking...", False)])
+def test_she_waits_longer_when_a_sentence_is_unfinished(text, done):
+    from assistant.early_words import sounds_finished
+
+    assert sounds_finished(text) is done

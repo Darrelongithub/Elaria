@@ -36,12 +36,14 @@ class CallListener:
     #: The end of her name, and her own tone, are not the request.
     TONE_S = 0.5
     #: How long to wait for the first word; the pause that ends a request; the most.
-    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.3, 30.0
+    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 30.0
+    #: The pause that is enough once the words so far sound like a whole request.
+    SHORT_PAUSE_S = 0.8
     #: People further off, or a television, are this much quieter than whoever
     #: is at the laptop. Without it a room with company never falls silent.
     FURTHER_OFF = 0.3
     #: A pause this long is worth turning into words while we wait for more.
-    BREATH_S = 0.5
+    BREATH_S = 0.4
     #: Less voice than this is a cough.
     WORD_S = 0.3
     #: Too little to know a voice by, so her name is counted in.
@@ -51,10 +53,33 @@ class CallListener:
         self.spotter, self.cleaner = spotter, cleaner
         self.threshold, self._window = float(threshold), bytes_for(window_s)
         self.request = b""
+        #: How loud the last speaker was, for `open` to know them again by.
+        self.near = 0.0
         self.reset()
+
+    def open(self, wait_s: float, *, near: float = 0.0, tone_s: float = 0.0) -> None:
+        """The floor is theirs without a call: they were already talking to her.
+
+        `near` is how loud they were; `tone_s` leaves room for a tone of hers.
+        """
+        self.forget()
+        self.listening = True
+        self._patience, self._tone, self._known = wait_s, tone_s, near
+
+    @property
+    def waited(self) -> float:
+        return self._elapsed
+
+    @property
+    def spoke(self) -> bool:
+        return self._said >= self.WORD_S
 
     def reset(self) -> None:
         self.listening = False
+        self._patience, self._tone, self._known = self.FIRST_WORD_S, self.TONE_S, 0.0
+        #: Set from outside when the words so far sound complete.
+        self.complete = False
+        self._began = 0.0
         self._before = bytearray()
         self._heard = bytearray()
         self._voice: deque[bool] = deque(maxlen=round(1.5 / FRAME_S))
@@ -76,7 +101,10 @@ class CallListener:
         # The speaker is the loud part of what was heard since her name.
         ranked = sorted(self._levels)
         near = ranked[int(len(ranked) * 0.9)] if len(ranked) >= 10 else 0.0
-        return level >= max(self.VOICE_RMS, near * self.FURTHER_OFF)
+        self.near = near or self._known
+        # They may have moved since last time, so that counts for half.
+        return level >= max(self.VOICE_RMS, near * self.FURTHER_OFF,
+                            self._known * self.FURTHER_OFF / 2)
 
     def feed(self, frame: bytes) -> str | None:
         voice = self._speaking(frame)
@@ -108,24 +136,33 @@ class CallListener:
     def _listen(self, frame: bytes, voice: bool) -> str | None:
         self._heard += frame
         self._elapsed += FRAME_S
-        if self._elapsed <= self.TONE_S:
+        if self._elapsed <= self._tone:
             # Still talking when the tone is over: "Elaria, what time is it?"
             self._straight_on = voice or (self._straight_on and self._silent < 0.2)
             self._silent = 0.0 if voice else self._silent + FRAME_S
         elif voice:
             self._said += FRAME_S
-            self._silent = 0.0
+            self._silent, self.complete = 0.0, False
             if self._first is None:
-                straight = self._straight_on and self._elapsed <= self.TONE_S + 0.25
+                self._began = self._elapsed
+                straight = self._straight_on and self._elapsed <= self._tone + 0.25
                 self._first = 0 if straight else len(self._heard) - len(frame)
             self._last = len(self._heard)
         else:
             self._silent += FRAME_S
-        spoke = self._said >= self.WORD_S
-        if (spoke and self._silent >= self.PAUSE_S) or self._elapsed >= self.MOST_S:
-            return self._finish("asked" if spoke else "nothing")
-        if not spoke and self._elapsed >= self.FIRST_WORD_S and self._silent >= self.WORD_S:
+        if self.spoke:
+            pause = self.SHORT_PAUSE_S if self.complete else self.PAUSE_S
+            if self._silent >= pause or self._elapsed - self._began >= self.MOST_S:
+                return self._finish("asked")
+            return None
+        if self._elapsed >= self._patience and self._silent >= self.WORD_S:
             return self._finish("nothing")
+        if self._first is None or self._silent >= self.PAUSE_S:
+            # A cough is not the start of a request, and a long wait is not kept.
+            self._first = self._last = None
+            self._said = 0.0
+            if self._elapsed > self._tone + 0.25:
+                del self._heard[:-bytes_for(1.0)]
         return None
 
     def _so_far(self) -> bytes:

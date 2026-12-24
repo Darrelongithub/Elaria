@@ -1154,6 +1154,14 @@ class GeminiClient:
             return
         assert_model_permitted(request["model"])
         dial(request["model"], request["voice_name"])
+        self.voice_catalogue()      # the first render of the day waits for this
+
+    async def warm_chat(self) -> None:
+        """Have the connection open before the question: a cold one adds a second."""
+        client = getattr(self._transport, "_client", None)
+        if self.mode == "live" and client is not None:
+            await asyncio.wait_for(
+                client.aio.models.get(model=self.config.model_for_role("chat")), 3.0)
 
     def generate_voice(self, text: str, *, voice: str | None = None,
                        correlation_id: str = "-",

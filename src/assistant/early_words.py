@@ -11,6 +11,19 @@ import asyncio
 import contextlib
 
 
+#: Nobody ends a request on one of these.
+_MORE = frozenset("""a about after also and are as at because before but by can could
+for from has have if in into is like my no not of on or our plus so than that the their then
+to um uh er erm hmm well was were when which while who will with would your""".split())
+
+
+def sounds_finished(text: str) -> bool:
+    """Would a listener start answering now? In doubt, no: they get more time."""
+    words = text.lower().split()
+    return (len(words) >= 2 and text.rstrip()[-1:] in ".?!" and not text.rstrip().endswith("..")
+            and words[-1].strip(".,?!\"'") not in _MORE)
+
+
 class EarlyWords:
     #: How long to wait for the last piece once they have finished.
     LAST_S = 2.5
@@ -60,12 +73,19 @@ class EarlyWords:
                 self._after_end += 1
                 self._news.set()
 
+    def finished(self) -> bool:
+        """Every word up to the last pause is here, and they sound complete."""
+        return self._all_in() and sounds_finished(" ".join(self._said))
+
+    def _all_in(self) -> bool:
+        # Every pause owes words, and the last pause owes the last ones.
+        return bool(self._todo.empty() and self._ended
+                    and len(self._said) >= self._ended and self._after_end)
+
     async def words(self) -> str:
         """Everything said, or "" if any piece of it is missing."""
         async def all_in() -> None:
-            # Every pause owes words, and the last pause owes the last ones.
-            while not (self._todo.empty() and self._ended
-                       and len(self._said) >= self._ended and self._after_end):
+            while not self._all_in():
                 self._news.clear()
                 await self._news.wait()
 

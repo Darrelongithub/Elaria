@@ -232,6 +232,11 @@ still approval-gated. 196 tests, all offline and keyless.
 
 ### Hands-free: "Elaria, ..."
 
+With `[hotword] anyone_can_call = true`, anybody's "Elaria" gets a tone and the floor, and the
+voice lock judges the request. After an answer she keeps listening for 12 seconds, no name
+needed; "that's all" or a quiet spell ends it with a falling tone. `assist conversation` (bind it to
+a key) switches a conversation on or off by hand; it ends by itself after two quiet minutes.
+
 `assist hotword enroll` learns your voice from five sentences (audio stays in memory; only a
 voiceprint is kept), then `assist hotword start`, or `[hotword] autostart = true`. Say her name
 and the request in one breath. Everything up to "that was you, calling her" is decided on the

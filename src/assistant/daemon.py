@@ -155,6 +155,14 @@ def _louder(frame: bytes, gain: float) -> bytes:
                              for s in samples)).tobytes()
 
 
+#: The whole request, nothing around it: "that's all I know" is not a goodbye.
+_GOODBYE = re.compile(
+    r"^\W*(?:(?:ok|okay|alright|thanks|thank you|elaria)\W+)*"
+    r"(?:(?:that'?s|that is|that'?ll be) (?:all|it|everything)(?: for now)?|stop listening"
+    r"|(?:good)?bye(?: bye)?|(?:go to|back to) sleep|we'?re done|i'?m done(?: talking)?)"
+    r"(?:\W+(?:thanks|thank you|elaria|for now))*\W*$", re.IGNORECASE)
+
+
 async def _already() -> bool:
     """`_wake_line` waits for a yes; a call that was heard already is one."""
     return True
@@ -456,6 +464,13 @@ class Daemon:
         #: Words while they talk, once the voice lock has passed on the start.
         self._call_early = None
         self._call_check: asyncio.Task | None = None
+        self._call_line_at = 0.0
+        #: In conversation: "called" (after a call was answered) or "button".
+        self._caller = None
+        self._talk: str | None = None
+        #: The switch only asks: the audio loop drops what was being heard.
+        self._talk_drop, self._talk_offs = False, 0
+        self._talk_left = self._talk_near = self._talk_near_now = self._talk_tone = 0.0
         self._call_checks = 0
         self._wake_listen_stop: asyncio.Event | None = None
         self._wake_listen_source: object | None = None
@@ -1297,6 +1312,7 @@ class Daemon:
             "hotword.start": self._hotword_start,
             "hotword.stop": self._hotword_stop,
             "hotword.purge": self._hotword_purge,
+            "talk": self._talk_switch,
             "privacy.status": self._privacy_status,
             "privacy.set": self._privacy_set,
             "privacy.toggle": self._privacy_toggle,
@@ -3520,7 +3536,21 @@ class Daemon:
                 caller.forget()
                 await self._call_over(None)
             return
+        if self._talk_drop:
+            self._talk_drop = False
+            if caller.listening:
+                caller.forget()
+                await self._call_over("switched off" if self._talk is None else None)
+        if self._talk is not None and not caller.listening:
+            if self.wake_guard._guest_door_blocked() or self.wake_guard._in_class_mode():
+                self._talk = None
+                return
+            caller.open(self._talk_left, near=self._talk_near, tone_s=self._talk_tone)
+            self._talk_tone = 0.0
+            self._call_dial()
+            await self._emit_capture_state("open", reason="in conversation")
         look = asyncio.ensure_future(asyncio.to_thread(caller.feed, frame))
+        waited = caller.waited
         try:
             event = await asyncio.shield(look)
         except asyncio.CancelledError:
@@ -3537,13 +3567,16 @@ class Daemon:
                 return
             self._wake_log("wake.called")
             self._track_task(asyncio.create_task(self._wake_chime()))
-            self._call_line = asyncio.ensure_future(self._wake_line(_already()))
-            self._call_checks = 0
+            self._call_dial()
             await self._emit_capture_state("open", reason="called by name")
         elif event == "nothing":
+            if self._talk is not None:
+                await self._talk_end("quiet")
             await self._call_over("nothing asked")
         elif event == "asked":
             request, voice = caller.request, caller.voice
+            self._talk_left = max(0.0, self._talk_left - waited)
+            self._talk_near_now = caller.near
             caller.forget()
             line, self._call_line = self._call_line, None
             early = await self._call_early_over()
@@ -3553,6 +3586,51 @@ class Daemon:
         elif caller.listening:
             self._call_ahead(caller)
 
+    #: How long a conversation outlives its last word: after a call, and when
+    #: it was switched on by hand.
+    TALK_S = {"called": 12.0, "button": 120.0}
+    #: An unused transcription line is not kept longer than this.
+    LINE_S = 25.0
+
+    def _call_dial(self) -> None:
+        """Open the transcriber's line. Nothing is sent on it here."""
+        if self._call_line is not None:
+            self._track_task(asyncio.ensure_future(self._drop_line(self._call_line)))
+        self._call_line = asyncio.ensure_future(self._wake_line(_already()))
+        self._call_line_at = time.monotonic()
+        self._call_checks = 0
+
+    async def _talk_end(self, why: str) -> None:
+        self._talk = None
+        self._wake_log("wake.talk_over", reason=why)
+        self._track_task(asyncio.create_task(self._wake_chime(yes=False)))
+
+    async def _talk_switch(self, params: dict) -> dict:
+        """The conversation button: on without her name, off at once."""
+        self._require_ipc_owner()
+        action = str(params.get("action") or "toggle")
+        if action not in ("on", "off", "toggle", "status"):
+            raise ValueError("talk needs on, off, toggle or status")
+        caller = self._caller
+        on = self._talk is not None or (caller is not None and caller.listening)
+        if action == "status" or action == ("on" if self._talk else "off" if not on else ""):
+            return {"talking": on}
+        if on and action != "on":
+            self._talk_drop = True
+            self._talk_offs += 1
+            await self._talk_end("switched off")
+            return {"talking": False}
+        if caller is None or not self.wake_guard.armed:
+            raise ValueError("her microphone is off; start it with: assist hotword start")
+        if self.wake_guard._guest_door_blocked() or self.wake_guard._in_class_mode():
+            raise PermissionError("not during class or show-off mode")
+        self._talk_drop = caller.listening
+        self._talk, self._talk_left = "button", self.TALK_S["button"]
+        self._talk_near, self._talk_tone = 0.0, 0.5
+        self._wake_log("wake.talk_on")
+        self._track_task(asyncio.create_task(self._wake_chime()))
+        return {"talking": True}
+
     #: Tries at knowing the voice before they finish, and more speech for each.
     CALL_CHECKS = 3
 
@@ -3560,7 +3638,14 @@ class Daemon:
         """Start on the words while they talk, if the voice lock already opens."""
         if self._call_early is not None:
             self._call_early.add(caller.fresh())
+            caller.complete = self._call_early.finished()
             return
+        if self._call_line is not None and not caller.spoke and (
+                time.monotonic() - self._call_line_at > self.LINE_S):
+            self._track_task(asyncio.ensure_future(self._drop_line(self._call_line)))
+            self._call_line = None
+        elif self._call_line is None and caller.spoke:
+            self._call_dial()
         check = self._call_check
         if check is not None:
             if not check.done():
@@ -3586,8 +3671,13 @@ class Daemon:
 
     async def _warm_voice(self) -> None:
         """Have her voice's line open by the time there is something to say."""
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(self.speech.warm_line)
+        async def chat() -> None:
+            warm = getattr(self.client, "warm_chat", None)
+            if warm is not None:
+                await warm()
+
+        await asyncio.gather(asyncio.to_thread(self.speech.warm_line), chat(),
+                             return_exceptions=True)
 
     async def _call_early_over(self):
         """Hand over whatever was started early, and stop checking."""
@@ -3616,11 +3706,13 @@ class Daemon:
         whole must pass too before they are acted on.
         """
         session_id = f"wake-{int(time.time() * 1000)}"
+        offs = self._talk_offs
         try:
             started = time.monotonic()
             if not await self._voice_passes(voice):
                 self._wake_log("wake.other_voice", session_id=session_id)
-                await self._wake_chime(yes=False)
+                if self._talk is None:      # in conversation, others may talk too
+                    await self._wake_chime(yes=False)
                 return
             text, confidence = "", None
             if early is not None:
@@ -3634,20 +3726,30 @@ class Daemon:
             else:
                 self._track_task(asyncio.create_task(self._warm_voice()))
             if not text:
+                # Two live tries heard nothing: a third, slower one won't either.
                 text, confidence = await self._wake_words(
-                    session_id, request, line if early is None else None)
+                    session_id, request, line if early is None else None,
+                    last_resort=early is None)
             self._wake_log("wake.words", session_id=session_id, early=early is not None,
                            ms=round((time.monotonic() - started) * 1000))
             text = self._strip_self_echo(text).strip()
             self._wake_log("wake.heard", session_id=session_id, chars=len(text))
             if not text:
-                await self._wake_chime(yes=False)
+                if self._talk is None:
+                    await self._wake_chime(yes=False)
+            elif _GOODBYE.match(text):
+                await self._talk_end("goodbye")
             elif self._wake_capture_busy() is None:
+                if offs == self._talk_offs:     # not switched off meanwhile
+                    self._talk = self._talk or "called"
+                    self._talk_left = self.TALK_S[self._talk]
+                    self._talk_near = self._talk_near_now
                 await self._ask({"text": text, "speak": True, "session_id": session_id,
                                  "voice_confidence": confidence})
         except Exception as exc:
             self._wake_log("wake.answer_failed", session_id=session_id,
                            error=type(exc).__name__)
+            await self._wake_chime(yes=False)
         finally:
             if early is not None:
                 await early.stop()
@@ -3743,7 +3845,8 @@ class Daemon:
 
         return called_by_name(self.speech.listener.hear(pcm, WAKE_SAMPLE_RATE) or "")
 
-    async def _wake_words(self, session_id: str, pcm: bytes, line=None) -> tuple[str, float | None]:
+    async def _wake_words(self, session_id: str, pcm: bytes, line=None, *,
+                          last_resort: bool = True) -> tuple[str, float | None]:
         """The fast live route, then this laptop (or batch) if that fails."""
         connectivity = self.dictation._connectivity()
         if not (connectivity and connectivity.is_offline):
@@ -3764,7 +3867,7 @@ class Daemon:
                 error=problem)
             self._wake_log("wake.live", session_id=session_id,
                            ms=round((time.monotonic() - started) * 1000))
-            if text:
+            if text or not last_resort:
                 return text, None
         return await asyncio.to_thread(self._wake_transcribe, session_id, pcm)
 
@@ -3815,7 +3918,7 @@ class Daemon:
             await self._emit_capture_state("unavailable",
                                            reason=f"hotword capture unavailable: {exc}"[:256])
             return
-        caller = await asyncio.to_thread(self._call_listener)
+        self._caller = caller = await asyncio.to_thread(self._call_listener)
         try:
             async for frame in source.frames():
                 if not guard.armed:
@@ -3890,6 +3993,7 @@ class Daemon:
             # nothing is filling. Its own closer emits the state.
             if self._wake_listen_source is not None:
                 self._wake_listen_abort("hotword capture ended")
+            self._caller = self._talk = None
             if caller is not None:
                 caller.forget()
             if source is not None:

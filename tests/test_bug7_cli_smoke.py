@@ -157,6 +157,7 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
         ["hotword", "start", "--unsafe-energy-test"],
         ["hotword", "enroll"],
         ["hotword", "learn"],
+        ["conversation"],
         ["hotword", "stop"],
         ["hotword", "purge"],
         ["dictate"],

@@ -2958,6 +2958,10 @@ def build_parser() -> argparse.ArgumentParser:
         "chain", nargs="?", default="all",
         choices=("console", "wake", "voice", "event", "all"),
         help="one chain, or all four")
+    talk_p = sub.add_parser(
+        "conversation", help="conversation on or off: talk to her without saying her name")
+    talk_p.add_argument("action", nargs="?", default="toggle",
+                        choices=["on", "off", "toggle", "status"])
     ptt_p = sub.add_parser("ptt", help="push-to-talk (bind press/release in Hyprland)")
     hotword_p = sub.add_parser(
         "hotword", help="wake-knock model (armed state, buffers, clips, watchdog)")
@@ -3853,6 +3857,11 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 0
 
+        if args.command == "conversation":
+            result = call(config.socket_path, "talk", {"action": args.action}, timeout=5.0)
+            print("In conversation: just talk." if result.get("talking")
+                  else "Conversation off. Say her name to start one.")
+            return 0
         if args.command == "ptt":
             action = args.action
             if action == "toggle":
