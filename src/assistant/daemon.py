@@ -47,7 +47,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
-from . import sight, tooluse, workings
+from . import helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
@@ -581,6 +581,7 @@ class Daemon:
                 mode=str(getattr(config, "gemini_mode", "mock")),
             )
         self._eye = sight.Eye()
+        self.helper = helper.Helper(config.section("helper"), socket=config.socket_path)
         self._nus_pointer = Pointer(
             self._nus_surface,
             config=config,
@@ -1343,6 +1344,7 @@ class Daemon:
             "file.inspect": self._file_inspect,
             "file.read": self._file_read,
             "ask": self._ask,
+            "desk.do": self._desk_do,
             "nus.point": self._nus_point,
             "phone.status": self._phone_status,
             "phone.inbox": self._phone_inbox,
@@ -3178,6 +3180,70 @@ class Daemon:
             reply = "I tried to look at your screen and couldn't. Nothing was circled."
         return reply, DESK_VIA, None
 
+    async def _job_for(self, text: str, recent: list[dict], *, offline: bool
+                       ) -> tuple[str, str, str | None] | None:
+        """Work that takes a while goes to the background; so do questions about it."""
+        if helper.STOP.match(text) and self.helper.jobs:
+            count = await self.helper.stop()
+            return ("Stopped it." if count == 1 else f"Stopped {count} jobs."), DESK_VIA, None
+        if helper.HOW_GOES.match(text) and self.helper.jobs:
+            return self.helper.progress(), DESK_VIA, None
+        if not helper.is_job(text):
+            return None
+        if offline:
+            return "That needs the internet and I'm offline, so I haven't started.", DESK_VIA, None
+        return self._start_job(text, recent)
+
+    def _start_job(self, text: str, recent: list[dict]) -> tuple[str, str, str | None]:
+        if self.showoff.status().get("active"):
+            return "Not while I'm showing off to other people.", DESK_VIA, None
+        said = "\n".join(f"{m.get('role')}: {str(m.get('text') or '')[:300]}" for m in recent[-4:]
+                         if str(m.get("via") or "") not in (DESK_VIA, "gemini-file", "gemini-screen"))
+        try:
+            job = self.helper.begin(text, said)
+        except RuntimeError:
+            return "I'm already on two jobs. Ask me again when one is done.", DESK_VIA, None
+        self._track_task(asyncio.create_task(self._finish_job(job)))
+        log_event("helper.started", detail=f"job={job.number}")
+        return "On it. I'll tell you when it's done.", DESK_VIA, None
+
+    async def _finish_job(self, job) -> None:
+        """Run it, then say how it ended, when nobody is mid-sentence."""
+        try:
+            outcome = await self.helper.run(job)
+        except Exception as exc:
+            log_event("helper.failed", level="error", detail=type(exc).__name__)
+            outcome = helper.Outcome(False, "I couldn't get that job going.", [])
+        log_event("helper.finished", verdict="done" if outcome.ok else "not done",
+                  detail=f"job={job.number}; files={len(outcome.files)}; s={time.monotonic() - job.began:.0f}")
+        if job.stopped:
+            return
+        text = outcome.said
+        if outcome.files:
+            self.desk.show([job.folder / name for name in outcome.files])
+        if self.disclosure.company():
+            text = "That job is finished." if outcome.ok else "That job didn't finish."
+        self.sessions.append("assistant", text, channel="job", via="claude-job", ts=iso_now())
+        await self.broadcast({"event": "job.finished", "id": job.number, "ok": outcome.ok})
+        for _ in range(20):
+            if not self._calling_now():
+                break
+            await asyncio.sleep(3)
+        if not self.presence.status().enabled:
+            await self._maybe_speak_reply(text, {"speak": True})
+
+    async def _desk_do(self, params: dict) -> dict:
+        """One command from a running background job. Checked here, not there."""
+        self._require_ipc_owner()
+        folder = Path(str(params.get("folder") or "")).resolve()
+        if not any(folder == job.folder.resolve() for job in self.helper.jobs.values()):
+            raise PermissionError("no such job is running")
+        if is_halted(self.config.socket_path.parent) or self.showoff.status().get("active"):
+            raise PermissionError("the laptop is not to be touched right now")
+        done = await asyncio.to_thread(self.desk.for_job, str(params.get("command") or ""), folder)
+        log_event("helper.laptop", verdict="done" if done.ok else "refused", detail=done.kind)
+        return {"text": done.text, "ok": done.ok}
+
     async def _do_instead(self, reply: str, text: str) -> tuple[str, str, str | None] | None:
         """"Just say circle the word blueprint": she understood, so she does it.
 
@@ -3212,11 +3278,13 @@ class Daemon:
             result = await self._generate(
                 tooluse.prompt(text, turns, screen=bool(self.desk.screen),
                                whatsapp=bool(self.desk.whatsapp),
-                               now=f"{datetime.now():%A %H:%M}"),
+                               now=f"{datetime.now():%A %H:%M}", jobs=self.helper.ready()),
                 purpose="user_turn", is_user_turn=True)
         except Exception as exc:        # it only helps; the chat turn still answers
             log_event("tooluse.failed", level="warn", detail=type(exc).__name__)
             return None
+        if self.helper.ready() and tooluse.wants_job(str(result.text or "")):
+            return self._start_job(text, recent)
         commands, ask = tooluse.read(str(result.text or ""))
         if commands:
             done = await asyncio.to_thread(self.desk.picked, commands, f"{before} {text}")
@@ -6619,6 +6687,12 @@ class Daemon:
             # "Elaria" / "hey Elaria" alone: a check-in. The settled terse line
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
+
+        if (reply is None and speaker == "owner" and self.helper.ready()
+                and not unparsed_command and not params.get("errand") and not self.desk.expecting()):
+            job = await self._job_for(route_text, prior_turns, offline=connectivity.is_offline)
+            if job is not None:
+                reply, via, model = job
 
         # Things nothing in this build can do are answered here, not improvised
         # by a model that would say "Done." (honesty.py). A question about the

@@ -87,6 +87,22 @@ def told_to_say(reply: str) -> list[str]:
     return list(dict.fromkeys(" ".join(f.split()) for f in found))[:3]
 
 
+def at_once(step) -> bool:
+    """Undone in a second, or only looks."""
+    if step.kind == "screen":
+        return step.args.get("do", "") in _SCREEN_AT_ONCE
+    return step.kind in _AT_ONCE or step.kind == "url"
+
+
+def wants_job(reply: str) -> bool:
+    """The model says this is a longer piece of work, not a command or a chat."""
+    m = re.search(r"\{.*\}", str(reply or ""), re.S)
+    try:
+        return json.loads(m[0]).get("job") is True if m else False
+    except (ValueError, AttributeError):
+        return False
+
+
 def sounds_like_a_job(text: str) -> bool:
     """Worth asking for a translation. Plain chat must not pay for one."""
     return (len(text) <= 300 and bool(_SOUNDS_LIKE_A_JOB.search(text))
@@ -94,7 +110,7 @@ def sounds_like_a_job(text: str) -> bool:
 
 
 def prompt(text: str, recent: list[tuple[str, str]], *, screen: bool, whatsapp: bool,
-           now: str) -> str:
+           now: str, jobs: bool = False) -> str:
     rows = COMMANDS + (SCREEN_COMMANDS if screen else ()) + (WHATSAPP_COMMANDS if whatsapp else ())
     listed = "\n".join(f"- {forms}   ({about})" for forms, about in rows)
     said = "\n".join(f"{who}: {what[:200]}" for who, what in recent[-4:]) or "(nothing)"
@@ -111,7 +127,10 @@ def prompt(text: str, recent: list[tuple[str, str]], *, screen: bool, whatsapp: 
         "- If a needed detail is missing, leave commands empty and put one short question in ask.\n"
         "- If it is conversation, a general question, or a job that is not listed, "
         "leave both empty.\n"
-        "Answer with JSON only: {\"commands\": [\"...\"], \"ask\": \"\"}\n\n"
+        + ("- If it is real work for an assistant (researching, making a file, finding something in the "
+           "browser, several steps that depend on each other), leave both empty and set job to true.\n"
+           if jobs else "")
+        + "Answer with JSON only: {\"commands\": [\"...\"], \"ask\": \"\"" + (", \"job\": false" if jobs else "") + "}\n\n"
         f"Now: {now}\nJust before:\n{said}\n\nThey said: {json.dumps(text, ensure_ascii=False)}")
 
 

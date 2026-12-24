@@ -36,7 +36,7 @@ class CallListener:
     #: The end of her name, and her own tone, are not the request.
     TONE_S = 0.5
     #: How long to wait for the first word; the pause that ends a request; the most.
-    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 30.0
+    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 60.0
     #: The pause that is enough once the words so far sound like a whole request.
     SHORT_PAUSE_S = 0.8
     #: People further off, or a television, are this much quieter than whoever

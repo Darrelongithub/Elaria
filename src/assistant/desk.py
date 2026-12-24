@@ -883,6 +883,16 @@ class Desk:
 
     # -- doing --------------------------------------------------------------
 
+    def expecting(self) -> bool:
+        """Mid-question: the next words are an answer, not a new request."""
+        return bool(self._waiting or self._pending)
+
+    def show(self, files: list[Path]) -> None:
+        """So "open it" means what was just made."""
+        order = {".html": 0, ".pdf": 1, ".md": 2}
+        self._shown = [{"path": str(f), "name": f.name} for f in sorted(
+            files, key=lambda f: order.get(f.suffix.lower(), 3)) if f.suffix.lower() in self.LOOK_AT]
+
     def handle(self, text: str) -> Result | None:
         if not self.enabled:
             return None
@@ -928,6 +938,24 @@ class Desk:
         if careful:
             return self._confirm(f"Do you mean: {', then '.join(commands)}?",
                                  lambda: self.perform(steps, ordered=True))
+        return self.perform(steps, ordered=True)
+
+    #: What a finished job may have opened for you: things to look at, not run.
+    LOOK_AT = frozenset({".html", ".md", ".txt", ".pdf", ".png", ".jpg", ".svg", ".csv"})
+
+    def for_job(self, command: str, folder: Path) -> Result:
+        """A command from a background job: only what is trivially undone."""
+        if m := re.fullmatch(r"(?:open|show)\s+(?:the\s+)?(?:file\s+)?[\"']?([^\"']+?)[\"']?", command.strip(), _I):
+            file = (folder / m[1]).resolve()
+            if file.is_file() and file.is_relative_to(folder.resolve()):
+                if file.suffix.lower() not in self.LOOK_AT:
+                    return Result("That kind of file isn't opened for a job.", False)
+                return self._do(Step("path", {"path": str(file), "name": file.name}))
+        steps = self.parse(command) if 0 < len(command) <= 200 else None
+        if not steps:
+            return Result("That isn't one of the commands. See the examples.", False)
+        if not all(tooluse.at_once(s) for s in steps):
+            return Result("Refused: that needs the user's own yes. Leave it and say so at the end.", False)
         return self.perform(steps, ordered=True)
 
     def perform(self, steps: list[Step], *, ordered: bool = False) -> Result:
@@ -1584,7 +1612,7 @@ CIRCLED = "There, I've circled it."
 CIRCLED_TOP = "There. It's on the screen more than once, so I circled the top one."
 #: Said often enough to have ready: her voice takes three seconds to make.
 SAID_OFTEN = (
-    CIRCLED, CIRCLED_TOP, "Muted.", "Next one.", "Back one.", "Playing.", "Paused.",
+    CIRCLED, CIRCLED_TOP, "On it. I'll tell you when it's done.", "Muted.", "Next one.", "Back one.", "Playing.", "Paused.",
     "Okay, I left it.", "No reminders set.", "Chrome is open.", "Spotify is open.",
     "youtube is open.", *(f"Volume {n}%." for n in range(10, 101, 10)),
     *(f"Brightness {n}%." for n in range(20, 101, 20)),

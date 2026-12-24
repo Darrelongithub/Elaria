@@ -817,6 +817,13 @@ DEFAULTS: dict = {
         "whatsapp": False,
         "country_code": "",
     },
+    # Whole jobs done in the background by Claude Code (helper.py). Off by default.
+    "helper": {
+        "enabled": False,
+        "browser": False,
+        "model": "claude-sonnet-5-6",
+        "command": "claude",
+    },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
         "enabled": False,

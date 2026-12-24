@@ -587,6 +587,17 @@ screen = false
 whatsapp = false
 country_code = ""
 
+[helper]
+# Whole jobs ("research X and make me a page about it") done in the background by
+# Claude Code, which must be installed and signed in here; it uses that plan's
+# limits, and the request and what it reads go to Anthropic. A job gets the web,
+# its own folder under ~/Elaria Jobs and her easily undone commands: no shell, no
+# mail, no clicking. browser also lets it open and read tabs in your own Chrome.
+enabled = false
+browser = false
+model = "claude-sonnet-5-6"
+command = "claude"
+
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
 enabled = false

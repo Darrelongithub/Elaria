@@ -519,6 +519,8 @@
     "src/assistant/daemon.py",
     "src/assistant/desk.py",
     "src/assistant/screen.py",
+    "src/assistant/helper.py",
+    "src/assistant/laptop_tool.py",
     "src/assistant/sight.py",
     "src/assistant/tooluse.py",
     "src/assistant/workings.py",
