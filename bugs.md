@@ -49,6 +49,7 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-A12 | `provider_router.py`, `cost.py` | Personality calls ledgered `is_user_turn=False`, `cost_usd=0.0`; provider rpm/tpm/tpd caps parsed, never enforced | OPEN |
 | BUG-B11 | `safety_journal.py`, `safety.py` | `JournalLog.verify()` overwrites duplicate action IDs; overwrite of dangling symlinks allowed | OPEN |
 | BUG-B12 | `hands/core.py`, test AST check | AST safety test misses `from subprocess import …`/subpackages; single-step mismatches double-counted to halt | OPEN |
+| BUG-C-LIVE | `console/src/shell.js`, `console/bridge.py` | The console on main could not connect: the bridge requires `configureTransport`/`onDraftEvent`, which the shell never had, so the live page showed only an error. The bridge also refused "open/send/read/can you…" before the daemon saw them and dropped `local-desk` and other newer replies as unrecognised. | FIXED 2026-12-24 (feat/screen-control); `live-contract-test.js` runs the real shell against the real contract. The installed Win+Space launcher is still pinned to an older commit. |
 | BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | FIXED earlier (row was stale) |
 | BUG-C6 | `alive/mirror.py`, `concierge.py` | Free/busy answers count past-due commitments (also leaks coarse past counts to strangers) | OPEN |
 

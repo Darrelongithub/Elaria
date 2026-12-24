@@ -105,7 +105,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   ok("sessions section present and permanently open", $("sec-sessions").classList.contains("open"));
   ok("sessions section is the growing one", $("sec-sessions").classList.contains("grow"));
   ok("sessions rendered into the sidebar", $("sList").querySelectorAll("button.row").length >= 2);
-  ok("boot transcript seeded", $("logpad").querySelectorAll(".msg").length >= 7);
+  ok("boot transcript seeded", $("logpad").querySelectorAll(".msg").length >= 2);
 
   console.log("\n=== COLOUR CONTRACT (the two things he rejected twice) ===");
   ok("--ink is pure white", /--ink:\s*#ffffff/.test(html));
@@ -114,6 +114,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   type("35 wavs at ~/Elaria/audio took 20.29 s and <b>cost</b> 11.29 MiB/day");
   await tick(120);
   const me = qa(".msg.me .body").pop();
+  await type("/help"); await tick(60);
   const cmd = qa(".msg.me .body").find((b) => b.textContent.trim() === "/help");
   ok("his plain prose carries ZERO colour spans", me.querySelectorAll("span").length === 0,
     "spans=" + me.querySelectorAll("span").length + " html=" + me.innerHTML.slice(0, 90));

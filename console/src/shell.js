@@ -358,7 +358,7 @@
     if (!t._orbDone) { t._orbDone = done; t.addEventListener('animationend', done, { once: true }); setTimeout(done, 450); }
   }
   function pulseVoice(ms) {
-    if (busy || forcedOffline) return;
+    if (realOnly || busy || forcedOffline) return;
     clearInterval(voiceTimer); // labelled synthetic levels below, never a speech request
     const end = performance.now() + ms;
     voiceTimer = setInterval(() => {
@@ -412,6 +412,33 @@
     cur().msgs.forEach((m) => el.pad.append(msgEl(m.r, m.t, m.ts, m.attribution)));
     pinned = true; el.log.scrollTop = el.log.scrollHeight; el.jump.hidden = true;
     $('sname').textContent = '~/sessions/' + cur().name;
+    renderStarters();
+  }
+
+  /* things to try: shown until this session has a message from the user */
+  const STARTERS = ['What did I work on this week?', 'Open the calculator', 'What windows are open?',
+    'Find my latest download', 'Remind me in 20 minutes to stretch', 'What reminders do I have?'];
+  function renderStarters() {
+    const box = $('starters');
+    box.hidden = cur().msgs.some((m) => m.r === 'me');
+    if (box.hidden || box.childElementCount) return;
+    STARTERS.forEach((t) => box.append(choice(t, t)));
+  }
+  function choice(label, text) {
+    const b = h('button', 'try', label); b.type = 'button';
+    b.addEventListener('click', () => { if (busy) return; clearChoices(); run(text); el.ta.focus(); });
+    return b;
+  }
+
+  /* when she waits for a yes, offer it as buttons; they send exactly the word shown */
+  const ASKS = /(?:Send it\?|Say yes and I will\.|something\.)$/;
+  const clearChoices = () => qa('.choices').forEach((n) => n.remove());
+  function offerChoices(text) {
+    clearChoices();
+    if (!/\?/.test(text) || !ASKS.test(text.trim())) return;
+    const box = h('div', 'choices'); box.setAttribute('role', 'group'); box.setAttribute('aria-label', 'Answer her');
+    box.append(choice('Yes', 'yes'), choice('No', 'no'));
+    el.pad.append(box); pin();
   }
   el.log.addEventListener('scroll', () => {
     pinned = el.log.scrollHeight - el.log.scrollTop - el.log.clientHeight < 80;
@@ -922,7 +949,7 @@
       if (s === 'speaking') return out('Speaking follows output levels only; synthetic cadence is not speech.');
       forcedOffline = s === 'offline'; setState(s); } },
     { n: 'notify', u: '/notify TEXT', d: 'preview the mini-orb notification', f: (a) => notify({ text: a || 'Elaria here. I look like this when I have something to say.', speak: true, log: false }) },
-    { n: 'sim', u: '/sim', d: 'synthetic voice on or off, so her orb is not frozen', f: () => { simOn = !simOn; if (V) V.simulate(simOn); syncOrb();
+    { n: 'sim', u: '/sim', d: 'synthetic voice on or off, so her orb is not frozen', f: () => { if (realOnly) return out('Simulated voice is off while she is connected.'); simOn = !simOn; if (V) V.simulate(simOn); syncOrb();
       out('simulated voice ' + (simOn ? '[ON]' : '[OFF]') + (simOn ? ' — her orb moves with no wire attached.' : '')); } },
     { n: 'sidebar', u: '/sidebar', d: 'hide or show the left sidebar   (alt+K)', f: () => toggleSb() },
     { n: 'orb', u: '/orb', d: 'hide or show her orb rail   (alt+B)', f: () => toggleOrb() },
@@ -1186,6 +1213,7 @@
     await typeInto(body, text);
     body.classList.remove('typing'); el.log.removeAttribute('aria-busy'); skip = false;
     pushTo(s, 'ai', text, rep && rep.attribution);
+    if (s === cur()) offerChoices(text);
     pin();
     if (!document.hasFocus() || document.hidden) { away = text; document.title = '\u25cf Elaria'; }
   }
@@ -1209,9 +1237,10 @@
       '\n\nkeys: alt+1 transcript · alt+2 memory · alt+3 audio · alt+K sidebar · alt+B orb · alt+N new · alt+0 font · esc close/skip\n\nanything that is not a command is a sentence, and a sentence comes to me.';
   }
   async function send(text) {
-    if (!daemon && wireRequested) return out('[WARN] daemon wire unavailable — no turn sent and no stub reply.');
+    if (!daemon && wireRequested) return out('[WARN] daemon wire unavailable — Elaria isn\u2019t connected, so nothing was sent.');
     if (forcedOffline) return out('[WARN] I am marked offline. /state idle wakes me.');
     if (busy) return out('still answering the last one. Esc skips ahead.');
+    $('starters').hidden = true; clearChoices();
     clearHandsAsk();
     clearUndo('New chat input invalidated the previous review; prepare fresh.');
     const s = cur();
@@ -1230,7 +1259,7 @@
       await deliver(rep, s);
     } catch (err) {
       if(text.toLowerCase().startsWith('hands ')) {handsError('Hands unavailable/outcome unknown; no replay.');return;}
-      const message = '[BROKEN] the daemon call failed: ' + ((err && err.message) || 'unknown error');
+      const message = '[BROKEN] That didn\u2019t reach her: ' + ((err && err.message) || 'unknown error');
       el.pad.append(msgEl('err', message, null, err && err.attribution));
       pushTo(s, 'err', message, err && err.attribution); pin();
     } finally { busy = false; settle(); }
@@ -1250,7 +1279,7 @@
   el.ta.addEventListener('input', () => {
     autosize(); tab.base = null; calmWants();
     if (busy || forcedOffline || micPipelineLive()) return;
-    if (el.ta.value.trim()) { setState('listening'); setLevels('input', .3 + Math.random() * .55); }
+    if (el.ta.value.trim()) { setState('listening'); if (!realOnly) setLevels('input', .3 + Math.random() * .55); }
     clearTimeout(typingT); typingT = setTimeout(settle, 2200);
   });
   el.form.addEventListener('submit', (e) => {
@@ -1299,7 +1328,8 @@
      localhost only, no key, no traffic leaves the machine. */
   const WIRE_V = 1;
   let wireRequested = false;  // attaching a wire never silently falls back to standalone stubs
-  function attachSocket(url) {
+  let realOnly = false;       // configureTransport({simulate:false}): nothing synthetic may move the orb
+  function attachSocket(url, hooks = {}) {
     url = url || 'ws://127.0.0.1:8744/elaria';
     const endpoint = new URL(url);
     if (!['ws:', 'wss:'].includes(endpoint.protocol)
@@ -1315,9 +1345,13 @@
       ws.onopen = () => {
         ws.send(JSON.stringify({ t: 'hello', v: WIRE_V, client: 'console', caps: ['text', 'state', 'transcript', 'audio', 'memory', 'capture.levels', 'capture.state'] }));
       };
-      ws.onmessage = (ev) => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } route(m); };
+      ws.onmessage = (ev) => {
+        let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+        try { if (!hooks.onFrame || hooks.onFrame(m) !== false) route(m); }
+        catch (e) { try { if (ws) ws.close(); } catch (x) { /* already closing */ } }  // a frame off contract ends this connection
+      };
       ws.onclose = () => {
-        ws = null;
+        ws = null; if (hooks.onDisconnect) hooks.onDisconnect();
         pend.forEach((finish) => finish({ error: 'wire disconnected; a submitted turn may still complete. Inspect the daemon conversation before repeating it. No automatic replay.' }));
         pend.clear(); window.ElariaShell.disconnect(); retry();
       };
@@ -1329,11 +1363,15 @@
       if (m.t === 'hello-ok') {
         if (m.v !== WIRE_V) { dead = true; ws.close(); window.ElariaShell.disconnect(); return; }
         tries = 0;  // reset only AFTER a real handshake, not every failed TCP reconnect
-        return window.ElariaShell.connect({ name: m.name || 'daemon', send: sendOver, decideUndo, handsControl });
+        return window.ElariaShell.connect({ name: m.name || 'daemon', send: sendOver, decideUndo, handsControl,
+          ...(hooks.sendDraft ? { sendDraftCommand } : {}) });
       }
       if (m.t === 'undo-privacy') { undoPrivate = m.allowed === true; if (undoCard) { undoCard.allowed = m.allowed === true; if (!undoCard.allowed) hideUndo(); } return; }
       if (m.t === 'reply') { const p = pend.get(m.id); pend.delete(m.id); if (p) { if (m.undo_review) undoPrivate = true; p(m); } return; }
-      if (m.t === 'state') return window.ElariaShell.setState(m.name);   // unknown names THROW inside
+      if (m.t === 'state') {
+        if (BASE_STATE[m.name]) return;                 // the draft feed itself drives these two
+        return window.ElariaShell.setState(m.name === 'error' ? 'idle' : m.name);   // unknown names THROW inside
+      }
       if (m.t === 'levels') return window.ElariaShell.levels(m.role, m.level);
       if (m.t === 'capture-state') return window.ElariaShell.captureState(m.name, m.reason);
       if (m.t === 'notify') return window.ElariaShell.notify({ text: m.text || '', speak: !!m.speak });
@@ -1366,6 +1404,12 @@
         ws.send(encoded);
         setTimeout(() => { if (pend.delete(id)) rej(new Error('daemon went quiet')); }, 45000);
       });
+    }
+    // The gate checks the verb and that the draft is still pending. The verdict
+    // arrives as a draft.resolved event, so there is no answer to wait for here.
+    async function sendDraftCommand(m) {
+      if (!ws || ws.readyState !== 1) throw new Error('wire not open');
+      hooks.sendDraft(m.command, m.draft_id, (line) => ws.send(line));
     }
     function handsControl(control) {
       return new Promise((res,rej)=>{
@@ -1403,7 +1447,7 @@
       syncOrb();
       lamps(); settle();
       notify({ text: 'Daemon connected' + (adapter.name ? ': ' + adapter.name : '') + '.', log: false });
-      out('[OK] wire up. replies use the attached adapter; each pane keeps its own data status.');
+      out('[OK] Connected to her.');
     },
     disconnect() {
       clearHandsAsk();
@@ -1415,7 +1459,15 @@
       notify({ text: 'Lost the daemon wire. Marked offline until it returns.', log: false });
     },
     notify(o) { notify(o || {}); },
-    attachSocket(url) { return attachSocket(url); },
+    attachSocket(url, hooks) { return attachSocket(url, hooks); },
+    configureTransport(o) {
+      if (!o || o.simulate !== false) return false;
+      realOnly = true; wireRequested = true; simOn = false;
+      if (V) V.simulate(false);
+      syncOrb();
+      return true;
+    },
+    onDraftEvent(e) { return e.event === 'draft.resolved' ? draftResolveFrame(e) : draftFrame(e); },
     say(text) { if (!busy) { const s = cur(); busy = true; deliver(text, s).finally(() => { busy = false; settle(); }); } },
     // unknown names THROW (IF-4: no silent default). Derived phone states are refused here —
     // they exist only while their signals do, so nothing can paint one by hand.
@@ -1444,18 +1496,8 @@
   /* boot */
   function seed() {
     const s = newSession('boot');
-    const now = Date.now();
-    const B = [
-      ['sys',  'elaria console shell v6 — ' + new Date().toLocaleString() + ' — type /help for commands'],
-      ['sys',  'lamps   console [ON]   daemon [NOT CONNECTED]   voice [NOT CONNECTED]   wire [ABSENT]'],
-      ['note', 'colour key — green her · white you · orange names and numbers · blue system · violet aside · amber not-yet · red broken · ice paths · acid commands'],
-      ['note', 'layout — sessions, transcript, memory, audio and draft review in the left sidebar. her orb in a proportional panel on the right, yielding on narrow screens. the centre is the chat, always. transcript opens full screen across the chat and the orb; the sidebar stays exactly where it is.'],
-      ['note', 'notification — when she wants you, a mini orb pops top right with her name and the message. /notify fires one so you can see it.'],
-      ['note', 'Local shell preview — not a model answer.\n\nThe wide orb panel is proportional; narrow screens prioritise chat. /demo displays marked sample rows; /notify demonstrates the local notification surface. These do not prove daemon feed or messaging capabilities.'],
-      ['me',   '/help'],
-      ['sys',  cmdHelp()]
-    ];
-    B.forEach(([r, t], i) => s.msgs.push({ r, t, ts: now - (B.length - i) * 4000 }));
+    s.msgs.push({ r: 'sys', t: 'Tell her what you want done, in your own words. /help lists the console\u2019s own commands.', ts: Date.now() });
+    s.msgs.push({ r: 'note', t: 'colour key — green her · white you · orange names and numbers · blue system · violet aside · amber not-yet · red broken · ice paths · acid commands', ts: Date.now() });
     save();
   }
   function boot(fresh) {

@@ -461,3 +461,16 @@ table.grid tr[hidden] { display: none; }
 .draft-actions button[data-draft-act="reject"]  { color: var(--err); border-color: rgba(255, 107, 90, .32); }
 .draft-actions button[disabled] { opacity: .55; cursor: default; }
 .draft-err { margin: 6px 0 0; color: var(--err); font-size: 10.5px; }
+
+/* things to try, and her yes/no */
+.starters, .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.starters { max-width: 940px; margin: 0 auto 12px; }
+.choices { margin: -8px 0 22px 15px; }
+.starters[hidden] { display: none; }
+.try { padding: 7px 13px; border: 1px solid var(--line); border-radius: 999px; background: rgba(121, 189, 224, .06);
+  color: var(--dim); font-size: 12.5px; cursor: pointer; transition: color .15s, border-color .15s, background .15s; }
+.try:hover { color: var(--ink); border-color: var(--name); background: rgba(255, 138, 43, .1); }
+.choices .try { min-width: 76px; color: var(--ink); }
+.choices .try:first-child { border-color: var(--her); background: rgba(98, 227, 155, .12); }
+/* an empty panel needs no label saying so; the open panel explains itself */
+.sec:not(.open) .badge.st, .sec:not(.open) .badge.cp { visibility: hidden; }

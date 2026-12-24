@@ -254,6 +254,19 @@ No model call for any of these, and each reply reports what was checked afterwar
 - Reminders, alarms and timers, once or repeating (daily, on set weekdays, every few hours). The popup never shows the content (the
   notification privacy rule); her voice says it, or ask "what was my reminder?".
 - Playbooks: after something works, "save that as study mode", then "study mode".
+- Screen control (`[desk] screen = true`): "click Save in Kate", "type hello in the
+  search box", "press ctrl+s", "scroll down", "switch to Chrome", "move it to
+  workspace 3", or a whole job: "in kcalc, work out 12 times 9". Controls are
+  pressed by name through the accessibility bus. Sending, deleting, paying and the
+  like wait for a yes; terminals, password managers and password boxes are refused.
+  SUPER+Escape stops a job between steps. A whole job sends that window's button
+  names and box contents to Gemini, except in chat, mail and bank windows. An
+  ordinary Chrome window hides its controls unless started with
+  `--force-renderer-accessibility`.
+- WhatsApp (`[desk] whatsapp = true`): "Mum's number is 0712 345 678", then
+  "WhatsApp Mum: on my way". She reads it back and sends only after a yes, from her
+  own browser window, which needs linking to your phone once. Tested against a
+  stand-in page only, not yet against the real WhatsApp.
 
 She asks only when the request can't be done without the answer (a reminder with no time).
 `assist tasks` shows time, model calls and questions asked for each request.

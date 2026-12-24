@@ -574,6 +574,14 @@ ttl_ms = 12000
 # volume, brightness, media, screenshots, reminders and playbooks. No model is
 # involved and file names never leave the machine. Off by default.
 enabled = false
+# Press buttons, type, scroll and move windows by name (needs desk.enabled).
+# A job given to a window ("in the calculator, work out 12 times 9") sends that
+# window's button names and box contents to the chat model; single steps don't.
+screen = false
+# WhatsApp messages from Elaria's own browser window (needs desk.screen). Every
+# message is read back and waits for a yes. country_code turns 07... into +2547...
+whatsapp = false
+country_code = ""
 
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

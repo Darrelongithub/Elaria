@@ -250,12 +250,11 @@ def reply_message(result: dict, request_id: int) -> dict:
         reply['error'] = '[EMPTY] No text reply from the daemon.'
     elif len(result['reply'].encode('utf-8')) > MAX_FRAME // 2:
         reply['error'] = '[BOUND] Reply exceeds the bridge display limit; not truncated.'
-    elif via in {'gemini', 'gemini-unparsed-command', 'showoff'} and result.get('model'):
+    elif (via == 'showoff' or re.fullmatch(r'gemini(-[a-z-]+)?', via)) and result.get('model'):
         reply.update(text=result['reply'], provenance='live-model')
-    elif via in {'local-intent', 'local-memory', 'local-awareness', 'local-hotword-checkin',
-                 'guest-deflection', 'showoff-refusal'}:
-        reply.update(text='[LOCAL DAEMON — not a model answer]\n' + result['reply'],
-                     provenance='local-daemon')
+    elif via in {'errand', 'guest-deflection', 'showoff-refusal'} or re.fullmatch(r'local-[a-z-]+', via):
+        # Done in plain code. Where it came from travels beside the reply, not in it.
+        reply.update(text=result['reply'], provenance='local-daemon')
     else:
         reply['error'] = '[UNCONFIRMED] Unrecognised reply provenance; not a model answer.'
     return reply
@@ -321,25 +320,11 @@ CAPABILITIES = {
     'organise': 'Existing configured-root index/plan building; metadata writes, no apply here.',
 }
 BRIDGE_FACTS = (
-    'Bridge facts: text-only; no speech, file reader, calendar or messaging-send adapter. '
+    'Bridge facts: text-only; no speech. What she can do is decided by the daemon, not here. '
     'Status, console.say and the explicit undo prepare/apply review seam are the only RPCs used. '
     'Registry entries describe routes, not current readiness or permission. '
     'No prior model claim is confirmed. This answer does not probe or execute the daemon.'
 )
-CAPABILITY_QUERY = re.compile(
-    r"^(?:(?:what|which)\s+(?:can|could|do|will)\s+you\b|"
-    r"what\s+are\s+your\s+(?:capabilities|abilities|functions)\b|"
-    r"(?:can|could|would|will)\s+you\b|are\s+you\s+able\b|"
-    r"do\s+you\s+(?:support|have\s+access|know\s+how)\b)"
-)
-# Explicit finite request frames, NOT a semantic classifier or all-paraphrase guarantee.
-UNREGISTERED_REQUEST = re.compile(
-    r"^(?:please\s+)?(?:open|read|analyse|analyze|summarise|summarize|inspect|review|load|scan|"
-    r"schedule|reschedule|book|send|text|email|message|whatsapp|dm|notify|reply|"
-    r"create|delete|move|rename|copy|execute|run|install|launch|browse|download|upload|call)\b|"
-    r"^(?:please\s+)?(?:check|show|manage|update|access|what(?:'s| is))\b.*\bcalendar\b"
-)
-
 
 def capability_boundary(text):
     """Return only static registry/bridge facts, or None for the existing conversational path.
@@ -349,25 +334,18 @@ def capability_boundary(text):
     """
     if observed_intent(text):
         return None
-    normalized = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(),
-                        flags=re.IGNORECASE)
-    normalized = ' '.join(normalized.casefold().split()).rstrip('?.!')
-    namespace = re.match(r'^(capability|capabilities|help)(?:\s+(.*))?$', normalized)
-    question = CAPABILITY_QUERY.match(normalized)
-    unsupported = UNREGISTERED_REQUEST.search(normalized)
-    if not (namespace or question or unsupported):
+    # Requests used to be refused here before the daemon saw them ("open", "send",
+    # "can you..."). It now does many of them, and refuses the rest itself.
+    normalized = ' '.join(text.casefold().split()).rstrip('?.!')
+    namespace = re.match(r'^(capability|capabilities)(?:\s+(.*))?$', normalized)
+    if not namespace:
         return None
-    name = namespace[2] if namespace else None
-    if not name and question:
-        simple = re.fullmatch(r'(?:can|could|would|will) you (\w+)', normalized)
-        name = simple[1] if simple else None
+    name = namespace[2]
     if name in CAPABILITIES:
         heading = 'Registered route (not execution or readiness):'
         entries = [name]
     else:
-        heading = ('Capability boundary: unregistered requests are refused; no prior prose claim is confirmed. '
-                   'Fresh-file analysis, calendar and messaging-send requests are refused here. '
-                   'Registered routes only:')
+        heading = 'Registered routes; anything else is passed to the daemon, which says what it cannot do:'
         entries = list(CAPABILITIES)
     return ('[BRIDGE REGISTRY — deterministic, no model call]\n' + heading + '\n' +
             '\n'.join(f'- {name}: {CAPABILITIES[name]}' for name in entries) + '\n' + BRIDGE_FACTS)

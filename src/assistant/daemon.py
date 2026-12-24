@@ -3046,8 +3046,69 @@ class Daemon:
             return f"I found {found['name']}, but got no answer about it.", DESK_VIA, None
         return f"{answer}\n(From {found['name']}.)", "gemini-file", result.model
 
+    async def _drive_for(self, text: str, *, offline: bool
+                         ) -> tuple[str, str, str | None] | None:
+        """Do a job inside one named window: look, plan, act, look again."""
+        found = await asyncio.to_thread(self.desk.screen_goal, text)
+        if found is None:
+            return None
+        from . import screen as hands
+
+        window, goal = found
+        name = self.desk.screen.title(window)
+        if hands.PRIVATE.search(f"{window.get('class', '')} {window.get('title', '')}"):
+            return (f"I don't send what's in {name} to Gemini, so I can't plan a job there. "
+                    "Tell me one step at a time, like \"click Search\".", DESK_VIA, None)
+        if offline:
+            return ("I need Gemini to plan that and I'm offline. One step at a time still works.",
+                    DESK_VIA, None)
+        never = list(self.config.section("privacy").get("never_send_to_cloud") or [])
+        done, stops, model = [], self.desk.stops, None
+        for _ in range(4):
+            try:
+                controls = await asyncio.to_thread(self.desk.screen_controls, window, never)
+                result = await self._generate(
+                    hands.plan_prompt(goal, name, controls, done),
+                    purpose="user_turn", is_user_turn=True)
+            except hands.Refused as exc:
+                return " ".join([*done[-1:], str(exc)]), DESK_VIA, model
+            except TimeoutError:
+                return (f"Gemini didn't answer in time. I got this far: "
+                        f"{' '.join(done) or 'nothing yet.'}", DESK_VIA, model)
+            model = result.model
+            plan = hands.read_plan(str(result.text or ""), len(controls))
+            if self.desk.stops != stops:
+                return f"Stopped. So far: {' '.join(done) or 'nothing.'}", DESK_VIA, model
+            if plan is None:
+                return (f"I couldn't work out safe steps for that in {name}. So far: "
+                        f"{' '.join(done) or 'nothing changed.'}", DESK_VIA, model)
+            if not plan["steps"]:
+                # Its words are a claim; the boxes are what was actually read.
+                holds = [c["holds"] for c in controls if c.get("holds")]
+                shown = f" {name} shows: {holds[0][:120]}" if len(holds) == 1 else ""
+                if plan["done"] and done:
+                    return f"I did those steps in {name}.{shown or ' ' + plan['say']}".strip(), "gemini-screen", model
+                return plan["say"] or f"I can't do that in {name}.", "gemini-screen", model
+            made = await asyncio.to_thread(self.desk.screen_steps, window, controls, plan["steps"])
+            done.append(made.text)
+            if not made.ok or made.asked:
+                return made.text, DESK_VIA, model
+            if plan["done"]:
+                # Reading the result is plain code; no second model call for it.
+                try:
+                    after = await asyncio.to_thread(self.desk.screen_controls, window, never)
+                except hands.Refused:
+                    after = []
+                holds = [c["holds"] for c in after if c.get("holds")]
+                return (f"I did those steps in {name}. It shows: {holds[0][:120]}" if len(holds) == 1 else
+                        f"I did those steps in {name}. The last: {made.text}"[:300]), "gemini-screen", model
+        return (f"I stopped after four rounds in {name} without being sure it's finished. "
+                "Have a look.", DESK_VIA, model)
+
     def _desk_areas(self) -> frozenset:
-        return DESK_AREAS if self.desk.enabled else frozenset()
+        extra = {name for name, on in (("screen", self.desk.screen),
+                                       ("whatsapp", self.desk.whatsapp)) if on}
+        return DESK_AREAS | extra if self.desk.enabled else frozenset()
 
     def _wake_reminders(self) -> None:
         """Called from the desk's worker thread when a reminder is added."""
@@ -4337,6 +4398,7 @@ class Daemon:
         also means the reply cannot wait on the boot-time ack cache warm.
         """
         if params.get("cancel"):
+            self.desk.stops += 1            # the same key halts a job on the screen
             # Not a dispatch entry: a cancel rides ptt.stop with a flag, so the
             # bind needs no second route (and the handler table stays honest).
             return await self._cancel_dictation(
@@ -6080,6 +6142,8 @@ class Daemon:
                 reply, via = done.text, DESK_VIA
         if reply is None and self.desk.enabled and not params.get("errand"):
             read = await self._read_for(route_text, offline=connectivity.is_offline)
+            if read is None:
+                read = await self._drive_for(route_text, offline=connectivity.is_offline)
             if read is not None:
                 reply, via, model = read
         refusal = (no_path_request(route_text, able=self._desk_areas())

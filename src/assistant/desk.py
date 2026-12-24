@@ -31,8 +31,10 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from . import screen as hands
 from .discovery import EXCLUDED_DIRNAMES
 from .safety import expand, is_protected
+from .whatsapp import NotLinked, WhatsApp
 
 #: Areas of `honesty.NO_PATH` this module takes over when it is enabled.
 AREAS = frozenset({"reminders", "sound", "apps", "files"})
@@ -223,15 +225,14 @@ _FILLER = {"my", "the", "a", "an", "file", "files", "folder", "project", "docume
 # -- when -----------------------------------------------------------------------
 
 _NUMBERS = {w: i for i, w in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-    "fifteen sixteen seventeen eighteen nineteen twenty".split())}
+    ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"])}
 _NUMBERS |= {"thirty": 30, "forty": 40, "forty-five": 45, "fifty": 50, "sixty": 60,
              "ninety": 90, "a": 1, "an": 1}
 _NUM = r"(?:\d+(?:\.\d+)?|" + "|".join(sorted(_NUMBERS, key=len, reverse=True)) + r")"
 _UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 _SPAN = re.compile(rf"\b(half\s+an\s+hour|({_NUM})[\s-]*(seconds?|secs?|minutes?|mins?|hours?|"
                    r"hrs?|days?|weeks?)(\s+and\s+a\s+half)?)\b", _I)
-_DAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
+_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 _DAY = re.compile(r"\b(?:on\s+|this\s+|next\s+)?(today|tonight|tomorrow|" + "|".join(_DAYS)
                   + r")(?:\s+(morning|afternoon|evening|night))?\b"
                   r"|\b(?:in\s+the|this)\s+(morning|afternoon|evening)\b", _I)
@@ -461,8 +462,8 @@ class Desktop:
                         head = path.read_text(errors="replace").split("\n[Desktop Action")[0]
                     except OSError:
                         continue
-                    name = re.search(r"^Name=(.+)$", head, re.M)
-                    if name and not re.search(r"^(?:NoDisplay|Hidden)=true", head, re.M):
+                    name = re.search(r"^Name=(.+)$", head, re.MULTILINE)
+                    if name and not re.search(r"^(?:NoDisplay|Hidden)=true", head, re.MULTILINE):
                         self._apps.setdefault(path.stem, name.group(1).strip())
         return self._apps
 
@@ -561,6 +562,7 @@ class Result:
     asked: bool = False
     steps: int = 1
     kind: str = ""
+    again: bool = False          # nothing was touched; safe to try once more
 
 
 _LEAD = re.compile(
@@ -645,6 +647,16 @@ class Desk:
         self.index = HomeIndex(
             Path(config.data_dir) / "desk-index.json", self.home,
             protected=config.section("policy").get("protected") or [])
+        self.screen = self.whatsapp = None
+        if self.enabled and config.section("desk").get("screen") is True:
+            self.screen = hands.Screen()
+        if self.screen and config.section("desk").get("whatsapp") is True:
+            self.whatsapp = WhatsApp(Path(config.data_dir), self.desktop, self.screen,
+                                     country=config.section("desk").get("country_code") or "")
+        #: (asked at, what a yes does, what a non-yes text does or None)
+        self._waiting: tuple | None = None
+        #: Raised by the cancel key; a running job stops before its next step.
+        self.stops = 0
         self._shown: list[dict] = []
         self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
@@ -655,6 +667,12 @@ class Desk:
         """The steps of a request, or None if any part is not ours."""
         text = re.sub(r"^(.*?)\b(?:find|locate)\s+(?:me\s+)?(.+?)\s+and\s+open\s+(?:it|them)\b",
                       r"\1open \2", text, flags=_I)
+        if self.screen and not re.search(r"[\"“]", text):
+            cut = [p for p in hands.CHAIN.split(_TAIL.sub("", text)) if p.strip()]
+            steps = [self._parse_one(p) for p in cut] if 2 <= len(cut) <= 6 else []
+            if steps and all(s and s.kind in _TOGETHER for s in steps) \
+                    and any(s.kind == "screen" for s in steps):
+                return steps
         whole = self._parse_one(text)
         if whole is not None and whole.kind != "unknown":
             return [whole]
@@ -670,6 +688,13 @@ class Desk:
         ask = _TAIL.sub("", text[_LEAD.match(text).end():]).replace("’", "'").strip()
         if not ask or len(ask) > 300:
             return None
+        if self.whatsapp:
+            if made := self.whatsapp.parse(ask):
+                return Step("whatsapp", {"do": made[0], **made[1]})
+            if re.fullmatch(r"(?:open|launch|show me)\s+(?:my\s+)?whats\s?app(?:\s+web)?", ask, _I):
+                return Step("whatsapp", {"do": "open"})
+        if self.screen and (made := hands.parse(ask)):
+            return Step("screen", {"do": made[0], **made[1]})
         if m := _LEVEL_TO.match(ask):
             return Step("level", {"what": _what(m[1]), "to": int(m[2])})
         if m := _LEVEL_BY.match(ask):
@@ -792,6 +817,16 @@ class Desk:
     def handle(self, text: str) -> Result | None:
         if not self.enabled:
             return None
+        if self._waiting:
+            asked_at, on_yes, on_text = self._waiting
+            self._waiting = None
+            if time.monotonic() - asked_at < 180:
+                if hands.NO.match(text.strip()):
+                    return Result("Okay, I left it.")
+                if on_yes and hands.YES.match(text.strip()):
+                    return self._guard(on_yes)
+                if on_text and not self.parse(text):
+                    return self._guard(lambda: on_text(text.strip()))
         if self._pending:
             asked_at, what, wake, every = self._pending
             self._pending = None
@@ -813,6 +848,8 @@ class Desk:
 
     def perform(self, steps: list[Step], *, ordered: bool = False) -> Result:
         """Independent steps run side by side; "then" keeps them in order."""
+        if any(s.kind == "screen" for s in steps):
+            return self._in_turn(steps)
         touched = [s.args.get("what", s.kind) for s in steps]
         if len(steps) == 1 or ordered or len(set(touched)) < len(touched):
             results = [self._do(s) for s in steps]
@@ -822,6 +859,225 @@ class Desk:
         return Result(" ".join(r.text for r in results), all(r.ok for r in results),
                       any(r.asked for r in results), len(steps),
                       "+".join(s.kind for s in steps))
+
+    def _in_turn(self, steps: list[Step]) -> Result:
+        """Screen steps go one at a time; the first that fails or asks ends it."""
+        said, stops = [], self.stops
+        for n, step in enumerate(steps):
+            if self.stops != stops:
+                said.append("Stopped.")
+                break
+            made = self._do(step)
+            # A window that has only just opened may not have drawn yet.
+            tries = 8 if n and steps[n - 1].kind in ("app", "url", "path") else 0
+            while made.again and tries and step.kind == "screen":
+                time.sleep(0.5)
+                tries -= 1
+                made = self._do(step)
+            said.append(made.text)
+            if made.asked and self._waiting and steps[n + 1:]:
+                asked_at, yes, _ = self._waiting
+
+                def rest(yes=yes, left=steps[n + 1:]):
+                    first = self._guard(yes)
+                    if not first.ok:
+                        return first
+                    then = self._in_turn(left)
+                    return Result(f"{first.text} {then.text}", then.ok, then.asked)
+                self._waiting = (asked_at, rest, None)
+            if not made.ok or made.asked:
+                if left := len(steps) - n - 1 if not made.asked else 0:
+                    said.append(f"I stopped there and skipped the other {left}." if left > 1
+                                else "I didn't do the last step.")
+                return Result(" ".join(said), made.ok, made.asked, len(steps), "screen")
+        return Result(" ".join(said), True, False, len(steps), "+".join(s.kind for s in steps))
+
+    @staticmethod
+    def _guard(do) -> Result:
+        try:
+            made = do()
+        except hands.Refused as exc:
+            return Result(str(exc), False, again=isinstance(exc, hands.NotYet))
+        except Exception as exc:
+            return Result(f"That failed ({type(exc).__name__}). Check before trying again.", False)
+        return made if isinstance(made, Result) else Result(made)
+
+    def _confirm(self, question: str, yes) -> Result:
+        self._waiting = (time.monotonic(), yes, None)
+        return Result(question, asked=True)
+
+    # the screen
+
+    def _do_screen(self, do: str, **a) -> Result:
+        return self._guard(lambda: getattr(self, "_screen_" + do)(**a))
+
+    def _screen_windows(self):
+        found = list(dict.fromkeys(self.screen.title(w) for w in self.screen.windows()))
+        return f"Open now: {_join(found)}." if found else "Nothing is open."
+
+    def _screen_look(self, window: str):
+        target = self.screen.window(window)
+        names = list(dict.fromkeys(c["name"].strip() for c in self.screen.controls(target)
+                                   if c["name"].strip()))
+        more = f", and {len(names) - 12} more" if len(names) > 12 else ""
+        return f"In {self.screen.title(target)} I can use {', '.join(names[:12])}{more}."
+
+    def _screen_click(self, name: str, role: str = "", window: str = ""):
+        try:
+            target = self.screen.window(window)
+        except hands.Refused:
+            # "press send in the chat" may name no window at all.
+            if not window:
+                raise
+            target, name = self.screen.window(), f"{name} in {window}"
+        control = self.screen.find(target, name)
+        return self._press(target, control)
+
+    def _press(self, target: dict, control: dict):
+        if hands.RISKY.search(control["name"]):
+            return self._confirm(
+                f"Press {control['name']} in {self.screen.title(target)}? Say yes and I will.",
+                lambda: self.screen.press(target, control))
+        return self.screen.press(target, control)
+
+    def _screen_key(self, mods: list, key: str, window: str = ""):
+        return self._screen_key_in(self.screen.window(window), mods, key)
+
+    def _screen_key_in(self, target: dict, mods: list, key: str):
+        name = "+".join([m.title() for m in mods] + [{"Return": "Enter"}.get(key, key.title())])
+        where = self.screen.title(target)
+
+        def press():
+            self.screen.key(target, mods, key)
+            return f"Pressed {name} in {where}."
+        # Enter can send a message or a form; Delete can bin a file.
+        if key == "Delete" or key == "Return" and hands._BROWSER.search(str(target.get("class"))):
+            return self._confirm(f"Press {name} in {where}? It could "
+                                 f"{'delete' if key == 'Delete' else 'send or submit'} something.", press)
+        return press()
+
+    def _screen_type(self, text: str, field: str = ""):
+        return self.screen.type(self.screen.window(), text, field)
+
+    def _screen_scroll(self, way: str, window: str = ""):
+        target = self.screen.window(window)
+        key = {"up": "Prior", "down": "Next", "top": "Home", "bottom": "End"}[way]
+        self.screen.key(target, ["CTRL"] if way in ("top", "bottom") else [], key)
+        return f"Scrolled {'to the ' if way in ('top', 'bottom') else ''}{way} in {self.screen.title(target)}."
+
+    def _screen_focus(self, window: str):
+        target = self.screen.window(window, any_kind=True)
+        if not self.screen.focus(target):
+            raise hands.Refused(f"I couldn't switch to {self.screen.title(target)}.")
+        return f"{self.screen.title(target)} is in front."
+
+    def _screen_space(self, n: int):
+        self.screen.dispatch(f'hl.dsp.focus({{ workspace = "{n}" }})')
+        return f"Workspace {n}."
+
+    def _screen_move(self, window: str, n: int):
+        target = self.screen.window(window, any_kind=True)
+        self.screen.dispatch(f'hl.dsp.window.move({{ workspace = "{n}", '
+                             f'window = "address:{target["address"]}" }})')
+        now = next((w for w in self.screen.windows() if w["address"] == target["address"]), {})
+        if now.get("workspace", {}).get("id") != n:
+            raise hands.Refused(f"{self.screen.title(target)} didn't move.")
+        return f"{self.screen.title(target)} is on workspace {n}."
+
+    def _screen_full(self, window: str = "", on: bool = True):
+        target = self.screen.window(window, any_kind=True)
+        self.screen.focus(target)
+        if bool(target.get("fullscreen")) != on:
+            self.screen.dispatch("hl.dsp.window.fullscreen()")
+        return f"{self.screen.title(target)} is {'full screen' if on else 'back to normal'}."
+
+    def screen_goal(self, text: str) -> tuple[dict, str] | None:
+        """(window, job) when a request names an open window and a job for it."""
+        ask = _TAIL.sub("", text[_LEAD.match(text).end():]).strip()
+        m = hands._GOAL.match(ask) if self.screen else None
+        if not m:
+            return None
+        try:
+            return self.screen.window(m["win"]), m["goal"]
+        except hands.Refused:
+            return None
+
+    def screen_controls(self, window: dict, never) -> list[dict]:
+        """What a planner may see: no secrets, and what each box holds."""
+        kept = []
+        for c in self.screen.controls(window):
+            if c.get("secret") or not (c["name"] or c.get("field")) or _SECRET.search(c["name"]):
+                continue
+            if c.get("field"):
+                held = self.screen.ask("read", window, control={
+                    k: c.get(k) for k in ("name", "role", "at")}).get("text")
+                c["holds"] = _CREDENTIAL.sub(r"\1\2[hidden]", str(held or ""))[:200]
+            if not any(str(n).casefold() in f"{c['name']} {c.get('holds', '')}".casefold()
+                       for n in never if n):
+                kept.append(c)
+        return kept[:150]
+
+    def screen_steps(self, window: dict, controls: list[dict], steps: list[dict]) -> Result:
+        """A model's plan goes through the same doors as a spoken step."""
+        stops = self.stops
+        said = []
+        for step in steps:
+            if self.stops != stops:
+                return Result("Stopped.", False)
+            if "press" in step:
+                made = self._guard(lambda c=controls[step["press"]]: self._press(window, c))
+            elif "key" in step:
+                made = self._guard(lambda k=step["key"]: self._screen_key_in(window, [], k))
+            else:
+                made = self._guard(lambda s=step: self.screen.type(
+                    window, s["write"], control=controls[s["in"]]))
+            said.append(made.text)
+            if not made.ok or made.asked:
+                return Result(" ".join(said[-1:]), made.ok, made.asked)
+        return Result(" ".join(said))
+
+    # whatsapp
+
+    def _do_whatsapp(self, do: str, **a) -> Result:
+        return self._guard(lambda: getattr(self, "_wa_" + do)(**a))
+
+    def _wa_open(self):
+        self.whatsapp.open()
+        return "WhatsApp is open. If it shows a code, scan it with your phone once and it stays linked."
+
+    def _wa_number(self, who: str, num: str):
+        said = self.whatsapp.remember(who, num)
+        draft, self._draft = getattr(self, "_draft", None), None
+        if draft and draft[0] == hands.words(who) and time.monotonic() - draft[2] < 300:
+            asked = self._wa_message(who, draft[1])
+            return Result(f"{said} {asked.text}", asked=True)
+        return said
+
+    def _wa_forget(self, who: str):
+        return self.whatsapp.forget(who)
+
+    def _wa_listed(self):
+        return self.whatsapp.listed()
+
+    def _wa_message(self, who: str, text: str) -> Result:
+        number = self.whatsapp.lookup(who)
+        if number is None:
+            self._draft = (hands.words(who), text, time.monotonic()) if text else None
+            return Result(f"I don't have a number for {who}. Say \"{who}'s number is\" and the number.",
+                          asked=True)
+        if not text:
+            self._waiting = (time.monotonic(), None, lambda said: self._wa_message(who, said))
+            return Result(f"What should I say to {who}?", asked=True)
+
+        def send():
+            try:
+                self.whatsapp.send(number, text)
+            except NotLinked:
+                self._waiting = (time.monotonic(), send, None)
+                raise
+            return f"Sent to {who} on WhatsApp."
+        name = "" if re.match(r"[+\d]", who) else f"{who} "
+        return self._confirm(f"To {name}(+{number}) on WhatsApp: \"{text}\" Send it?", send)
 
     def _do(self, step: Step) -> Result:
         try:
@@ -1191,7 +1447,7 @@ class Desk:
 
 #: What may be combined in one request, or saved as a playbook.
 _TOGETHER = frozenset({"level", "mute", "media", "screenshot", "app", "url", "path",
-                       "close"})
+                       "close", "screen"})
 
 
 def _what(word: str) -> str:

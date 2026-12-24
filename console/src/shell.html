@@ -11,8 +11,8 @@
     <div class="sec grow open" id="sec-sessions">
       <div class="sec-b" id="sList"></div>
       <section class="session-evidence" aria-label="Session attribution and hands">
-        <details><summary>Attribution</summary><div id="session-attribution"></div></details>
-        <details id="hands-panel"><summary>Hands · actions and denials</summary>
+        <details><summary>Where answers came from</summary><div id="session-attribution"></div></details>
+        <details id="hands-panel"><summary>Hands log</summary>
           <p id="hands-state">Hands pending — no backend evidence received.</p>
           <button type="button" data-hands-control="status">Refresh journal</button>
           <button type="button" data-hands-control="open">Open dedicated hand</button>
@@ -78,15 +78,16 @@
     <button class="jump" id="jump" type="button" hidden>jump to latest</button>
 
     <div class="cwrap">
+      <div class="starters" id="starters" role="group" aria-label="Things to try" hidden></div>
       <form class="cbox" id="form" autocomplete="off">
         <div class="chead">
           <b>message elaria</b>
-          <span>type here, press enter</span>
+          <span>ask, or tell her what to do</span>
           <kbd>enter</kbd>
         </div>
         <div class="in">
           <span class="ps"><b class="u">you</b>@<b class="h">elaria</b>:~<b class="d">$</b></span>
-          <textarea id="input" rows="1" placeholder="say something to her&#8230;" aria-label="Message Elaria" spellcheck="false"></textarea>
+          <textarea id="input" rows="1" placeholder="open my essay, text mum, what did I work on&#8230;" aria-label="Message Elaria" spellcheck="false"></textarea>
         </div>
       </form>
     </div>

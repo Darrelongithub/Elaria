@@ -805,6 +805,9 @@ DEFAULTS: dict = {
     # sound, brightness, media, reminders, playbooks. Off by default.
     "desk": {
         "enabled": False,
+        "screen": False,
+        "whatsapp": False,
+        "country_code": "",
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {

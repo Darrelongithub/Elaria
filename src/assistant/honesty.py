@@ -336,6 +336,14 @@ def limits_note(able=frozenset()) -> str:
         "those. Never say you lack access to files. If the user wants one of those, "
         "say how to ask, for example \"find my essay\" or \"open Firefox\". "
         if able else "")
+    if "screen" in able:
+        handled += ("It also presses buttons, types, scrolls and moves windows when asked, "
+                    "for example \"click Save\" or \"in the calculator, work out 12 times 9\". ")
+    if "whatsapp" in able:
+        limits = limits.replace("send emails, texts, WhatsApps or any message",
+                                "send emails, SMS or messages on other apps")
+        handled += ("It sends WhatsApp messages after the user says yes, for example "
+                    "\"WhatsApp Mum: I'm on my way\". ")
     return handled + (
         "WHAT YOU CANNOT DO: your reply is only text; writing it performs no "
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "
