@@ -10,6 +10,7 @@ small, and does not accept "done" when nothing was made.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -36,7 +37,10 @@ class NoBrain(RuntimeError):
 class Brain:
     """The models she may think with, best first, resting any that fail."""
 
-    WAIT_S, GIVE_UP_S = 45.0, 240.0
+    #: Google sends a tool call only when all of it is written, so a model busy
+    #: writing a page is as silent as a dead one. Patience is for whoever just
+    #: answered, and for everyone once all have failed.
+    START_S, PATIENT_S, WHOLE_S, GIVE_UP_S = 45.0, 120.0, 240.0, 420.0
 
     def __init__(self, brains=BRAINS, *, client: httpx.AsyncClient | None = None):
         self.brains = [dict(b) for b in brains if os.environ.get(str(b.get("key") or "")) or not b.get("key")]
@@ -64,48 +68,94 @@ class Brain:
 
     async def think(self, messages: list[dict], tools: list[dict]) -> dict:
         until = time.monotonic() + self.GIVE_UP_S
+        again = False
         while self.brains and time.monotonic() < until:
             now = time.monotonic()
             for brain in sorted(self.brains, key=lambda b: b["model"] != self._last):
                 if self._rest.get(brain["model"], 0) > now:
                     continue
-                message = await self._ask(brain, messages, tools)
+                message = await self._ask(
+                    brain, messages, tools, self.PATIENT_S if again or brain["model"] == self._last else self.START_S)
                 if message is not None:
                     return message
+            again = True
             soonest = min(self._rest.get(b["model"], 0) for b in self.brains)
             if soonest > until:
                 break
             await asyncio.sleep(max(0.05, min(soonest - time.monotonic(), 15.0)))
         raise NoBrain
 
-    async def _ask(self, brain: dict, messages: list[dict], tools: list[dict]) -> dict | None:
+    @contextlib.asynccontextmanager
+    async def _line(self, brain: dict, key: str, body: dict, patience: float):
+        client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(patience, connect=10.0))
+        try:
+            async with client.stream("POST", brain["url"].rstrip("/") + "/chat/completions", json=body,
+                                     headers={"Authorization": f"Bearer {key}"} if key else {}) as reply:
+                yield reply
+        finally:
+            if client is not self._client:
+                await client.aclose()
+
+    async def _listen(self, reply: httpx.Response, patience: float) -> dict:
+        """Put a streamed reply back together. Long is fine; silent is not."""
+        said, calls, extra, ended = [], {}, None, False
+        lines = reply.aiter_lines().__aiter__()
+        while True:
+            try:
+                line = await asyncio.wait_for(anext(lines), patience)
+            except StopAsyncIteration:
+                break
+            if not line.startswith("data:"):
+                continue
+            if line[5:].strip() == "[DONE]":
+                ended = True
+                break
+            for choice in json.loads(line[5:]).get("choices") or []:
+                delta = choice.get("delta") or {}
+                said.append(delta.get("content") or "")
+                extra = delta.get("extra_content") or extra
+                for part in delta.get("tool_calls") or []:
+                    at = part.get("index", len(calls))
+                    if at in calls and part.get("id") and part["id"] != calls[at]["id"]:
+                        at = max(calls) + 1             # some number every call zero
+                    call = calls.setdefault(at, {"id": part.get("id") or f"call{at}", "type": "function",
+                                                 "function": {"name": "", "arguments": ""}})
+                    given = part.get("function") or {}
+                    call["function"]["name"] += given.get("name") or ""
+                    call["function"]["arguments"] += given.get("arguments") or ""
+                    if part.get("extra_content"):
+                        call["extra_content"] = part["extra_content"]
+                ended = ended or bool(choice.get("finish_reason"))
+        if not ended:
+            raise ValueError("cut off")
+        return {"content": "".join(said), "tool_calls": [calls[at] for at in sorted(calls)], "extra_content": extra}
+
+    async def _ask(self, brain: dict, messages: list[dict], tools: list[dict], patience: float) -> dict | None:
         key = os.environ.get(str(brain.get("key") or ""), "")
-        body = {"model": brain["model"], "messages": self._for(brain, messages), "tools": tools}
+        body = {"model": brain["model"], "messages": self._for(brain, messages), "tools": tools, "stream": True}
+        if brain["url"] == GOOGLE:
+            body["reasoning_effort"] = "low"
         rest, began, how = 30.0, time.monotonic(), "empty"
         try:
-            async with asyncio.timeout(self.WAIT_S):
-                client = self._client or httpx.AsyncClient(timeout=self.WAIT_S)
-                try:
-                    reply = await client.post(brain["url"].rstrip("/") + "/chat/completions", json=body,
-                                              headers={"Authorization": f"Bearer {key}"} if key else {})
-                finally:
-                    if client is not self._client:
-                        await client.aclose()
-            how = str(reply.status_code)
+            async with asyncio.timeout(self.WHOLE_S), self._line(brain, key, body, patience) as reply:
+                how = str(reply.status_code)
+                if reply.status_code == 200:
+                    message = await self._listen(reply, patience)
+                else:
+                    message, why = {}, (await reply.aread()).decode(errors="replace")
             if reply.status_code == 200:
-                message = reply.json()["choices"][0]["message"]
                 if message.get("tool_calls") or str(message.get("content") or "").strip():
                     self.used.append(brain["model"])
                     self._last = brain["model"]
                     self.note(brain["model"], "ok", time.monotonic() - began)
                     keep = {k: message[k] for k in ("content", "tool_calls", "extra_content") if message.get(k)}
                     return {"role": "assistant", "content": "", **keep, "_by": brain["model"]}
-            elif reply.status_code in (400, 401, 403, 404) or "limit: 0" in reply.text:
+            elif reply.status_code in (400, 401, 403, 404) or "limit: 0" in why:
                 rest = 3600.0
-            elif "PerDay" in reply.text:
+            elif "PerDay" in why:
                 rest = 1800.0
         except (TimeoutError, httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-            rest, how = 300.0, type(exc).__name__
+            rest, how = 60.0, type(exc).__name__
         self.note(brain["model"], how, time.monotonic() - began)
         self._rest[brain["model"]] = time.monotonic() + rest
         return None

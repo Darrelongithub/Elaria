@@ -60,7 +60,12 @@ def says(text="", *calls):
         message["tool_calls"] = [{"id": f"c{i}", "type": "function", "function": {
             "name": n, "arguments": json.dumps(a)}, "extra_content": {"google": {"thought_signature": "secret"}}}
             for i, (n, a) in enumerate(calls)]
-    return httpx.Response(200, json={"choices": [{"message": message}]})
+    return stream(message)
+
+
+def stream(*deltas, end="data: [DONE]"):
+    lines = [f"data: {json.dumps({'choices': [{'delta': d}]})}" for d in deltas]
+    return httpx.Response(200, text="\n\n".join([*lines, end]) + "\n")
 
 
 def brain(*replies, brains=None, sent=None):
@@ -158,6 +163,37 @@ async def test_looking_things_up_overlaps(tmp_path):
     b = brain(says("", ("search", {"query": "a"}), ("search", {"query": "b"})), says("Done."), sent=sent)
     await agent.work(b, "p", "x", Work(tmp_path, "x", page, nothing, slow))
     assert most == 2 and [m["content"] for m in sent[-1]["messages"][-2:]] == ["a", "b"]
+
+
+async def test_a_reply_in_pieces_is_put_back_together(tmp_path):
+    def piece(at, text, **more):
+        return {"tool_calls": [{"index": at, "function": {"arguments": text, **more}, **({"id": f"n{at}"} if more else {})}]}
+
+    b = brain(stream(piece(0, '{"name": "a.md",', name="write_file"), piece(0, ' "content": "x"}'),
+                     piece(1, '{"name": "b.md", "content": "y"}', name="write_file")), says("Done."))
+    assert await agent.work(b, "p", "x", job(tmp_path)) == "Done."
+    assert (tmp_path / "a.md").read_text() + (tmp_path / "b.md").read_text() == "xy"
+
+
+async def test_a_reply_cut_off_half_way_is_not_used(tmp_path):
+    b = brain(stream({"content": "I have fini"}, end=""), says("Whole."))
+    assert await agent.work(b, "p", "x", job(tmp_path)) == "Whole."
+
+
+async def test_patience_is_for_whoever_answered_last(tmp_path, monkeypatch):
+    b, waits = brain(says("hi")), []
+
+    async def ask(one, messages, tools, patience):
+        waits.append((one["model"], patience))
+        if len(waits) == 2:
+            b._last = "two"
+            return {"role": "assistant", "content": "hi"}
+        return None if len(waits) == 1 else {"role": "assistant", "content": "hi"}
+
+    b._ask = ask
+    await b.think([], [])
+    await b.think([], [])
+    assert waits == [("one", 45.0), ("two", 45.0), ("two", 120.0)]
 
 
 async def test_it_always_ends(tmp_path):
