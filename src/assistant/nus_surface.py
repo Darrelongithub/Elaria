@@ -40,7 +40,9 @@ CAPTURE_STATE_COMMAND = "setCaptureState"
 #: on transitions only, and `released` hides the pill. Unknown states
 #: hide rather than guess — a lying indicator is worse than none.
 CAPTURE_STATE_VIEW: dict[str, tuple[bool, str]] = {
-    "armed": (True, "idle"),
+    # Waiting for her name shows nothing: the orb comes when she is called.
+    "armed": (False, "idle"),
+    "thinking": (True, "thinking"),
     "verifying": (True, "verifying"),
     "open": (True, "listening"),
     "muted": (True, "speaking"),

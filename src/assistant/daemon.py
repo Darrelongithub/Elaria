@@ -167,6 +167,11 @@ _GOODBYE = re.compile(
     r"(?:\W+(?:thanks|thank you|elaria|for now))*\W*$", re.IGNORECASE)
 
 
+_NEVER_MIND = re.compile(
+    r"^\W*(?:(?:ok|okay|oh|no|sorry|actually|elaria)\W+)*(?:never\s?mind|forget (?:it|that)|nothing|leave it)"
+    r"(?:\W+(?:thanks|thank you|elaria|then))*\W*$", re.IGNORECASE)
+
+
 async def _already() -> bool:
     """`_wake_line` waits for a yes; a call that was heard already is one."""
     return True
@@ -475,6 +480,7 @@ class Daemon:
         #: The switch only asks: the audio loop drops what was being heard.
         self._talk_drop, self._talk_offs = False, 0
         self._talk_left = self._talk_near = self._talk_near_now = self._talk_tone = 0.0
+        self._call_until = 0.0
         self._call_checks = 0
         self._wake_listen_stop: asyncio.Event | None = None
         self._wake_listen_source: object | None = None
@@ -566,6 +572,7 @@ class Daemon:
         nus_path = config.section("nus_pointer").get("surface_path", "~/Elaria/ui/quickshell/nus")
         self._nus_surface = NusDispatch(Path(nus_path).expanduser())
         self._nus_state_lock = asyncio.Lock()
+        self._orb_task: asyncio.Task | None = None
         # BUILD-9S: the VLM grounding role routes through the provider router
         # (never an ad-hoc client). Wired only when the owner enables
         # [quota.grounding]; AT-SPI-only default keeps vlm_grounder=None.
@@ -691,14 +698,8 @@ class Daemon:
         if getattr(self, "_capture_state_last", None) == key:
             return
         self._capture_state_last = key
-        surface = getattr(self, "_nus_surface", None)
-        if surface is not None and getattr(self, "_nus_surface_state", None) != state:
-            self._nus_surface_state = state
-            try:
-                async with self._nus_state_lock:
-                    await asyncio.to_thread(surface.state, state)
-            except Exception as exc:
-                print(f"[assistd] NUS state delivery failed: {type(exc).__name__}", flush=True)
+        # The orb stays while she works on what was just asked.
+        await self._show_orb("thinking" if (state, reason) == ("armed", "request heard") else state)
         event = {"event": "capture.state", "state": state}
         if reason:
             event["reason"] = reason
@@ -707,6 +708,35 @@ class Daemon:
         except Exception as exc:
             print(f"[assistd] capture.state emit failed: "
                   f"{type(exc).__name__}: {exc}", flush=True)
+
+    async def _show_orb(self, state: str, *, again: bool = True) -> None:
+        surface = getattr(self, "_nus_surface", None)
+        if surface is None or getattr(self, "_nus_surface_state", None) == state:
+            return
+        self._nus_surface_state = state
+        try:
+            async with self._nus_state_lock:
+                await asyncio.to_thread(surface.state, state)
+        except Exception as exc:
+            print(f"[assistd] NUS state delivery failed: {type(exc).__name__}", flush=True)
+            if again and self._nus_surface_state == state:
+                # A busy laptop missed it; without this the orb would stay stuck.
+                self._nus_surface_state = None
+                if self._orb_task is not None:
+                    self._orb_task.cancel()
+                # Not one of her tasks: a missing screen must not make her look busy.
+                self._orb_task = asyncio.create_task(self._show_orb_later(state))
+
+    async def _show_orb_later(self, state: str) -> None:
+        for _ in range(5):
+            await asyncio.sleep(3)
+            if self._nus_surface_state is not None:
+                return                      # something newer was shown
+            await self._show_orb(state, again=False)
+            if self._nus_surface.last_state == state:
+                return
+            if self._nus_surface_state == state:
+                self._nus_surface_state = None
 
     async def _emit_live_capture_state(self, *, reason: str | None = None) -> None:
         """Emit the honest current capture state.
@@ -3220,6 +3250,9 @@ class Daemon:
             return "I'm already on two jobs. Ask me again when one is done.", DESK_VIA, None
         self._track_task(asyncio.create_task(self._finish_job(job)))
         log_event("helper.started", detail=f"job={job.number}")
+        if helper.short_of_memory():
+            return ("On it, but your laptop is nearly out of memory, so it may be slow. "
+                    "Closing something would help."), DESK_VIA, None
         return "On it. I'll tell you when it's done.", DESK_VIA, None
 
     async def _finish_job(self, job) -> None:
@@ -3756,11 +3789,19 @@ class Daemon:
             if caller.listening:
                 caller.forget()
                 await self._call_over("switched off" if self._talk is None else None)
+        if caller.listening and not caller.spoke and time.monotonic() > self._call_until:
+            # The wait is counted in sound heard; a struggling laptop hears it late.
+            caller.forget()
+            if self._talk is not None:
+                await self._talk_end("quiet")
+            await self._call_over("nothing asked")
+            return
         if self._talk is not None and not caller.listening:
             if self.wake_guard._guest_door_blocked() or self.wake_guard._in_class_mode():
                 self._talk = None
                 return
             caller.open(self._talk_left, near=self._talk_near, tone_s=self._talk_tone)
+            self._call_until = time.monotonic() + self._talk_left + 3.0
             self._talk_tone = 0.0
             self._call_dial()
             await self._emit_capture_state("open", reason="in conversation")
@@ -3781,6 +3822,7 @@ class Daemon:
                 caller.forget()
                 return
             self._wake_log("wake.called")
+            self._call_until = time.monotonic() + caller.FIRST_WORD_S + 3.0
             self._track_task(asyncio.create_task(self._wake_chime()))
             self._call_dial()
             await self._emit_capture_state("open", reason="called by name")
@@ -3803,7 +3845,9 @@ class Daemon:
 
     #: How long a conversation outlives its last word: after a call, and when
     #: it was switched on by hand.
-    TALK_S = {"called": 12.0, "button": 120.0}
+    TALK_S = {"called": 5.0, "button": 120.0}
+    #: When she asked something back.
+    ANSWER_S = 10.0
     #: An unused transcription line is not kept longer than this.
     LINE_S = 25.0
 
@@ -3971,15 +4015,22 @@ class Daemon:
             if not text:
                 if self._talk is None:
                     await self._wake_chime(yes=False)
-            elif _GOODBYE.match(text):
+            elif _GOODBYE.match(text) or (_NEVER_MIND.match(text) and not self.desk.expecting()
+                                          and self._job_question is None):
                 await self._talk_end("goodbye")
             elif self._wake_capture_busy() is None:
                 if offs == self._talk_offs:     # not switched off meanwhile
                     self._talk = self._talk or "called"
                     self._talk_left = self.TALK_S[self._talk]
                     self._talk_near = self._talk_near_now
-                await self._ask({"text": text, "speak": True, "session_id": session_id,
-                                 "voice_confidence": confidence})
+                answer = await self._ask({"text": text, "speak": True, "session_id": session_id,
+                                          "voice_confidence": confidence})
+                if self._talk == "called":
+                    said = str((answer or {}).get("reply") or "").rstrip()
+                    if said.endswith("?") or self.desk.expecting():
+                        self._talk_left = self.ANSWER_S
+                    elif str((answer or {}).get("via") or "") in (DESK_VIA, "local-intent"):
+                        self._talk = None           # done as told: nothing to wait for
         except Exception as exc:
             self._wake_log("wake.answer_failed", session_id=session_id,
                            error=type(exc).__name__)
@@ -3989,6 +4040,8 @@ class Daemon:
                 await early.stop()
             if line is not None:
                 await self._drop_line(line)
+            if not self.is_speaking():
+                await self._emit_live_capture_state(reason="answered")
 
     async def _wake_chime(self, *, yes: bool = True) -> None:
         """"Yes?" as a short rising tone, "no" as a falling one."""
@@ -7602,6 +7655,8 @@ class Daemon:
                                            watchdog_task))
 
     async def aclose(self, *, extra_tasks=()) -> None:
+        if self._orb_task is not None:
+            self._orb_task.cancel()
         if self._stop_event is not None:
             self._stop_event.set()
         try:

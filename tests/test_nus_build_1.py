@@ -78,6 +78,6 @@ def test_daemon_capture_transitions_reach_fake_qs_in_order():
 
     asyncio.run(run())
     assert [args[6:] for args in calls] == [['setCaptureState', state] for state in (
-        'idle', 'verifying', 'listening', 'speaking', 'released')]
+        'released', 'verifying', 'listening', 'speaking', 'released')]
     assert len(events) == 6
     assert 'root.surfaceVisible = state !== "released"' in QML

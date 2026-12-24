@@ -259,7 +259,9 @@ async def test_a_cut_off_page_is_noticed(tmp_path):
 
 
 @pytest.fixture
-def her(config):
+def her(config, monkeypatch):
+    monkeypatch.setattr(helper, "short_of_memory", lambda: False)
+
     def make(b):
         config.raw["desk"] = {"enabled": True}
         config.raw["helper"] = {"enabled": True}
@@ -432,6 +434,14 @@ def test_the_translator_can_call_it_a_job():
 def test_spoken_is_speakable():
     assert "http" not in spoken("Done, see [this](https://a.b) and https://c.d/e") and "*" not in spoken("**hi**")
     assert len(spoken("A sentence here. " * 80)) <= 451
+
+
+async def test_she_warns_when_memory_is_nearly_full(her, monkeypatch):
+    d = her(brain(says("Done.")))
+    monkeypatch.setattr(helper, "short_of_memory", lambda: True)
+    assert "nearly out of memory" in (await d._ask({"text": "research tea for me", "speak": False}))["reply"]
+    await until(lambda: not d.helper.jobs)
+    d.store.close()
 
 
 def test_off_unless_switched_on(tmp_path):

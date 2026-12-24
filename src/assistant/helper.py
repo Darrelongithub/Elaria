@@ -288,6 +288,15 @@ class Helper:
         return "Still on it: " + "; and ".join(parts) + "."
 
 
+def short_of_memory(least_mb: int = 700) -> bool:
+    """A browser job on a full laptop brings everything to a crawl."""
+    try:
+        found = re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)
+    except OSError:
+        return False
+    return found is not None and int(found[1]) < least_mb * 1024
+
+
 def spoken(text: str) -> str:
     """Its last words without the marks nobody can say, kept short."""
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)

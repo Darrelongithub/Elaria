@@ -318,12 +318,12 @@ def press(daemon, action="toggle"):
 
 
 def test_after_an_answer_the_next_request_needs_no_name(talker):
-    converse(talker, CALL, ASK, seconds(HUM, 6), ASK, seconds(HUM, 6), ASK)
+    converse(talker, CALL, ASK, seconds(HUM, 3), ASK, seconds(HUM, 3), ASK)
     assert len(talker.asked) == 3 and talker.tones == [True]
 
 
 def test_the_conversation_ends_by_itself_and_says_so(talker):
-    converse(talker, CALL, ASK, seconds(HUM, 13), ASK)
+    converse(talker, CALL, ASK, seconds(HUM, 7), ASK)
     assert len(talker.asked) == 1 and talker.tones == [True, False]
     assert talker._talk is None
 

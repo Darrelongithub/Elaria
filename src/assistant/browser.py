@@ -144,8 +144,8 @@ class Browser:
 
     signed_in = False
 
-    def __init__(self, profile: Path, *, headless: bool = False, resolve: Callable = resolve_and_pin):
-        self.profile, self.headless, self._resolve = Path(profile), headless, resolve
+    def __init__(self, profile: Path, *, headless: bool = False, extra: tuple[str, ...] = (), resolve: Callable = resolve_and_pin):
+        self.profile, self.headless, self.extra, self._resolve = Path(profile), headless, tuple(extra), resolve
         self.lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._out = None
@@ -187,6 +187,7 @@ class Browser:
                 "--remote-debugging-pipe", f"--user-data-dir={self.profile}", "--no-first-run",
                 "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
                 "--password-store=basic", "--autoplay-policy=no-user-gesture-required",
+                *self.extra,
                 # A service isn't told the session type, and Chrome would then look for X11.
                 *(["--headless=new"] if self.headless else
                   ["--ozone-platform=wayland"] if os.environ.get("WAYLAND_DISPLAY") else []), "about:blank",
