@@ -28,15 +28,20 @@ class CallListener:
     VOICE_RMS = 0.004
     #: A hit needs this much voice around it: noise alone can fool the spotter.
     CALL_VOICE_S = 0.2
+    #: Faint sounds over a humming room can look like her name. The quietest
+    #: real call recorded peaked at 0.040; what set her off peaked under 0.023.
+    CALL_PEAK = 0.025
     #: Frames between looks at the last second, and how much to keep before a hit.
     LOOK_EVERY, KEEP_S = 4, 2.0
     #: The end of her name, and her own tone, are not the request.
     TONE_S = 0.5
     #: How long to wait for the first word; the pause that ends a request; the most.
-    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 30.0
+    FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.3, 30.0
     #: People further off, or a television, are this much quieter than whoever
     #: is at the laptop. Without it a room with company never falls silent.
     FURTHER_OFF = 0.3
+    #: A pause this long is worth turning into words while we wait for more.
+    BREATH_S = 0.5
     #: Less voice than this is a cough.
     WORD_S = 0.3
     #: Too little to know a voice by, so her name is counted in.
@@ -53,6 +58,8 @@ class CallListener:
         self._before = bytearray()
         self._heard = bytearray()
         self._voice: deque[bool] = deque(maxlen=round(1.5 / FRAME_S))
+        self._peaks: deque[float] = deque(maxlen=round(1.5 / FRAME_S))
+        self._sent, self._open = None, False
         self._since = 0
         self._elapsed = self._said = self._silent = 0.0
         self._first = self._last = None
@@ -62,6 +69,7 @@ class CallListener:
     def _speaking(self, frame: bytes) -> bool:
         level = frame_rms(self.cleaner.feed(frame))
         if not self.listening:
+            self._peaks.append(level)
             return level >= self.VOICE_RMS
         if level >= self.VOICE_RMS:
             self._levels.append(level)
@@ -81,7 +89,8 @@ class CallListener:
         self._since += 1
         # No voice, no look: this is also what keeps an all-day ear cheap.
         if (self._since < self.LOOK_EVERY or len(self._before) < self._window
-                or sum(self._voice) * FRAME_S < self.CALL_VOICE_S):
+                or sum(self._voice) * FRAME_S < self.CALL_VOICE_S
+                or max(self._peaks) < self.CALL_PEAK):
             return None
         self._since = 0
         if self.spotter.score_window(bytes(self._before[-self._window:])) < self.threshold:
@@ -92,6 +101,7 @@ class CallListener:
         self._first = self._last = None
         self._straight_on = False
         self._heard = bytearray()
+        self._sent, self._open = None, False
         self._levels.clear()
         return "called"
 
@@ -118,15 +128,45 @@ class CallListener:
             return self._finish("nothing")
         return None
 
+    def _so_far(self) -> bytes:
+        # A little either side, or the first and last sounds are clipped.
+        pad = bytes_for(0.3)
+        return bytes(self._heard[max(0, self._first - pad):self._last + pad])
+
+    def _to_judge(self, heard: bytes) -> bytes:
+        """What the voice lock listens to: her name too, if that was all they said."""
+        short = self._said < self.ENOUGH_S
+        return (bytes(self._before[-bytes_for(1.2):]) if short else b"") + heard
+
+    def early_voice(self) -> bytes:
+        """Enough of the request to judge the voice while they talk, or b""."""
+        if not self.listening or self._said < self.WORD_S or (
+                self._said < self.ENOUGH_S and self._silent < self.BREATH_S):
+            return b""
+        return self._to_judge(self._so_far())
+
+    def fresh(self) -> list[bytes | None]:
+        """What was said since the last time this was asked; None marks a pause."""
+        if not self.listening or self._last is None:
+            return []
+        out: list[bytes | None] = []
+        if not self._open and (self._sent is None or self._last > self._sent):
+            pad = bytes_for(0.3)
+            self._sent = (max(0, self._first - pad) if self._sent is None
+                          else max(self._sent, self._last - pad))
+            self._open = True
+        if self._open:
+            out.append(bytes(self._heard[self._sent:]))
+            self._sent = len(self._heard)
+            if self._silent >= self.BREATH_S:
+                out.append(None)
+                self._open = False
+        return out
+
     def _finish(self, event: str) -> str:
         if event == "asked":
-            # A little either side, or the first and last sounds are clipped.
-            pad = bytes_for(0.3)
-            heard = bytes(self._heard[max(0, self._first - pad):self._last + pad])
-            short = self._said < self.ENOUGH_S
-            self.request = heard
-            #: What the voice lock listens to.
-            self.voice = (bytes(self._before[-bytes_for(1.2):]) if short else b"") + heard
+            self.request = self._so_far()
+            self.voice = self._to_judge(self.request)
         self.reset()
         return event
 

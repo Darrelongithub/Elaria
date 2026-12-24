@@ -46,11 +46,11 @@ CALL = seconds(HUM, 2) + seconds(NAME, 0.6)
 
 
 def test_after_her_name_there_is_time_to_think_and_to_pause():
-    talk = seconds(HUM, 5) + seconds(TALK, 1) + seconds(HUM, 1.2) + seconds(TALK, 1)
+    talk = seconds(HUM, 5) + seconds(TALK, 1) + seconds(HUM, 1.0) + seconds(TALK, 1)
     caller, events = play(CALL + talk + seconds(HUM, 3))
     assert [e for e, _ in events] == ["called", "asked"]
-    assert events[1][1] == pytest.approx(2.6 + 8.2 + 1.6, abs=0.2)
-    assert len(caller.request) / 32000 == pytest.approx(3.2 + 0.6, abs=0.1)     # both halves
+    assert events[1][1] == pytest.approx(2.6 + 8.0 + CallListener.PAUSE_S, abs=0.2)
+    assert len(caller.request) / 32000 == pytest.approx(3.0 + 0.6, abs=0.1)     # both halves
 
 
 def test_a_request_in_the_same_breath_keeps_its_first_words():
@@ -64,7 +64,7 @@ def test_people_talking_further_off_do_not_keep_her_listening():
     others = seconds(tone(600), 12)
     _, events = play(CALL + seconds(TALK, 2) + others)
     assert [e for e, _ in events][:2] == ["called", "asked"]
-    assert events[1][1] == pytest.approx(2.6 + 2 + 1.6, abs=0.3)
+    assert events[1][1] == pytest.approx(2.6 + 2 + CallListener.PAUSE_S, abs=0.3)
 
 
 def test_silence_after_her_name_ends_quietly_and_she_can_be_called_again():
@@ -146,3 +146,131 @@ def test_learning_her_name_keeps_only_takes_with_a_voice_and_keeps_them_private(
     assert folder.stat().st_mode & 0o777 == 0o700
     assert len(list(folder.glob("*.wav"))) <= 1
     assert all(f.stat().st_mode & 0o777 == 0o600 for f in folder.glob("*.wav"))
+
+
+def test_a_faint_sound_is_not_a_call_however_sure_the_spotter_is():
+    class Sure:
+        def score_window(self, pcm):
+            return 1.0
+
+    faint, loud = tone(900), tone(2000)
+    for frame, event in ((faint, None), (loud, "called")):
+        caller = CallListener(Sure(), Plain())
+        got = [caller.feed(f) for f in seconds(HUM, 1) + seconds(frame, 1)]
+        assert next((e for e in got if e), None) == event
+
+
+def test_pieces_sent_early_are_the_request_and_nothing_else():
+    caller, pieces = CallListener(Spotter(), Plain()), []
+    for n, frame in enumerate(CALL + seconds(HUM, 1) + seconds(TALK, 2) + seconds(HUM, 0.8)
+                              + seconds(TALK, 1) + seconds(HUM, 2)):
+        event = caller.feed(frame)
+        if n * FRAME_S > 4.6:           # the lock takes a moment to open
+            pieces += caller.fresh()
+        if event == "asked":
+            break
+    assert pieces.count(None) == 2 and pieces[-1] is None
+    sent = b"".join(p for p in pieces if p)
+    assert sent[:32000] == caller.request[:32000]       # nothing before the lock is lost
+    assert 3.0 + 0.6 <= len(sent) / 32000 <= 3.0 + 0.6 + 1.1
+
+
+class Line:
+    """A transcriber: words for each stretch of sound, once it ends."""
+
+    def __init__(self, words):
+        self.words, self.sent, self.out = list(words), b"", asyncio.Queue()
+
+    async def activity_start(self):
+        pass
+
+    async def send_audio(self, pcm):
+        self.sent += pcm
+
+    async def activity_end(self):
+        from types import SimpleNamespace
+        if self.words:
+            self.out.put_nowait(SimpleNamespace(type="final", text=self.words.pop(0)))
+
+    async def events(self):
+        while True:
+            yield await self.out.get()
+
+    async def close(self):
+        pass
+
+
+def test_early_words_are_all_the_words_or_none(monkeypatch):
+    from assistant.early_words import EarlyWords
+
+    monkeypatch.setattr(EarlyWords, "LAST_S", 0.2)
+
+    async def go(words):
+        async def ready():
+            return Line(words)
+        early = EarlyWords(asyncio.ensure_future(ready()))
+        early.add([TALK, TALK, None])
+        await asyncio.sleep(0.01)
+        early.add([TALK, None])
+        return await early.words()
+
+    assert asyncio.run(go(["what time", "is it"])) == "what time is it"
+    assert asyncio.run(go(["what time"])) == ""             # a lost piece: ask again properly
+
+
+@pytest.mark.parametrize("score, sent", [(0.5, True), (0.05, False)])
+def test_words_go_out_early_only_once_the_voice_lock_has_passed(daemon, score, sent):
+    line = Line(["what time is it"])
+    warmed = []
+
+    class Scorer:
+        def score_owner(self, pcm):
+            assert line.sent == b"" or score > 0.25
+            return score
+
+    async def open_line(called):
+        assert await called
+        return line
+
+    daemon.wake_guard.scorer, daemon._wake_line = Scorer(), open_line
+    daemon.speech.warm_line = lambda: warmed.append(1)
+
+    async def go():
+        caller = CallListener(Spotter(), Plain())
+        for frame in CALL + seconds(HUM, 1) + seconds(TALK, 3) + seconds(HUM, 2):
+            await daemon._call_feed(caller, frame)
+            await asyncio.sleep(0.001)
+        await daemon._call_task
+
+    asyncio.run(go())
+    assert bool(line.sent) is sent and bool(warmed) is sent
+    assert daemon.asked == (["what time is it"] if sent else [])
+    assert daemon.sent == []                                # no second, slower listen
+
+
+def test_a_warm_voice_line_is_used_once_and_a_dead_one_falls_back():
+    from assistant.gemini_client import _WarmLines
+
+    dialled, closed = [], []
+
+    class Manager:
+        async def __aenter__(self):
+            dialled.append(1)
+            return "session"
+
+        async def __aexit__(self, *exc):
+            closed.append(1)
+
+    async def work(session):
+        return session
+
+    lines = _WarmLines()
+    lines.open("flare", Manager)
+    lines.open("flare", Manager)                            # already open: no more dialling
+    assert lines.run("flare", work, 2) == "session"
+    assert lines.run("flare", work, 2) == "session"
+    with pytest.raises(LookupError):
+        lines.run("flare", work, 2)
+    assert len(dialled) == 2
+    with pytest.raises(LookupError):
+        lines.run("another voice", work, 2)
