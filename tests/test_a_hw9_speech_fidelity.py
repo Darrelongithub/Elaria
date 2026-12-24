@@ -660,7 +660,7 @@ def _parts(config, monkeypatch, heard, spoken=None):
     service = _service(config, _VoiceClient(transcription=""))
     listens: list = []
 
-    def hear(pcm, rate):
+    def hear(pcm, rate, trim=False):
         listens.append(len(pcm))
         return heard if len(listens) == 1 else ""
 
@@ -693,3 +693,59 @@ def test_a_long_reply_is_cut_into_a_few_parts_that_keep_every_word():
     text = " ".join(f"This is sentence number {n}, and it goes on a bit." for n in range(9))
     assert " ".join(split_speech(text)) == text and 2 <= len(split_speech(text)) <= 4
     assert split_speech("Done. It's open.") == ["Done. It's open."]
+
+
+def test_a_stalled_part_is_asked_for_again_and_order_is_kept(config):
+    import threading
+
+    release, asked = threading.Event(), []
+
+    class Client:
+        def generate_voice(self, part, correlation_id):
+            asked.append(part)
+            if part == "two" and asked.count("two") == 1:
+                release.wait(10)
+            return {"said": part}
+
+    service = _service(config, _VoiceClient(transcription=""))
+    service.LAGGARD_S = 0.05
+    try:
+        takes = service._take_parts(Client(), ["one", "two", "three"])
+        assert not release.is_set()
+        assert [t["said"] for t in takes] == ["one", "two", "three"]
+        assert asked.count("two") == 2 and asked.count("one") == 1
+    finally:
+        release.set()
+
+
+def test_a_part_that_cannot_be_rendered_still_raises(config):
+    class Client:
+        def generate_voice(self, part, correlation_id):
+            raise RuntimeError("no voice")
+
+    with pytest.raises(RuntimeError, match="no voice"):
+        _service(config, _VoiceClient(transcription=""))._take_parts(Client(), ["one", "two"])
+
+
+def test_a_quick_listen_can_only_say_yes():
+    from assistant.listener import listen_for
+
+    class Ears:
+        def __init__(self, quick, full):
+            self.said, self.full = quick, full
+            self.asked = 0
+
+        def quick(self, pcm, rate):
+            return self.said
+
+        def hear(self, pcm, rate):
+            self.asked += 1
+            return self.full
+
+    def good(said):
+        return said == "It's open."
+
+    sure = Ears("It's open.", "never needed")
+    assert listen_for(sure, b"", 24000, good) == "It's open." and sure.asked == 0
+    unsure = Ears("It's open. It's open.", "It's not open.")
+    assert listen_for(unsure, b"", 24000, good) == "It's not open." and unsure.asked == 1

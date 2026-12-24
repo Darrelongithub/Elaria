@@ -38,7 +38,7 @@ import sys
 import time
 import unicodedata
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
@@ -46,7 +46,7 @@ from typing import Protocol
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
-from .listener import LocalListener, same_speech
+from .listener import LocalListener, listen_for, same_speech
 from .proc import child_kwargs
 
 # The ack strings are load-bearing for audibility, not style. This voice cannot
@@ -1024,7 +1024,9 @@ class SpeechService:
         if said and said != speech_words(text)[:len(said)]:
             same, _detail = same_speech(text, str(audio.get("transcription")))
             return (True, "transcript matches as spoken") if same else (False, why)
-        heard = self.listener.hear(audio["pcm"], int(audio.get("sample_rate") or 24000))
+        heard = listen_for(self.listener, audio["pcm"],
+                           int(audio.get("sample_rate") or 24000),
+                           lambda said: same_speech(text, said)[0])
         if heard is None:
             return False, why
         same, detail = same_speech(text, heard)
@@ -1053,10 +1055,7 @@ class SpeechService:
         parts = split_speech(text)
         if len(parts) == 1:
             return self._render_one(client, text)
-        with ThreadPoolExecutor(max_workers=len(parts),
-                                thread_name_prefix="voice") as pool:
-            takes = list(pool.map(
-                lambda part: client.generate_voice(part, correlation_id="voice"), parts))
+        takes = self._take_parts(client, parts)
         done = self._judge_parts(client, parts, takes)
         for audio, ok, why in done:
             if not ok:
@@ -1068,6 +1067,39 @@ class SpeechService:
         return ({"pcm": pause.join(audio["pcm"] for audio, _ok, _why in done),
                  "sample_rate": rate}, True, done[-1][2])
 
+    #: A part this far behind the first one is asked for again. One in eight
+    #: stalled for 16 s when measured; the others took three.
+    LAGGARD_S = 2.5
+
+    def _take_parts(self, client, parts: list[str]) -> list[dict]:
+        """Every part at once. A straggler gets a second try, and the first back wins."""
+        pool = ThreadPoolExecutor(max_workers=len(parts) * 2, thread_name_prefix="voice")
+
+        def ask(part):
+            return pool.submit(client.generate_voice, part, correlation_id="voice")
+
+        try:
+            tries = [[ask(part)] for part in parts]
+            wait([t[0] for t in tries], return_when=FIRST_COMPLETED)
+            wait([t[0] for t in tries], timeout=self.LAGGARD_S)
+            for part, mine in zip(parts, tries, strict=True):
+                if not mine[0].done():
+                    mine.append(ask(part))
+            takes = []
+            for mine in tries:
+                left = set(mine)
+                while left:
+                    done, left = wait(left, return_when=FIRST_COMPLETED)
+                    good = next((f for f in done if f.exception() is None), None)
+                    if good is not None:
+                        takes.append(good.result())
+                        break
+                    if not left:
+                        raise next(iter(done)).exception()
+            return takes
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
     def _judge_parts(self, client, parts: list[str], takes: list[dict]) -> list:
         verdicts = [transcription_verdict(part, take)
                     for part, take in zip(parts, takes, strict=True)]
@@ -1078,9 +1110,12 @@ class SpeechService:
         rates = {int(takes[i].get("sample_rate") or 24000) for i in unheard}
         if len(unheard) > 1 and len(rates) == 1:
             rate = rates.pop()
-            heard = self.listener.hear(
-                (b"\x00\x00" * int(rate * 0.3)).join(takes[i]["pcm"] for i in unheard), rate)
-            same, detail = same_speech(" ".join(parts[i] for i in unheard), heard or "")
+            words = " ".join(parts[i] for i in unheard)
+            heard = listen_for(
+                self.listener,
+                (b"\x00\x00" * int(rate * 0.3)).join(takes[i]["pcm"] for i in unheard), rate,
+                lambda said: same_speech(words, said)[0])
+            same, detail = same_speech(words, heard or "")
             if same:
                 for i in unheard:
                     verdicts[i] = (True, f"heard locally: {detail}")

@@ -148,6 +148,20 @@ def same_speech(source: str, heard: str) -> tuple[bool, str]:
     return True, "the same words, spelled by ear"
 
 
+def listen_for(listener, pcm: bytes, sample_rate: int, good) -> str | None:
+    """A quick listen, and a full one unless `good` already likes what it heard.
+
+    The quick one mishears short clips. It only ever saves time on a yes; it
+    never decides a no.
+    """
+    quick = getattr(listener, "quick", None)
+    if quick is not None:
+        heard = quick(pcm, sample_rate)
+        if heard and good(heard):
+            return heard
+    return listener.hear(pcm, sample_rate)
+
+
 class LocalListener:
     """Whisper on this machine, loaded once and kept."""
 
@@ -174,7 +188,11 @@ class LocalListener:
                     self._why = f"{type(exc).__name__}: {exc}"[:160]
         return self._model
 
-    def hear(self, pcm: bytes, sample_rate: int) -> str | None:
+    def quick(self, pcm: bytes, sample_rate: int) -> str | None:
+        """`hear` in under half the time, and wrong more often: see `listen_for`."""
+        return self.hear(pcm, sample_rate, trim=True)
+
+    def hear(self, pcm: bytes, sample_rate: int, *, trim: bool = False) -> str | None:
         """What the audio says, or None when this machine cannot listen."""
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as out:
@@ -187,19 +205,29 @@ class LocalListener:
             if model is None:
                 return None
             try:
+                seconds = len(pcm) / 2 / sample_rate
+                self._look_only_at(model, seconds if trim else 30.0)
                 segments, _info = model.transcribe(
                     io.BytesIO(buffer.getvalue()), language="en", beam_size=1,
                     without_timestamps=True, condition_on_previous_text=False,
-                    temperature=0.0, chunk_length=self._window(len(pcm) / 2 / sample_rate))
+                    temperature=0.0, chunk_length=10 if len(pcm) < sample_rate * 18
+                    else None,
+                    max_new_tokens=int(seconds * 7) + 8 if trim else None)
                 return " ".join(str(s.text).strip() for s in segments).strip()
             except Exception as exc:
                 self._why = f"{type(exc).__name__}: {exc}"[:160]
                 return None
 
-    @staticmethod
-    def _window(seconds: float) -> int | None:
-        """How much audio to look at: Whisper's time goes on this, not on words."""
-        return next((size for size in (5, 10) if seconds < size - 1), None)
+    #: Silence kept after the speech, and the least it can make sense of.
+    TAIL_S, LEAST_S = 2.0, 7.0
+
+    def _look_only_at(self, model, seconds: float) -> None:
+        """Skip the padding: the encoder is handed 30 s however short the clip is."""
+        encode = getattr(type(model), "encode", None)
+        if encode is None:                      # a stand-in without an encoder
+            return
+        frames = min(3000, int(max(self.LEAST_S, seconds + self.TAIL_S) * 50) * 2)
+        model.encode = lambda features: encode(model, features[..., :frames])
 
     @property
     def available(self) -> bool:
