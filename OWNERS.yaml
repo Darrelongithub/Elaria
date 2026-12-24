@@ -522,7 +522,6 @@
     "src/assistant/sight.py",
     "src/assistant/tooluse.py",
     "src/assistant/workings.py",
-    "tests/test_z_tooluse.py",
     "src/assistant/_screen_linux.py",
     "src/assistant/whatsapp.py",
     "src/assistant/discovery.py",
