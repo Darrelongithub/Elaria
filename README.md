@@ -237,8 +237,8 @@ voiceprint is kept), then `assist hotword start`, or `[hotword] autostart = true
 and the request in one breath. Everything up to "that was you, calling her" is decided on the
 laptop; only then does the request go to the same transcriber as push-to-talk. It costs about
 15% of one core while waiting. Checked on recordings
-from this laptop's microphone (the owner scored 0.35-0.55, everything else 0.18 or less), not
-yet live; the name spotter missed some synthetic requests.
+from this laptop's microphone (the owner scored 0.35-0.55, five clips of other
+speakers 0.08 or less), not yet live; the name spotter missed some synthetic requests.
 
 ### Laptop actions in plain code (`desk.py`, `[desk] enabled = true`)
 

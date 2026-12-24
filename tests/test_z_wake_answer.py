@@ -231,3 +231,12 @@ def test_an_errand_with_nowhere_to_look_is_refused_not_completed(config, monkeyp
     asyncio.run(d._errand_start({"instruction": "find my lease", "roots": [str(tmp_path)]}))
     assert began == [[str(tmp_path)]]
     d.store.close()
+
+
+def test_a_quiet_voice_is_heard_to_the_end_of_the_sentence(daemon):
+    """Peaks of 0.05-0.10 are this laptop's normal; they used to count as silence."""
+    quiet = [speech_frame(1000)] * 200                      # peak 0.03, six seconds
+    _arm(daemon)
+    _run_hotword(daemon, PacedSource(quiet + SILENCE * 400))
+    assert len(daemon.clips) == 1
+    assert len(daemon.clips[0]) / 32000 >= 200 * FRAME_S - 0.2

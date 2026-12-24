@@ -17,6 +17,7 @@ governor and client are resident from boot.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import contextlib
 import hashlib
@@ -126,6 +127,28 @@ def _capture_cls(name: str):
     if own is not None and own is not _CAPTURE_ORIGINALS.get(name):
         return own
     return getattr(capture_mod, name)
+
+
+def _quiet_voice_gain(head: bytes) -> float:
+    """How much to turn up a verified opening before judging silence.
+
+    This laptop's microphone puts speech at peaks of 0.05-0.10, right on the
+    silence floor, so most of a sentence counted as a pause. Only the silence
+    judgement is scaled; what is transcribed is untouched.
+    """
+    size = int(WAKE_SAMPLE_RATE * 0.03) * 2
+    peaks = sorted(capture_mod.pcm_peak(head[at:at + size])
+                   for at in range(0, len(head) - size + 1, size))
+    loud = peaks[int(len(peaks) * 0.95)] if peaks else 0.0
+    return min(8.0, max(1.0, 0.3 / loud)) if loud > 0 else 1.0
+
+
+def _louder(frame: bytes, gain: float) -> bytes:
+    if gain == 1.0:
+        return frame
+    samples = array.array("h", frame[:len(frame) // 2 * 2])
+    return array.array("h", (max(-32768, min(32767, int(s * gain)))
+                             for s in samples)).tobytes()
 
 
 def _is_verified_attending(result) -> bool:
@@ -3305,9 +3328,10 @@ class Daemon:
             self._wake_called, session.wake + session.head[:WAKE_SAMPLE_RATE * 2]))
         try:
             ladder = session.ladder
+            gain = _quiet_voice_gain(session.head)
             step = int(WAKE_SAMPLE_RATE * 0.03) * 2
             for at in range(0, len(heard) - step + 1, step):
-                ladder.observe(bytes(heard[at:at + step]), 0.03)
+                ladder.observe(_louder(bytes(heard[at:at + step]), gain), 0.03)
             async for frame in source.frames():
                 # Rule 3, mid-session: the mic was handed over free, but she
                 # starts speaking (or a PTT press lands) while it is open.
@@ -3321,7 +3345,7 @@ class Daemon:
                 # session shut while holding no audio.
                 frame_s = len(frame) / float(WAKE_SAMPLE_RATE * 2)
                 heard += frame
-                asked = ladder.observe(frame, frame_s)
+                asked = ladder.observe(_louder(frame, gain), frame_s)
                 if ladder.silent_s == 0.0:
                     spoken = len(heard)
                 if (asked or ladder.close_due()
