@@ -142,6 +142,8 @@ _ONE_TAB = "window.open = (u) => { if (u) location.href = u; return null; };"
 class Browser:
     """One window, one page, one job at a time."""
 
+    signed_in = False
+
     def __init__(self, profile: Path, *, headless: bool = False, resolve: Callable = resolve_and_pin):
         self.profile, self.headless, self._resolve = Path(profile), headless, resolve
         self.lock = asyncio.Lock()
@@ -204,6 +206,10 @@ class Browser:
         target = pages[0]["targetId"] if pages else (await self._ask("Target.createTarget", url="about:blank"))["targetId"]
         self._page = target
         self._session = (await self._ask("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
+        await self._watch()
+
+    async def _watch(self) -> None:
+        """Every page load in this tab goes through `_gate` from here on."""
         await self._ask("Page.enable")
         await self._ask("Page.addScriptToEvaluateOnNewDocument", source=_ONE_TAB)
         await self._ask("Fetch.enable", patterns=[{"resourceType": "Document"}])
@@ -216,17 +222,22 @@ class Browser:
     async def _listen(self, reader: asyncio.StreamReader) -> None:
         with contextlib.suppress(asyncio.IncompleteReadError, OSError):
             while True:
-                heard = json.loads((await reader.readuntil(b"\0"))[:-1])
-                waiting = self._answers.pop(heard.get("id"), None)
-                if waiting is not None and not waiting.done():
-                    if "error" in heard:
-                        waiting.set_exception(Refused(str(heard["error"].get("message"))[:150]))
-                    else:
-                        waiting.set_result(heard.get("result") or {})
-                elif heard.get("method") == "Fetch.requestPaused":
-                    self._keep(self._gate(heard["params"]))
-                elif heard.get("method") == "Page.javascriptDialogOpening":
-                    self._keep(self._ask("Page.handleJavaScriptDialog", accept=False))
+                self._heard(json.loads((await reader.readuntil(b"\0"))[:-1]))
+        self._over()
+
+    def _heard(self, heard: dict) -> None:
+        waiting = self._answers.pop(heard.get("id"), None)
+        if waiting is not None and not waiting.done():
+            if "error" in heard:
+                waiting.set_exception(Refused(str(heard["error"].get("message"))[:150]))
+            else:
+                waiting.set_result(heard.get("result") or {})
+        elif heard.get("method") == "Fetch.requestPaused":
+            self._keep(self._gate(heard["params"]))
+        elif heard.get("method") == "Page.javascriptDialogOpening":
+            self._keep(self._ask("Page.handleJavaScriptDialog", accept=False))
+
+    def _over(self) -> None:
         for waiting in self._answers.values():
             if not waiting.done():
                 waiting.set_exception(Refused("the browser window was closed"))
@@ -241,7 +252,7 @@ class Browser:
             asked["sessionId"] = self._session
         waiting = self._answers[number] = asyncio.get_running_loop().create_future()
         try:
-            self._out.write(json.dumps(asked).encode() + b"\0")
+            self._send(asked)
             return await asyncio.wait_for(waiting, within)
         except TimeoutError:
             raise Refused("the page stopped answering") from None
@@ -249,6 +260,9 @@ class Browser:
             raise Refused("the browser window was closed") from None
         finally:
             self._answers.pop(number, None)
+
+    def _send(self, asked: dict) -> None:
+        self._out.write(json.dumps(asked).encode() + b"\0")
 
     async def _allowed(self, url: str) -> None:
         host = site(url)
@@ -375,6 +389,9 @@ class Browser:
         await self._run("scrollBy({top: innerHeight * 0.85, behavior: 'instant'})")
         await asyncio.sleep(1.0)
         return await self.look()
+
+    async def leave(self) -> None:
+        """The job is over, but what is on the screen was the point of it."""
 
     async def close(self) -> None:
         if self.running:

@@ -596,6 +596,9 @@ enabled = false
 # Her own Chrome window (separate profile). Links and search boxes are free; any
 # other button waits for a spoken yes; passwords, cards, mail and banks are refused.
 browser = false
+# Use your normal, signed-in Chrome instead, in tabs she opens herself. Run
+# `assist chrome` once to connect it. What she reads there goes to her model.
+your_chrome = false
 # Models to think with, best first; empty uses Google's with GEMINI_API_KEY.
 # Anything that speaks the chat-completions format works, a local server included.
 # key is the NAME of an environment variable, never the key itself:

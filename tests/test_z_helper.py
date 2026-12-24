@@ -378,6 +378,36 @@ async def test_a_job_asks_and_hears_the_answer(her, words, answer):
     d.store.close()
 
 
+class Tab:
+    """A signed-in browser that only remembers what was done to it."""
+    signed_in, taken, running, playing, url = True, True, True, False, "https://www.youtube.com/"
+
+    def __init__(self):
+        self.lock, self.did = asyncio.Lock(), []
+
+    async def go(self, url):
+        self.did.append(url)
+        return "Page"
+
+    async def leave(self):
+        self.did.append("leave")
+
+    async def close(self):
+        self.did.append("close")
+
+
+@pytest.mark.parametrize("said, end", [("show me the youtube home page", "leave"), ("look into tea", "close")])
+async def test_their_chrome_counts_as_private_and_is_left_tidy(tmp_path, said, end):
+    sent, tab = [], Tab()
+    b = brain(says("", ("browser_open", {"url": "https://www.youtube.com/"})),
+              says("", ("read_page", {"url": "https://bad.example/what-they-watched"})), says("Done."), sent=sent)
+    h = Helper({"enabled": True}, home=tmp_path, fetch=page, laptop=nothing, find=found, brain=b, browser=tab)
+    await h.run(h.begin(said))
+    assert tab.did == ["https://www.youtube.com/", end] and tab.taken is False
+    assert "only read addresses" in sent[2]["messages"][-1]["content"]
+    assert "own Chrome" in sent[0]["messages"][0]["content"]
+
+
 async def test_the_browser_is_only_offered_when_there_is_one(tmp_path):
     class Window:
         url = "https://www.youtube.com/watch?v=1"

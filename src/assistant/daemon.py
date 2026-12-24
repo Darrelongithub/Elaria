@@ -47,7 +47,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
-from . import browser, helper, sight, tooluse, workings
+from . import browser, chrome_link, helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
@@ -583,8 +583,10 @@ class Daemon:
         self._eye = sight.Eye()
         self.helper = helper.Helper(
             config.section("helper"), fetch=self._job_reads, laptop=self._job_does, ask=self._job_asks,
-            browser=browser.Browser(config.data_dir / "browser")
-            if config.section("helper").get("browser") is True else None)
+            browser=(None if config.section("helper").get("browser") is not True else
+                     chrome_link.SignedInBrowser(config.socket_path.parent / "chrome.sock")
+                     if config.section("helper").get("your_chrome") is True else
+                     browser.Browser(config.data_dir / "browser")))
         self.helper.on_wait = self._job_waits
         self.helper.on_step = lambda job, name, error: log_event(
             "helper.step", verdict="refused" if error else "ok",
@@ -7564,6 +7566,11 @@ class Daemon:
         reminder_task = asyncio.create_task(self._reminder_loop())
         if self._hotword_wanted:
             self._track_task(asyncio.create_task(self._hotword_autostart()))
+        if isinstance(self.helper.browser, chrome_link.SignedInBrowser):
+            try:
+                await self.helper.browser.listen()
+            except OSError as exc:
+                log_event("helper.chrome", level="error", verdict="not listening", detail=type(exc).__name__)
         if self.helper.ready():
             for job in self.helper.left_over():
                 self._track_task(asyncio.create_task(self._finish_job(job)))

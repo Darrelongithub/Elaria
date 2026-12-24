@@ -98,7 +98,11 @@ Your final message: at most three short spoken sentences. What is done, what is 
 
 _BROWSER = """
 
-Your own browser window is separate from the user's: not signed in unless they did that, and without their history. After opening, pressing or typing you are shown the page again. If they ask you to play something, choose it, open it, and make sure it says a video is playing; do that last, so nothing replaces it. When they say your browser, or want something played, use this window and not `laptop`, which uses theirs. For history, try https://www.youtube.com/feed/history once; if it isn't signed in, choose something good yourself and say so."""
+Your own browser window is separate from the user's: not signed in unless they did that, and without their history. For history, try https://www.youtube.com/feed/history once; if it isn't signed in, choose something good yourself and say so."""
+_THEIR_CHROME = """
+
+The browser_ tools work in a new tab of the user's own Chrome, where they are signed in. You can't see their other tabs. Their YouTube history is at https://www.youtube.com/feed/history."""
+_PLAYING = """ After opening, pressing or typing you are shown the page again. If they ask you to play something, choose it, open it, and make sure it says a video is playing; do that last, so nothing replaces it. When they say your browser, or want something played, use these tools and not `laptop`."""
 
 
 def doing(name: str, given: dict) -> str:
@@ -236,18 +240,24 @@ class Helper:
 
         # One window: a second job does without it.
         mine = self.browser is not None and not self.browser.lock.locked()
+        signed_in = mine and self.browser.signed_in
         async with self.browser.lock if mine else contextlib.nullcontext():
+            if signed_in:
+                self.browser.taken = False
             try:
                 return await agent.work(
-                    self.brain, _PROMPT.format(owner=self.owner, browser=_BROWSER if mine else ""), job.ask,
+                    self.brain, _PROMPT.format(owner=self.owner, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
                     agent.Work(job.folder, job.said, self.fetch, laptop, self.find,
                                browser=self.browser if mine else None, ask=ask,
-                               private=job.recent or job.messages is not None),
+                               private=job.recent or job.messages is not None or signed_in),
                     step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job), keep=lambda m: self._keep(job, m))
             finally:
                 # What they asked to see or hear is the point of the job; leave it be.
-                if mine and self.browser.running and not self.browser.playing and not _SHOW.search(job.said):
-                    await self.browser.close()
+                if mine and self.browser.running:
+                    if self.browser.playing or _SHOW.search(job.said):
+                        await self.browser.leave()
+                    else:
+                        await self.browser.close()
 
     @staticmethod
     def _again(job: Job) -> list[dict] | None:

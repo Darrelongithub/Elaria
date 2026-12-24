@@ -2789,6 +2789,7 @@ def build_parser() -> argparse.ArgumentParser:
     relay_archive.add_argument("fanout_id")
     relay_archive.add_argument("--confirm", action="store_true", required=True,
                                help="confirm the move into durable archive")
+    sub.add_parser("chrome", help="connect Elaria to your normal Chrome (once)")
     sub.add_parser("browser", help="open Elaria's own browser yourself, to sign it in to something such as YouTube")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
@@ -3292,6 +3293,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if args.command == "chrome":
+            from .chrome_link import connect_by_hand
+
+            return connect_by_hand(config.socket_path.parent / "chrome.sock")
         if args.command == "browser":
             from .browser import by_hand
 

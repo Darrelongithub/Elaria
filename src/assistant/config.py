@@ -822,6 +822,7 @@ DEFAULTS: dict = {
     "helper": {
         "enabled": False,
         "browser": False,
+        "your_chrome": False,
         "brains": [],
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
