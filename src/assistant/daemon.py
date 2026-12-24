@@ -48,6 +48,7 @@ from .containment import configured_discovery_roots, narrow_roots, require_withi
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
 from . import sight, tooluse, workings
+from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
 from .disclosure import (
@@ -3765,6 +3766,25 @@ class Daemon:
         score = await asyncio.to_thread(self.wake_guard.scorer.score_owner, voice)
         return score is not None and score >= self.wake_guard.gate.uncertain
 
+    async def _say_often(self) -> None:
+        """Make the lines she says most while nobody is waiting for them."""
+        await asyncio.sleep(90)
+        for line in SAID_OFTEN:
+            while self._calling_now():
+                await asyncio.sleep(20)
+            try:
+                made = await asyncio.to_thread(self.speech.prepare, line)
+            except Exception as exc:
+                log_event("speech.prepare", level="warn", verdict="stopped",
+                          detail=type(exc).__name__)
+                return                      # offline or out of quota: next start
+            if made:
+                await asyncio.sleep(6)      # a trickle, never in a caller's way
+
+    def _calling_now(self) -> bool:
+        caller = self._caller
+        return bool(self.is_speaking() or (caller is not None and caller.listening))
+
     async def _warm_voice(self) -> None:
         """Have her voice's line open by the time there is something to say."""
         async def chat() -> None:
@@ -6571,6 +6591,14 @@ class Daemon:
                 reply, via = (f"Not run: {why}. Say it again, or type it.", 
                               "local-refused")
                 intent = None
+        # Words on the screen come before the older rules, which know only buttons
+        # and gave up on "circle for me the text blueprint on this page".
+        if (company_command is None and speaker == "owner" and self.desk.enabled
+                and not unparsed_command and not params.get("errand")
+                and (intent is None or intent.kind in ("point", "where", "search"))):
+            shown = await self._show_for(route_text)
+            if shown is not None:
+                (reply, via, model), intent = shown, None
         if intent is not None and intent.kind in ("time", "date"):
             # Clock questions are trusted, read-only facts. Resolve them from
             # the OS clock in its system-local timezone; never send them to a
@@ -6591,12 +6619,6 @@ class Daemon:
             # "Elaria" / "hey Elaria" alone: a check-in. The settled terse line
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
-
-        if reply is None and speaker == "owner" and self.desk.enabled \
-                and not unparsed_command and not params.get("errand"):
-            shown = await self._show_for(route_text)
-            if shown is not None:
-                reply, via, model = shown
 
         # Things nothing in this build can do are answered here, not improvised
         # by a model that would say "Done." (honesty.py). A question about the
@@ -7423,6 +7445,8 @@ class Daemon:
         if self.desk.enabled:
             self._track_task(asyncio.create_task(
                 asyncio.to_thread(self.desk.index.ensure)))
+            if self.speech.prefers_cloud_voice() and self.config.gemini_mode == "live":
+                self._track_task(asyncio.create_task(self._say_often()))
         # WP0 watchdog (§4.2): auto-close a PTT/live session past the ceiling
         # with a visible marker (a missed release once held the mic ~9 min).
         watchdog_task = asyncio.create_task(self._session_watchdog_loop())

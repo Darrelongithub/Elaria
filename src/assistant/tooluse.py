@@ -43,7 +43,7 @@ _SCREEN_AT_ONCE = frozenset({"windows", "look", "focus", "scroll"})
 _NEVER = frozenset({"unknown", "save", "drop", "run", "me", "access", "open_shown"})
 
 _SOUNDS_LIKE_A_JOB = re.compile(
-    r"\b(?:loud(?:er)?|quiet(?:er)?|bright(?:er)?|dim(?:mer)?|dark(?:er)?|volume|sound|mute|hear|"
+    r"\b(?:loud(?:er)?|quiet(?:er)?|bright(?:er|ness)?|be up (?:by|at|before)|get me up|dim(?:mer)?|dark(?:er)?|volume|sound|mute|hear|"
     r"(?:music|songs?|tracks?|playlists?|play|pause|skip|remind(?:ers?)?|alarms?|timers?)|wake me|wake up|"
     r"(?:don'?t|do not) (?:let me )?forget|screen\s?shot|picture of|open|launch|close|shut|switch|"
     r"scroll|click|press|type|minimi[sz]e|full\s?screen|windows?|tabs?|browser|chrome|firefox|spotify|youtube|"

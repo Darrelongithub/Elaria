@@ -104,16 +104,79 @@ def test_sums_and_dates(text, answer):
     assert solve(text, NOW) == answer
 
 
+#: As people say it, not as the code would like it.
+CIRCLE_BLUEPRINT = """
+Look at my screen right now and find me the word blueprint and circle it.
+Circle for me the text blueprint on this page.
+Find me the word blueprint on the screen.
+Yes, you are to find the text blueprint.
+circle blueprint on my screen
+circle the word blueprint
+can you circle the word blueprint for me please
+could you please highlight blueprint on this page
+find the word blueprint and highlight it
+find blueprint and circle it
+find blueprint on this page and circle it for me
+I want you to circle the word blueprint
+I need you to find the word blueprint on my screen
+where does it say blueprint on my screen
+where is the word blueprint on this page
+show me where it says blueprint on the screen
+show me the word blueprint on this page
+point at the word blueprint
+point to where it says blueprint
+put a circle around the word blueprint
+draw a circle around blueprint on my screen
+read my screen and find the word blueprint
+look at the screen, find the word "blueprint" and mark it
+okay now circle the text that says blueprint
+are you able to circle the word blueprint on this website
+Elaria, on this page, circle the word blueprint
+Suckle the word blueprint.
+Sakal Dwaad blueprint
+Elara, saklawa the blueprint.
+underline the word blueprint here
+"""
+
+NOT_ON_SCREEN = """
+find budget.xlsx
+find my essay about blueprints
+circle back to that later
+what is the word for tired
+sickle cell disease
+cycle to work tomorrow
+I will cycle the long route
+mark the exam as done
+what's on my screen
+click the save button
+read me the news
+show me my downloads
+find me that pdf about networks
+where is my charger
+what does the word blueprint mean
+tell me about circles
+ring mum on the phone
+point taken
+look at my screen
+highlight of my day was lunch
+"""
+
+
+@pytest.mark.parametrize("text", CIRCLE_BLUEPRINT.strip().splitlines())
+def test_every_way_of_asking_for_the_ring(text):
+    assert (sight.parse(text) or "").lower() == "blueprint"
+
+
+@pytest.mark.parametrize("text", NOT_ON_SCREEN.strip().splitlines())
+def test_other_requests_are_left_alone(text):
+    assert sight.parse(text) is None
+
+
 @pytest.mark.parametrize("text, words", [
-    ("Look at my screen right now and find me the word blueprint and circle it.", "blueprint"),
     ("highlight the text open source for me", "open source"),
     ("where does it say total on my screen", "total"),
     ("Yes, you are to find the text blues blueprint.", "blues blueprint"),
-    ("Suckle the word blueprint.", "blueprint"), ("Sakal Dwaad blueprint", "blueprint"),
-    ("Elara, saklawa the blueprint.", "blueprint"), ("cycle to work tomorrow", None),
-    ("sickle cell disease", None), ("I will cycle the long route", None),
-    ("find budget.xlsx", None), ("circle back to that later", None),
-    ("what is the word for tired", None),
+    ("circle the phrase thank you for coming on this page", "thank you for coming"),
 ])
 def test_words_to_circle(text, words):
     assert sight.parse(text) == words
@@ -165,3 +228,10 @@ def test_try_again_looks_again(text, yes):
 ])
 def test_a_command_she_recites_is_noticed(reply, commands):
     assert tooluse.told_to_say(reply) == commands
+
+
+def test_circling_is_spoken_from_lines_made_ready():
+    from assistant.desk import SAID_OFTEN, aloud
+
+    assert aloud('There, I\'ve circled "blueprint".') in SAID_OFTEN
+    assert aloud('There, I\'ve circled "a". It\'s on the screen 2 more times; that\'s the top one.') in SAID_OFTEN

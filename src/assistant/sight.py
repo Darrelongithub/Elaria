@@ -15,25 +15,27 @@ import threading
 from difflib import SequenceMatcher
 
 _I = re.IGNORECASE
-_MARK = r"(?:circle|highlight|underline|mark|ring|point\s+(?:at|to|out)|zungushia)"
+_MARK = r"(?:circle|encircle|highlight|underline|mark|ring|point\s+(?:at|to|out)|put\s+a\s+(?:circle|ring)\s+(?:around|round|on)|draw\s+a\s+(?:circle|ring)\s+(?:around|round|on)|zungushia)"
 _FIND = r"(?:find|spot|locate|show|see|read|look\s+for|search\s+for)"
-_KIND = r"(?:words?|text|phrase|name|sentence|number)"
-_SCREEN = r"(?:on|in|at)\s+(?:my|the|this)\s+screen"
+_KIND = r"(?:words?|text|phrase|name|sentence|number|line|heading|title)"
+_PLACE = (r"(?:(?:which|that)\s+(?:is|are)\s+)?(?:(?:somewhere|anywhere|right\s+here|here)\s+)?"
+          r"(?:on|in|at|from)\s+(?:my|the|this|that)\s+(?:current\s+)?"
+          r"(?:screen|page|web\s?page|website|site|tab|window|document|terminal|display|laptop)")
+#: What can be said around the words without being any of them.
+_FILLER = re.compile(
+    rf"\b(?:for\s+me|please|(?:right\s+)?now|real\s+quick|quickly|{_PLACE}|"
+    rf"(?:and\s+|then\s+)*(?:{_MARK})\s+(?:it|them|that)(?:\s+for\s+me)?|"
+    rf"(?:and\s+|then\s+)*(?:show|tell)\s+me\s+where\s+(?:it|that)(?:\s+is|'s))\b", _I)
 _LEAD = re.compile(
-    r"^\s*(?:(?:please|hey|hi|ok|okay|now|so|just|elaria|and|yes|yeah|no|i\s+(?:said|meant|want\s+you\s+to|need\s+you\s+to)|"
-    r"you(?:'re|\s+are)\s+(?:supposed\s+)?to|you\s+(?:need|have)\s+to)[\s,]+)*"
-    r"(?:(?:can|could|will|would)\s+you\s+)?(?:please\s+)?"
-    rf"(?:(?:have\s+a\s+)?(?:look|check)\s+(?:at|on)\s+(?:my|the|this)\s+screen(?:\s+(?:right\s+)?now)?[\s,]*(?:and\s+|then\s+)*)?"
-    rf"(?:{_SCREEN}[\s,]+)?", _I)
-_TAIL = re.compile(
-    rf"(?:[\s,]*(?:\b{_SCREEN}|\band\s+(?:then\s+)?{_MARK}\s+(?:it|them|that)|\bfor\s+me|\bplease|\b(?:right\s+)?now|"
-    r"\b(?:is|are|says?)))*[\s.?!]*$", _I)
-_ASKS = (
-    re.compile(rf"^(?:{_MARK}|{_FIND})\s+(?:me\s+)?(?:where\s+)?(?:it\s+says\s+|(?:the\s+|a\s+)?{_KIND}\s+(?:that\s+says?\s+|called\s+)?)(?P<q>.+)$", _I),
-    re.compile(rf"^where(?:'s|\s+is|\s+does\s+it\s+say)\s+(?:the\s+)?(?:{_KIND}\s+)?(?P<q>.+)$", _I),
-    re.compile(rf"^(?:{_MARK}|{_FIND})\s+(?:me\s+)?(?P<q>.+)$", _I),
-)
-
+    r"^(?:(?:hey|hi|ok|okay|so|just|elaria|and|yes|yeah|no|now|then|also|"
+    r"i\s+(?:said|meant|want\s+you\s+to|need\s+you\s+to|asked\s+you\s+to|would\s+like\s+you\s+to)|i'd\s+like\s+you\s+to|"
+    r"you(?:'re|\s+are)\s+(?:supposed\s+)?to|you\s+(?:need|have)\s+to|(?:can|could|will|would)\s+you|are\s+you\s+able\s+to|"
+    r"help\s+me|try\s+(?:to|and)|(?:have\s+a\s+|take\s+a\s+)?(?:look|check|read)(?:\s+(?:at|through))?(?:\s+(?:my|the|this)\s+screen)?\s+and|"
+    r"(?:have\s+a\s+|take\s+a\s+)?look\s+(?:at|on)\s+(?:my|the|this)\s+screen)\b[\s,.]*)+", _I)
+_ASK = re.compile(rf"^(?:{_MARK}|{_FIND}|where(?:'s|\s+is|\s+are|\s+does\s+it\s+say|\s+it\s+says?)?)\s+(?:me\s+)?", _I)
+_BEFORE = re.compile(
+    rf"^(?:(?:where|what|which)\s+)?(?:it\s+says?\s+)?(?:(?:the|a|an|that|this|every|all|any)\s+)?(?:(?:of\s+)?(?:the\s+)?{_KIND}\s+)?"
+    r"(?:(?:that\s+)?(?:says?|reads?|called|saying)\s+)?", _I)
 
 AGAIN = re.compile(r"^\s*(?:(?:please|ok|okay|yes|no|can\s+you|could\s+you|just|elaria)[\s,]+)*"
                    r"(?:try|look|check|do\s+(?:it|that)|find\s+it|circle\s+it)(?:\s+(?:it|that))?\s*(?:once\s+more|again|now)"
@@ -54,21 +56,31 @@ def parse(text: str) -> str | None:
         return None
     if len(raw.split()) <= 8:
         raw = _MISHEARD.sub("circle the word ", raw)
-    ask = raw[_LEAD.match(raw).end():]
-    marked = re.search(rf"\b{_MARK}\b", raw, _I)
-    screen = re.search(r"\b(?:my|the|this)\s+screen\b", raw, _I)
-    named = re.search(rf"\b(?:the|a)\s+{_KIND}\b|\bit\s+says?\b", raw, _I)
-    plain = re.match(r"(?:find|spot|look\s+for)\s+(?:me\s+)?(?:the|a)\s+(?:words?|text)\s", ask, _I)
-    if not (plain or (marked and named) or (screen and (marked or named)) or
-            (marked and re.search(rf"{_MARK}\s+(?:it|them|that)\b", raw, _I))):
+    mark = re.search(rf"\b{_MARK}\b", raw, _I)
+    place = re.search(rf"\b{_PLACE}\b", raw, _I)
+    named = re.search(rf"\b(?:the|a|this|that|every)\s+{_KIND}\b|\bit\s+says?\b", raw, _I)
+    then_mark = re.search(rf"\b{_MARK}\s+(?:it|them|that)\b", raw, _I)
+    ask = _LEAD.sub("", raw)
+    ask = " ".join(_FILLER.sub(" ", ask).split())
+    ask = _LEAD.sub("", ask).strip(" ,.?!")
+    began = _ASK.match(ask)
+    if not began:
         return None
-    ask = _TAIL.sub("", ask)
-    for pattern in _ASKS:
-        if m := pattern.match(ask):
-            words = m["q"].strip(" \"'“”.,?!")
-            words = re.sub(rf"^(?:the\s+)?{_KIND}\s+", "", words, flags=_I)
-            return words if re.search(r"\w", words) and len(words) <= 80 else None
-    return None
+    first = re.match(rf"{_MARK}\b", ask, _I)
+    explicit = re.match(r"(?:find|spot|look\s+for)\s+(?:me\s+)?(?:the|a)\s+(?:words?|text)\s", ask, _I)
+    if not (explicit or then_mark or (mark and first and (named or place)) or (place and named)):
+        return None
+    rest = ask[began.end():]
+    if quoted := re.search(r"[\"“]([^\"”]+)[\"”]", rest):
+        rest = quoted[1]
+    else:
+        rest = _BEFORE.sub("", rest, count=1)
+    words = re.sub(r"(?:\s+(?:is|are|it|says?|and|then|written))+$", "", rest.strip(" \"'“”.,?!"), flags=_I)
+    words = re.sub(r"(?<=\w)\s+(?:right\s+)?here$", "", words, flags=_I)
+    if len(words) > 80 or not re.search(r"\w", words) or re.fullmatch(
+            rf"(?:{_KIND}|it|that|this|them|me|the|a)(?:\s+(?:{_KIND}|it|that))*", words, _I):
+        return None
+    return words
 
 
 def _flat(text: str) -> str:

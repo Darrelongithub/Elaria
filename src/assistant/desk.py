@@ -37,6 +37,7 @@ from . import tooluse
 from .discovery import EXCLUDED_DIRNAMES
 from .safety import expand, is_protected
 from .whatsapp import NotLinked, WhatsApp
+from .workings import in_figures
 
 #: Areas of `honesty.NO_PATH` this module takes over when it is enabled.
 AREAS = frozenset({"reminders", "sound", "apps", "files"})
@@ -653,6 +654,43 @@ _ORDINAL = _p(r"open\s+(?:it|that|(?:the\s+)?(first|second|third|1st|2nd|3rd)(?:
 _SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+)\s*", _I)
 
 
+_WHEN = r"(?:in\s+.{1,30}?(?:seconds?|minutes?|mins?|hours?)|(?:tomorrow|tonight|today)?\s*at\s+.{1,20}?|tomorrow(?:\s+\w+)?|tonight)"
+_SCREEN_WORD = r"(?:the|my|this)\s+(?:screen|display)"
+#: Everyday wording for things she already does. Doing these here saves the
+#: second or two a model takes to say the same (measured 2026-12-24).
+_SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
+    (r"(?:it's|it\s+is|that's|this\s+is|the\s+(?:music|sound|volume)\s+is)\s+(?:way\s+|a\s+bit\s+|still\s+)?too\s+loud|too\s+loud|"
+     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:quieter|lower|softer)|quieter", "volume down"),
+    (r"(?:it's|it\s+is|that's|this\s+is|the\s+(?:music|sound|volume)\s+is)\s+(?:way\s+|a\s+bit\s+|still\s+)?too\s+(?:quiet|low|soft)|too\s+quiet|"
+     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:louder|higher)|louder", "volume up"),
+    (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?brighter|brighten\s+{_SCREEN_WORD}|"
+     rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+(?:dark|dim)", "brightness up"),
+    (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?(?:darker|dimmer)|dim\s+{_SCREEN_WORD}|"
+     rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+bright", "brightness down"),
+    (r"(?:play|go\s+back\s+to|back\s+to)\s+the\s+(?:previous|last)\s+(?:song|track|one)|go\s+back\s+a\s+(?:song|track)", "previous song"),
+    (r"(?:put\s+on|play)\s+(?:some|a\s+bit\s+of|my)\s+(?:music|songs|tunes)|put\s+(?:the\s+|some\s+)?music\s+on", "play"),
+    (r"screen\s?shot(?:\s+(?:this|that|it|my\s+screen|the\s+screen))?|(?:take|grab|get)\s+(?:a\s+)?(?:picture|photo|snapshot|capture)\s+of\s+"
+     r"(?:my|the|this)\s+screen|capture\s+(?:my|the|this)\s+screen", "take a screenshot"),
+    (r"google\s+(?P<q>(?!chrome\b|maps\b|drive\b|docs\b).+)", r"search google for {q}"),
+    (r"(?:shut|kill)\s+(?:down\s+)?(?P<q>(?!up\b|down\b).+)", r"close {q}"),
+    (r"timer\s+(?:of\s+)?(?P<q>\d.*)", r"set a timer for {q}"),
+    (r"(?:don't|do\s+not)\s+let\s+me\s+forget\s+(?P<q>.+)", r"remind me {q}"),
+    (rf"(?P<w>{_WHEN}),?\s+(?:can\s+you\s+)?remind\s+me\s+(?P<q>(?:to|about|that)\s+.+)", r"remind me {w} {q}"),
+    (r"(?:have\s+i\s+got|are\s+there|is\s+there|do\s+i\s+have|did\s+i\s+set)\s+(?:any|an|a)\s+(?:reminders?|alarms?|timers?)"
+     r"(?:\s+(?:coming\s+up|set|on|for\s+(?:today|tonight|tomorrow)|today|tonight|tomorrow|left|running))*", "what reminders do i have"),
+)]
+
+
+def usual_words(ask: str) -> str:
+    """The wording she knows for an everyday way of saying it, else `ask` itself."""
+    for pattern, means in _SAME_AS:
+        if m := pattern.match(ask):
+            return means.format(**m.groupdict())
+    if re.search(r"\b(?:volume|sound|brightness)\b", ask, _I):
+        return in_figures(ask)
+    return ask
+
+
 class Desk:
     def __init__(self, config, store, *, home: Path | None = None,
                  desktop: Desktop | None = None, now=datetime.now, on_reminder=None):
@@ -705,6 +743,7 @@ class Desk:
         ask = _TAIL.sub("", text[_LEAD.match(text).end():]).replace("’", "'").strip()
         if not ask or len(ask) > 300:
             return None
+        ask = usual_words(ask)
         if self.whatsapp:
             if made := self.whatsapp.parse(ask):
                 return Step("whatsapp", {"do": made[0], **made[1]})
@@ -785,6 +824,8 @@ class Desk:
 
     def _parse_open(self, target: str, *, explicit: bool) -> Step | None:
         target = target.strip().strip("\"'")
+        if re.search(r"\b(?:is|are|was|isn't|aren't)\b", target, _I):
+            return None             # "open source is great" is a remark
         plain = re.sub(r"^(?:the|my|a|an)\s+|\s+(?:app|application|window|website|site|page)$", "",
                        target, flags=_I)
         if re.fullmatch(r"(?:https?://)?(?:[\w-]+\.)+[a-z]{2,}(?:/[^\s\"'<>\\]*)?", plain, _I) and (
@@ -1539,8 +1580,21 @@ def file_prompt(request: str, name: str, text: str) -> str:
         f"<<<FILE\n{text[:READ_CHARS]}\nFILE>>>")
 
 
+CIRCLED = "There, I've circled it."
+CIRCLED_TOP = "There. It's on the screen more than once, so I circled the top one."
+#: Said often enough to have ready: her voice takes three seconds to make.
+SAID_OFTEN = (
+    CIRCLED, CIRCLED_TOP, "Muted.", "Next one.", "Back one.", "Playing.", "Paused.",
+    "Okay, I left it.", "No reminders set.", "Chrome is open.", "Spotify is open.",
+    "youtube is open.", *(f"Volume {n}%." for n in range(10, 101, 10)),
+    *(f"Brightness {n}%." for n in range(20, 101, 20)),
+)
+
+
 def aloud(reply: str) -> str:
     """The version to speak: names without underscores or endings, lists cut short."""
+    if m := re.match(r"There, I've circled \".+?\"\.( It's on the screen \d+ more)?", reply):
+        return CIRCLED_TOP if m[1] else CIRCLED
     text = re.sub(r"\n\(From .+?\)$", "", reply)
     first, _newline, rest = text.partition("\n- ")
     parts = first.split("; ")

@@ -46,7 +46,7 @@ for _kind, _table in {
             _UNITS[_name] = (_kind, Decimal(_size))
 
 
-def _digits(text: str) -> str:
+def in_figures(text: str) -> str:
     """"eighteen" and "two hundred and five" as figures."""
     def one(m):
         total = part = 0
@@ -182,7 +182,7 @@ def solve(text: str, now: datetime | None = None) -> str | None:
         return None
     if there := _elsewhere(raw, now):
         return there
-    figures = _digits(raw)
+    figures = in_figures(raw)
     ask = _ASK.sub("", figures, count=1)
     if (value := _sum(ask)) is not None:
         return f"{say(value)}."

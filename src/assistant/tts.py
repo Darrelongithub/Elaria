@@ -873,6 +873,13 @@ class SpeechService:
         return self._cache_path(text, self.descriptor(), backend.name)
 
     # -- interim online voice (Gemini native audio) --------------------------------
+    def prepare(self, text: str) -> bool:
+        """Render a line she will want later. True if that took a call."""
+        if self.voice_route()[0] != "gemini" or self._route_cache_path(text).exists():
+            return False
+        self.synthesize(text)
+        return True
+
     def warm_line(self) -> None:
         """Open the cloud voice's line ahead of a reply. Says and sends nothing."""
         client = self._gemini_client()
