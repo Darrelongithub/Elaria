@@ -1,6 +1,7 @@
 """A verified "Elaria, ..." is answered, and a dropped one doesn't deafen her."""
 from __future__ import annotations
 
+import array
 import asyncio
 import json
 import math
@@ -344,7 +345,8 @@ def test_a_stranger_cannot_finish_the_owners_sentence():
     assert _called(Hears(), 9000, [])[0] == "idle"
 
 
-@pytest.mark.parametrize("wait_s, calls", [(3.0, 1), (9.0, 2)])
+# The sound plays some sixty times too fast, so the long wait needs room to spare.
+@pytest.mark.parametrize("wait_s, calls", [(3.0, 1), (24.0, 2)])
 def test_after_her_name_alone_she_waits_for_the_rest(daemon, wait_s, calls):
     tones = []
 
@@ -362,9 +364,13 @@ def test_after_her_name_alone_she_waits_for_the_rest(daemon, wait_s, calls):
         return result
 
     guard.verify = verify
+    # Her name is only ever heard in speech, not in the quiet between.
+    scripted = guard.keyword_model
+    hears = scripted.score_window
+    scripted.score_window = lambda pcm: hears(pcm) if max(array.array("h", pcm)) > 1000 else 0.0
     room = [speech_frame(20)]
     _run_hotword(daemon, PacedSource(
         _owner_stream(84) + room * int(wait_s / FRAME_S)
-        + [speech_frame()] * 60 + room * 100))
+        + [speech_frame()] * (60 if calls == 1 else 160) + room * 100))
     # After the long wait she had given up, so the words counted as a new call.
     assert len(tones) == calls and len(daemon.asked) == 1
