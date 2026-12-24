@@ -821,6 +821,7 @@ DEFAULTS: dict = {
     # brains: models to think with, best first; empty means Google's.
     "helper": {
         "enabled": False,
+        "browser": False,
         "brains": [],
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

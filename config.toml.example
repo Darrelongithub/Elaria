@@ -590,9 +590,12 @@ country_code = ""
 [helper]
 # Whole jobs ("research X and make me a page about it") done in the background by
 # her own loop. A job gets web reading (needs reach.enabled), its own folder under
-# ~/Elaria Jobs and her easily undone commands: no shell, no mail, no clicking.
+# ~/Elaria Jobs and her easily undone commands: no shell, no mail.
 # The request and what it reads go to whichever model is thinking.
 enabled = false
+# Her own Chrome window (separate profile). Links and search boxes are free; any
+# other button waits for a spoken yes; passwords, cards, mail and banks are refused.
+browser = false
 # Models to think with, best first; empty uses Google's with GEMINI_API_KEY.
 # Anything that speaks the chat-completions format works, a local server included.
 # key is the NAME of an environment variable, never the key itself:

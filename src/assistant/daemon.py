@@ -47,7 +47,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
-from . import helper, sight, tooluse, workings
+from . import browser, helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
@@ -582,7 +582,14 @@ class Daemon:
             )
         self._eye = sight.Eye()
         self.helper = helper.Helper(
-            config.section("helper"), fetch=self._job_reads, laptop=self._job_does)
+            config.section("helper"), fetch=self._job_reads, laptop=self._job_does, ask=self._job_asks,
+            browser=browser.Browser(config.data_dir / "browser")
+            if config.section("helper").get("browser") is True else None)
+        self.helper.on_wait = self._job_waits
+        self.helper.on_step = lambda job, name, error: log_event(
+            "helper.step", verdict="refused" if error else "ok",
+            detail=f"job={job.number}; {name[:30]}; {error[:70]}")
+        self._job_question: asyncio.Future | None = None
         self.helper.brain.note = lambda model, how, took: log_event(
             "helper.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._nus_pointer = Pointer(
@@ -3185,6 +3192,10 @@ class Daemon:
     async def _job_for(self, text: str, recent: list[dict], *, offline: bool
                        ) -> tuple[str, str, str | None] | None:
         """Work that takes a while goes to the background; so do questions about it."""
+        waiting = self._job_question
+        if waiting is not None and not waiting.done() and (answer := helper.YES_OR_NO.match(text)):
+            waiting.set_result(bool(answer["yes"]))
+            return ("Okay, going ahead." if answer["yes"] else "Okay, I won't."), DESK_VIA, None
         if helper.STOP.match(text) and self.helper.jobs:
             count = await self.helper.stop()
             return ("Stopped it." if count == 1 else f"Stopped {count} jobs."), DESK_VIA, None
@@ -3228,12 +3239,41 @@ class Daemon:
             text = "That job is finished." if outcome.ok else "That job didn't finish."
         self.sessions.append("assistant", text, channel="job", via="own-job", ts=iso_now())
         await self.broadcast({"event": "job.finished", "id": job.number, "ok": outcome.ok})
+        await self._tell(text)
+
+    async def _tell(self, text: str) -> None:
+        """Say something unasked, once nobody is mid-sentence."""
         for _ in range(20):
             if not self._calling_now():
                 break
             await asyncio.sleep(3)
         if not self.presence.status().enabled:
             await self._maybe_speak_reply(text, {"speak": True})
+
+    def _job_waits(self, job) -> None:
+        log_event("helper.waiting", detail=f"job={job.number}")
+        text = "My free models are used up for now. I've kept my place and I'll carry on when one is back."
+        self.sessions.append("assistant", text, channel="job", via="own-job", ts=iso_now())
+        self._track_task(asyncio.create_task(self._tell(text)))
+
+    async def _job_asks(self, job, question: str) -> bool:
+        """A job wants to press or type something that matters. Silence is a no."""
+        busy = self._job_question is not None and not self._job_question.done()
+        if (busy or job.stopped or self.disclosure.company() or self.presence.status().enabled
+                or self.showoff.status().get("active") or is_halted(self.config.socket_path.parent)):
+            return False
+        waiting = self._job_question = asyncio.get_running_loop().create_future()
+        self.sessions.append("assistant", question, channel="job", via="own-job", ts=iso_now())
+        await self.broadcast({"event": "job.question", "id": job.number})
+        try:
+            await self._tell(question + " Say Elaria, yes, or no.")
+            said = await asyncio.wait_for(waiting, 180)
+        except TimeoutError:
+            said = False
+        finally:
+            self._job_question = None
+        log_event("helper.asked", verdict="yes" if said else "no", detail=f"job={job.number}")
+        return said
 
     async def _job_reads(self, url: str) -> str:
         """A page for a background job, through the same guarded reader as ever."""
@@ -7524,6 +7564,10 @@ class Daemon:
         reminder_task = asyncio.create_task(self._reminder_loop())
         if self._hotword_wanted:
             self._track_task(asyncio.create_task(self._hotword_autostart()))
+        if self.helper.ready():
+            for job in self.helper.left_over():
+                self._track_task(asyncio.create_task(self._finish_job(job)))
+                log_event("helper.resumed", detail=f"job={job.number}")
         if self.desk.enabled:
             self._track_task(asyncio.create_task(
                 asyncio.to_thread(self.desk.index.ensure)))

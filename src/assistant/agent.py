@@ -21,6 +21,8 @@ from pathlib import Path
 
 import httpx
 
+from .browser import Refused
+
 GOOGLE = "https://generativelanguage.googleapis.com/v1beta/openai"
 #: Google's documented stand-in for a thought another model had.
 _NO_THOUGHT = {"google": {"thought_signature": "skip_thought_signature_validator"}}
@@ -28,6 +30,10 @@ BRAINS = tuple({"model": m, "url": GOOGLE, "key": "GEMINI_API_KEY"} for m in (
     # Free plan: about 20 requests a day each, so a job leans on several.
     "gemini-4-hydrogen", "gemini-4-helium", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
     "gemini-3.5-flash", "gemini-3.5-flash-lite"))
+
+
+#: Where a job keeps its place, so it can carry on later.
+NOTES = ".job.json"
 
 
 class NoBrain(RuntimeError):
@@ -40,11 +46,12 @@ class Brain:
     #: Google sends a tool call only when all of it is written, so a model busy
     #: writing a page is as silent as a dead one. Patience is for whoever just
     #: answered, and for everyone once all have failed.
-    START_S, PATIENT_S, WHOLE_S, GIVE_UP_S = 45.0, 120.0, 240.0, 420.0
+    START_S, PATIENT_S, WHOLE_S, GIVE_UP_S = 30.0, 120.0, 240.0, 420.0
 
     def __init__(self, brains=BRAINS, *, client: httpx.AsyncClient | None = None):
         self.brains = [dict(b) for b in brains if os.environ.get(str(b.get("key") or "")) or not b.get("key")]
         self._rest: dict[str, float] = {}
+        self._froze: dict[str, int] = {}
         self._client = client
         self.used: list[str] = []
         self._last = ""         # whoever answered last is awake: ask there first
@@ -147,6 +154,7 @@ class Brain:
                 if message.get("tool_calls") or str(message.get("content") or "").strip():
                     self.used.append(brain["model"])
                     self._last = brain["model"]
+                    self._froze.pop(brain["model"], None)
                     self.note(brain["model"], "ok", time.monotonic() - began)
                     keep = {k: message[k] for k in ("content", "tool_calls", "extra_content") if message.get(k)}
                     return {"role": "assistant", "content": "", **keep, "_by": brain["model"]}
@@ -155,7 +163,9 @@ class Brain:
             elif "PerDay" in why:
                 rest = 1800.0
         except (TimeoutError, httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-            rest, how = 60.0, type(exc).__name__
+            how = type(exc).__name__
+            froze = self._froze[brain["model"]] = self._froze.get(brain["model"], 0) + 1
+            rest = min(60.0 * 3 ** (froze - 1), 1800.0)     # a habit is skipped for longer
         self.note(brain["model"], how, time.monotonic() - began)
         self._rest[brain["model"]] = time.monotonic() + rest
         return None
@@ -181,6 +191,17 @@ TOOLS = [
 ]
 
 
+BROWSER_TOOLS = [
+    _tool("browser_open", "Open an address in your own browser window, which the user can see. Use it to show or play "
+          "something, or when a page needs pressing or searching. To only read, read_page is quicker. "
+          "YouTube search: https://www.youtube.com/results?search_query=your+words", url="an https address"),
+    _tool("browser_press", "Press one of the numbered things on the page. Buttons that matter wait for the user's yes.",
+          number="its number"),
+    _tool("browser_type", "Type into a numbered box. A search box is also submitted.", number="its number", text="the words"),
+    _tool("browser_scroll", "Scroll down and look again."),
+]
+
+
 @dataclass
 class Work:
     """What one job may touch and what it has done."""
@@ -190,6 +211,8 @@ class Work:
     fetch: Callable[[str], Awaitable[str]]
     laptop: Callable[[str], Awaitable[tuple[str, bool]]]
     find: Callable[[str], Awaitable[tuple[str, list[str]]]]
+    browser: object | None = None
+    ask: Callable[[str], Awaitable[bool]] | None = None
     private: bool = False
     seen: set[str] = field(default_factory=set)
     read: list[str] = field(default_factory=list)
@@ -208,6 +231,24 @@ class Work:
         return url in self.seen or url in self.asked or (
             not self.private and "?" not in url and "#" not in url and len(url) <= 150)
 
+    async def _browse(self, name: str, given: dict) -> str:
+        if name == "browser_open":
+            url = str(given["url"])
+            if not (self._may_read(url) or _SEARCH_PAGE.match(url)):
+                return "Error: only open addresses that came from search or the request."
+            seen = await self.browser.go(url)
+            self.read.append(url)
+        elif name == "browser_press":
+            seen = await self.browser.press(given["number"], self.ask)
+        elif name == "browser_type":
+            seen = await self.browser.type(given["number"], given["text"], self.ask, private=self.private)
+        elif name == "browser_scroll":
+            seen = await self.browser.scroll()
+        else:
+            return "Error: there is no such tool."
+        self.seen.add(self.browser.url)
+        return seen[:14_000]
+
     def _sources(self, content: str) -> str:
         """Models list papers they never opened; hold the page to what was read."""
         if not re.search(r"\b(?:sources?|references?|bibliography|further reading)\b", content, re.I):
@@ -225,7 +266,7 @@ class Work:
             return text
         if name == "read_page":
             url = str(given["url"])
-            if not self._may_read(url):
+            if not (self._may_read(url) or _SEARCH_PAGE.match(url)):
                 return "Error: only read addresses that came from search."
             text = await self.fetch(url)
             if text.startswith("Error"):
@@ -250,13 +291,18 @@ class Work:
             return "Changed."
         if name == "read_file":
             return self._file(given["name"]).read_text()[:20_000]
+        if name.startswith("browser_") and self.browser is not None:
+            return await self._browse(name, given)
         if name == "laptop":
             text, ok = await self.laptop(str(given["command"]))
-            self.private = True             # may have named files or windows
+            # Its answer may name the user's files or windows.
+            self.private = self.private or not _TELLS_NOTHING.match(str(given["command"]))
             return text if ok else f"Error: {text}"
         return "Error: there is no such tool."
 
 
+_TELLS_NOTHING = re.compile(r"^\s*(?:open|volume|pause|play|resume|next|previous|mute|unmute|brightness|scroll|switch|take|remind)\b", re.I)
+_SEARCH_PAGE = re.compile(r"^https://www\.youtube\.com/feed/history$|^https://(?:en\.wikipedia\.org/wiki/[\w%().,'-]{1,120}|www\.youtube\.com/(?:watch\?v=[\w-]{11})?)$|^https://(?:www\.youtube\.com/results\?search_query=|en\.wikipedia\.org/w/index\.php\?search=)[\w+%.-]{1,150}$")
 _WANTS_FILE = re.compile(
     r"\b(?:write|make|create|build|design|draft|prepare|put together|generate|code|animate|save)\b.{0,60}\b(?:report|essay|summary|document|"
     r"notes|guide|table|page|website|site|app|game|animation|presentation|slides|poster|diagram|chart|email|letter|story|quiz|file)\b", re.I | re.S)
@@ -272,6 +318,8 @@ async def _use(job: Work, name: str, given: dict) -> str:
         return await job.use(name, given)
     except KeyError as exc:
         return f"Error: {exc} is missing."
+    except Refused as exc:
+        return f"Error: {exc}."
     except httpx.HTTPError as exc:
         code = getattr(getattr(exc, "response", None), "status_code", "")
         return f"Error: the site didn't answer ({code or type(exc).__name__}). Try another way."
@@ -280,23 +328,36 @@ async def _use(job: Work, name: str, given: dict) -> str:
 
 
 async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
-               step: Callable[[str, dict], None] = lambda n, g: None, most: int = 45) -> str:
-    """Run one job to its end and return its last words."""
-    messages: list[dict] = [{"role": "system", "content": prompt}, {"role": "user", "content": ask}]
+               step: Callable[[str, dict], None] = lambda n, g: None, most: int = 45,
+               after: Callable[[str, str], None] = lambda n, e: None,
+               messages: list[dict] | None = None, keep: Callable[[list[dict]], None] = lambda m: None) -> str:
+    """Run one job to its end and return its last words. `messages` carries on
+    one that was interrupted; `keep` is given the history after every step."""
+    messages = messages or [{"role": "system", "content": prompt}, {"role": "user", "content": ask}]
+    tools = TOOLS + (BROWSER_TOOLS if job.browser is not None else [])
     before: dict[str, int] = {}
-    searches, nudged = 0, False
+    searches, nudged, owned_up = 0, False, False
+    worked: dict[str, bool] = {}
+    errors: dict[str, str] = {}
     for turn in range(most):
         if turn == most - 4:
             messages.append({"role": "user", "content": "Time is nearly up. Save what you have and finish."})
-        message = await brain.think(_shorter(messages), TOOLS)
+        message = await brain.think(_shorter(messages), tools)
         messages.append(message)
         calls = message.get("tool_calls") or []
         if not calls:
-            made = any(p.is_file() for p in job.folder.rglob("*"))
+            made = any(p.is_file() and p.name != NOTES for p in job.folder.rglob("*"))
             if _WANTS_FILE.search(job.asked) and not made and not nudged:
                 nudged = True
                 messages.append({"role": "user", "content": "Nothing has been saved yet, and the job asks for something "
                                  "to be made. Make it now with write_file, or say plainly why you can't."})
+                continue
+            broken = [f"{name} ({errors[name]})" for name, fine in worked.items() if not fine]
+            if broken and not owned_up:
+                owned_up = True
+                messages.append({"role": "user", "content": "Before you finish: these never worked in this job: "
+                                 + "; ".join(broken) + ". Try another way if there is one. Otherwise give your final "
+                                 "message again, saying plainly what did not happen."})
                 continue
             return str(message.get("content") or "")
         todo: list[Awaitable[str]] = []
@@ -322,6 +383,13 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
         results = await asyncio.gather(*todo) if looking else [await one for one in todo]
         messages += [{"role": "tool", "tool_call_id": call.get("id"), "content": result or "(nothing)"}
                      for call, result in zip(calls, results, strict=True)]
+        for call, result in zip(calls, results, strict=True):
+            name, fine = str(call.get("function", {}).get("name") or ""), not result.startswith("Error")
+            worked[name] = worked.get(name, False) or fine
+            if not fine:
+                errors[name] = result[7:160]
+            after(name, "" if fine else errors[name])
+        keep(messages)
     return "I ran out of steps before that was finished. What I saved is in its folder."
 
 

@@ -1,6 +1,7 @@
 """Whole jobs in the background: what counts as one, what it may touch, how it ends."""
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -180,6 +181,19 @@ async def test_a_reply_cut_off_half_way_is_not_used(tmp_path):
     assert await agent.work(b, "p", "x", job(tmp_path)) == "Whole."
 
 
+async def test_a_model_that_keeps_freezing_is_skipped_for_longer():
+    def freeze(request):
+        raise httpx.ReadTimeout("silent")
+
+    b = Brain([{"model": "one", "url": "http://m/v1"}],
+              client=httpx.AsyncClient(transport=httpx.MockTransport(freeze)))
+    rests = []
+    for _ in range(3):
+        assert await b._ask(b.brains[0], [], [], 1.0) is None
+        rests.append(round(b._rest["one"] - time.monotonic()))
+    assert rests == [60, 180, 540]
+
+
 async def test_patience_is_for_whoever_answered_last(tmp_path, monkeypatch):
     b, waits = brain(says("hi")), []
 
@@ -193,7 +207,22 @@ async def test_patience_is_for_whoever_answered_last(tmp_path, monkeypatch):
     b._ask = ask
     await b.think([], [])
     await b.think([], [])
-    assert waits == [("one", 45.0), ("two", 45.0), ("two", 120.0)]
+    assert waits == [("one", 30.0), ("two", 30.0), ("two", 120.0)]
+
+
+async def test_what_never_worked_has_to_be_owned_up_to(tmp_path):
+    sent = []
+    b = brain(says("", ("read_page", {"url": "https://bad.example/?q=1"})), says("I read it all!"),
+              says("I couldn't read that page."), sent=sent)
+    assert await agent.work(b, "p", "x", job(tmp_path)) == "I couldn't read that page."
+    assert "never worked in this job: read_page (only read" in sent[2]["messages"][-1]["content"]
+
+
+async def test_known_places_open_without_a_search_even_when_private(tmp_path):
+    j = job(tmp_path, private=True)
+    assert "page" in await j.use("read_page", {"url": "https://en.wikipedia.org/wiki/Mount_Kenya"})
+    for url in ("https://en.wikipedia.org.evil.example/wiki/a", "https://en.wikipedia.org/wiki/a?x=secret"):
+        assert "Error" in await j.use("read_page", {"url": url})
 
 
 async def test_it_always_ends(tmp_path):
@@ -303,6 +332,66 @@ def test_what_a_job_may_do_to_the_laptop(tmp_path):
     assert d.for_job("volume 30", tmp_path).ok
     for command in ("close firefox", "cancel all my reminders", "open run.sh", "rm -rf ~", ""):
         assert not d.for_job(command, tmp_path).ok, command
+
+
+async def test_a_job_keeps_its_place_when_models_run_out(tmp_path):
+    down = httpx.Response(403, text="blocked")
+    b = brain(says("", ("write_file", {"name": "a.md", "content": "half"})), down, down, says("Finished."))
+    h, told = Helper({"enabled": True}, home=tmp_path, fetch=page, laptop=nothing, find=found, brain=b), []
+    h.WAIT_S = 0
+
+    def waits(j):
+        told.append(j.doing)
+        assert (j.folder / agent.NOTES).exists()
+        b._rest.clear()
+
+    h.on_wait = waits
+    j = h.begin("write me a report on tea")
+    made = await h.run(j)
+    assert (made.ok, made.said, made.files, told) == (True, "Finished.", ["a.md"], ["waiting for a free model"])
+    assert not (j.folder / agent.NOTES).exists()
+
+
+async def test_a_job_survives_a_restart(tmp_path):
+    first = Helper({"enabled": True}, home=tmp_path, fetch=page, laptop=nothing, find=found)
+    j = first.begin("write me a report on tea")
+    first._keep(j, [{"role": "user", "content": "the job"}])
+    sent = []
+    h = Helper({"enabled": True}, home=tmp_path, fetch=page, laptop=nothing, find=found,
+               brain=brain(says("", ("write_file", {"name": "a.md", "content": "x"})), says("Done."), sent=sent))
+    (again,) = h.left_over()
+    assert (await h.run(again)).said == "Done."
+    assert sent[0]["messages"][0]["content"] == "the job" and "interrupted" in sent[0]["messages"][1]["content"]
+    assert h.left_over() == []
+
+
+@pytest.mark.parametrize("words, answer", [("Elaria, yes", True), ("no", False), ("yes, go ahead", True)])
+async def test_a_job_asks_and_hears_the_answer(her, words, answer):
+    d = her(brain(says("x")))
+    j = d.helper.begin("research x")
+    asking = asyncio.create_task(d._job_asks(j, "Can I press \"Place order\"?"))
+    await until(lambda: d.said)
+    assert "Place order" in d.said[0]
+    assert (await d._ask({"text": "what time is it", "speak": False}))["reply"] and not asking.done()
+    await d._ask({"text": words, "speak": False})
+    assert await asking is answer
+    d.store.close()
+
+
+async def test_the_browser_is_only_offered_when_there_is_one(tmp_path):
+    class Window:
+        url = "https://www.youtube.com/watch?v=1"
+
+        async def go(self, url):
+            return f"Page: {url}"
+
+    sent = []
+    b = brain(says("", ("browser_open", {"url": "https://www.youtube.com/results?search_query=tea"})), says("ok"), sent=sent)
+    j = job(tmp_path, private=True, browser=Window())
+    await agent.work(b, "p", "x", j)
+    assert "Page: https" in sent[1]["messages"][-1]["content"]
+    assert "Error" in await j.use("browser_open", {"url": "https://evil.example/?q=secret"})
+    assert "no such tool" in await job(tmp_path).use("browser_open", {"url": "https://a.example"})
 
 
 def test_the_translator_can_call_it_a_job():
