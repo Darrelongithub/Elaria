@@ -128,7 +128,7 @@ class Helper:
     def __init__(self, settings: dict, *, home: Path | None = None, owner: str = "the user",
                  fetch: Callable[[str], Awaitable[str]] | None = None,
                  laptop: Callable[[Job, str], Awaitable[tuple[str, bool]]] | None = None,
-                 find: Callable = agent.wikipedia, brain: agent.Brain | None = None,
+                 find: Callable = agent.web, brain: agent.Brain | None = None,
                  browser=None, ask: Callable[[Job, str], Awaitable[bool]] | None = None):
         self.settings, self.owner = settings, owner
         self.fetch, self.laptop, self.find, self.browser, self.ask = fetch, laptop, find, browser, ask
@@ -254,6 +254,7 @@ class Helper:
                     self.brain, _PROMPT.format(owner=self.owner, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
                     agent.Work(job.folder, job.said, self.fetch, laptop, self.find,
                                browser=self.browser if mine else None, ask=ask, designer=self.designer,
+                               hidden=agent._words(self.owner),
                                private=job.recent or job.messages is not None or signed_in),
                     step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job), keep=lambda m: self._keep(job, m))
             finally:

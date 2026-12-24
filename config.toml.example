@@ -601,6 +601,7 @@ browser = false
 your_chrome = false
 # Models to think with, best first; empty uses Groq's
 # with ELARIA_GROQ_API_KEY and Google's with GEMINI_API_KEY for pages and backup.
+# TAVILY_API_KEY lets her search the whole web; without it she uses Wikipedia.
 # Anything that speaks the chat-completions format works, a local server included.
 # key is the NAME of an environment variable, never the key itself:
 # brains = [{ model = "some-model", url = "http://127.0.0.1:11434/v1", key = "" }]

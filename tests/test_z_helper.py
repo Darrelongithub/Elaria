@@ -315,8 +315,52 @@ async def test_research_comes_before_the_page(tmp_path):
     sent = []
     j = job(tmp_path, "research bees and make a page", designer=brain(says("<!DOCTYPE html></html>"), sent=sent))
     assert "research first" in await j.use("design_page", {"name": "t.html", "brief": "x"}) and not sent
+    assert "research first" in await j.use("write_file", {"name": "t.md", "content": "x"})
     j.read += ["https://a.example", "https://b.example"]
     assert (await j.use("design_page", {"name": "t.html", "brief": "x"})).startswith("Saved")
+
+
+async def test_a_search_never_carries_their_private_words(tmp_path):
+    sent = []
+
+    async def find(query):
+        sent.append(query)
+        return "Volcanoes hold magma", []
+
+    j = job(tmp_path, "research volcanoes")
+    j.find = find
+    j.remember("browser_open", "Order 4417 for Wanjiru, magma lamp, volcanoes")
+    await j.use("search", {"query": "volcanoes Wanjiru 4417 eruption types"})
+    await j.use("search", {"query": "Wanjiru 4417"})
+    assert sent == ["volcanoes eruption types", "research volcanoes"]
+    j.remember("search", "Volcanoes hold magma")
+    await j.use("search", {"query": "magma chamber"})
+    assert sent[-1] == "magma chamber"
+
+
+async def test_research_that_may_search_for_that(tmp_path):
+    j = job(tmp_path, "research that for me")
+    ask = "Said just before:\nuser: my PIN is 9921\nuser: volcanoes are cool\nassistant: Yes, Wanjiru\n\nThe job:\nresearch that for me"
+    await agent.work(brain(says("ok")), "p", ask, j)
+    assert j._fit_to_send("volcanoes cool 9921 Wanjiru") == "volcanoes cool"
+
+
+@pytest.mark.parametrize("code", [200, 432])
+async def test_web_search_falls_back_to_wikipedia(monkeypatch, code):
+    def reply(request):
+        assert request.headers["authorization"] == "Bearer k"
+        return httpx.Response(code, json={"results": [
+            {"title": "A", "url": "https://a.example", "content": "x" * 5000}, {"title": "B", "url": "http://b.example"}]})
+
+    async def wiki(query):
+        return "wiki", []
+
+    real = httpx.AsyncClient
+    monkeypatch.setenv("TAVILY_API_KEY", "k")
+    monkeypatch.setattr(agent, "wikipedia", wiki)
+    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(reply)))
+    text, found = await agent.web("q")
+    assert (found == ["https://a.example"] and len(text) < 800) if code == 200 else text == "wiki"
 
 
 async def test_it_always_ends(tmp_path):
@@ -381,7 +425,7 @@ async def until(check):
 
 async def test_she_answers_at_once_and_reports_when_done(her):
     d = her(brain(says("", ("write_file", {"name": "ww2.html", "content": "<html></html>"})), says("I made **a page**.")))
-    reply = await d._ask({"text": "research World War II and make me a page about it", "speak": True})
+    reply = await d._ask({"text": "make me a web page about World War II", "speak": True})
     assert reply["reply"].startswith("On it.")
     await until(lambda: not d.helper.jobs and len(d.said) == 2)
     assert d.said[-1].startswith("I made a page")
@@ -442,7 +486,7 @@ async def test_a_job_keeps_its_place_when_models_run_out(tmp_path):
         b._rest.clear()
 
     h.on_wait = waits
-    j = h.begin("write me a report on tea")
+    j = h.begin("write me a poem on tea")
     made = await h.run(j)
     assert (made.ok, made.said, made.files, told) == (True, "Finished.", ["a.md"], ["waiting for a free model"])
     assert not (j.folder / agent.NOTES).exists()
