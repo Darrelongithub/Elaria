@@ -1076,8 +1076,8 @@ class Desk:
                 self._waiting = (time.monotonic(), send, None)
                 raise
             return f"Sent to {who} on WhatsApp."
-        name = "" if re.match(r"[+\d]", who) else f"{who} "
-        return self._confirm(f"To {name}(+{number}) on WhatsApp: \"{text}\" Send it?", send)
+        to = f"+{number}" if re.match(r"[+\d]", who) else f"{who} (+{number})"
+        return self._confirm(f"To {to} on WhatsApp: \"{text}\" Send it?", send)
 
     def _do(self, step: Step) -> Result:
         try:
