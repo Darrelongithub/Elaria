@@ -87,7 +87,7 @@ The words came from speech recognition, so read past misheard words. If the requ
 
 You have few turns, so ask for several tools at once whenever they don't depend on each other: all the searches together, then all the pages together. Two or three good pages are enough for most jobs.
 
-Work properly: plan, use your tools, look at what came back, try another way when something fails, and check the result before you finish. Save anything longer than a few sentences as a file in the current folder. Prefer one self-contained .html file for reports, animations, pages and games (no external scripts), and .md for notes. For research, list as sources only the pages you really read, with their addresses.
+Work properly: plan, use your tools, look at what came back, try another way when something fails, and check the result before you finish. Save anything longer than a few sentences as a file in the current folder. Use design_page for reports, animations, pages and games, and write_file for notes (.md). Old results are shortened to save room, so note the facts you need as you go. For research, list as sources only the pages you really read, with their addresses.
 
 Your `laptop` tool controls this computer with short commands. Use it to open a finished file only if they asked to see it.
 
@@ -111,6 +111,8 @@ def doing(name: str, given: dict) -> str:
         return f"searching for {str(given.get('query') or '')[:70]}"
     if name == "read_page":
         return "reading " + re.sub(r"^https?://(?:www\.)?([^/]+).*", r"\1", str(given.get("url") or "a page"))[:50]
+    if name == "design_page":
+        return f"designing {Path(str(given.get('name') or 'a page')).name}"
     if name in ("write_file", "edit_file"):
         return f"writing {Path(str(given.get('name') or 'a file')).name}"
     if name.startswith("browser_"):
@@ -133,6 +135,9 @@ class Helper:
         self.on_wait: Callable[[Job], None] = lambda job: None
         self.on_step: Callable[[Job, str, str], None] = lambda job, name, error: None
         self.brain = brain or agent.Brain(settings.get("brains") or agent.BRAINS)
+        self.designer = agent.Brain(agent.DESIGNERS) if brain is None else brain
+        # The same Google models: what one finds used up, the other needn't try.
+        self.designer._rest, self.designer._froze = self.brain._rest, self.brain._froze
         self.folder = Path(home or Path.home()) / "Elaria Jobs"
         self.jobs: dict[int, Job] = {}
         self._last = 0
@@ -248,7 +253,7 @@ class Helper:
                 return await agent.work(
                     self.brain, _PROMPT.format(owner=self.owner, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
                     agent.Work(job.folder, job.said, self.fetch, laptop, self.find,
-                               browser=self.browser if mine else None, ask=ask,
+                               browser=self.browser if mine else None, ask=ask, designer=self.designer,
                                private=job.recent or job.messages is not None or signed_in),
                     step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job), keep=lambda m: self._keep(job, m))
             finally:

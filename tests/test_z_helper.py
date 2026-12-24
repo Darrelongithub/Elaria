@@ -225,6 +225,100 @@ async def test_known_places_open_without_a_search_even_when_private(tmp_path):
         assert "Error" in await j.use("read_page", {"url": url})
 
 
+def web(answer, brains, sent):
+    def reply(request):
+        body = json.loads(request.content)
+        sent.append(body["model"])
+        return answer(body)
+
+    return Brain(brains, client=httpx.AsyncClient(transport=httpx.MockTransport(reply)))
+
+
+GROQ_THEN_GOOGLE = [{"model": "fast", "url": "http://groq/v1", "room": 19_000}, {"model": "big", "url": "http://google/v1"}]
+
+
+async def test_a_short_limit_is_waited_out_instead_of_spending_the_backup():
+    sent = []
+    b = web(lambda body: httpx.Response(429, text="Rate limit reached. Please try again in 0.1s.") if len(sent) == 1
+            else says("ok"), GROQ_THEN_GOOGLE, sent)
+    assert (await b.think([{"role": "user", "content": "x"}], []))["content"] == "ok"
+    assert sent == ["fast", "fast"]
+
+
+async def test_a_day_limit_goes_to_the_backup():
+    sent = []
+    b = web(lambda body: httpx.Response(429, text="requests per day. Please try again in 7m12.5s.")
+            if body["model"] == "fast" else says("ok"), GROQ_THEN_GOOGLE, sent)
+    await b.think([{"role": "user", "content": "x"}], [])
+    assert sent == ["fast", "big"] and 430 < b._rest["fast"] - time.monotonic() < 434
+
+
+async def test_too_long_for_the_small_model_goes_to_the_big_one():
+    sent = []
+    b = web(lambda body: says("ok"), GROQ_THEN_GOOGLE, sent)
+    await b.think([{"role": "user", "content": "x" * 30_000}], [])
+    assert sent == ["big"]
+
+
+def test_history_is_cut_to_fit_newest_fullest():
+    history = [{"role": "system", "content": "p"}, {"role": "user", "content": "job"}]
+    for i in range(8):
+        history += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(i), "type": "function", "function": {
+            "name": "write_file", "arguments": json.dumps({"name": "a.md", "content": "y" * 5000})}}]},
+            {"role": "tool", "tool_call_id": str(i), "content": "z" * 9000}]
+    made = agent.fit(history, 19_000)
+    assert len(json.dumps(made)) < 19_500 and made[:2] == history[:2]
+    assert len(made[-1]["content"]) > len(made[3]["content"])
+    assert json.loads(made[2]["tool_calls"][0]["function"]["arguments"])["name"] == "a.md"
+    assert agent.fit(history, None) is history
+
+
+async def test_a_quick_answer_or_none_at_all():
+    async def slow(request):
+        await asyncio.sleep(5)
+
+    b = brain(says("volume up"))
+    assert await b.at_once("x") == ("volume up", "one")
+    b = Brain([{"model": "one", "url": "http://m/v1"}], client=httpx.AsyncClient(transport=httpx.MockTransport(slow)))
+    began = time.monotonic()
+    assert await b.at_once("x", within=0.1) is None and time.monotonic() - began < 1
+    assert await b.at_once("x") is None          # resting, not asked again
+
+
+async def test_the_designer_makes_the_page(tmp_path):
+    sent = []
+    d = brain(says("Here you go:\n<!DOCTYPE html><html>41 m</html>\nEnjoy!"), sent=sent)
+    j = job(tmp_path, "make a page about the tower", designer=d)
+    assert (await j.use("design_page", {"name": "t.html", "brief": "It is 41 m tall"})).startswith("Saved")
+    assert (tmp_path / "t.html").read_text() == "<!DOCTYPE html><html>41 m</html>"
+    assert "41 m tall" in json.dumps(sent[0]) and "tools" not in sent[0]
+    assert "write_file" in await job(tmp_path).use("design_page", {"name": "t.html", "brief": "x"})
+
+
+def test_sources_never_opened_are_caught(tmp_path):
+    j = job(tmp_path)
+    page = tmp_path / "a.html"
+    for fine in ("<p>Bees find sources of nectar</p>", "/* Sources */ a {}", "Sources of nectar are many"):
+        page.write_text(fine)
+        assert j.unread_sources() == ""
+    page.write_text("# Bees\n\n**Sources:**\n- a book")
+    assert j.unread_sources()
+    page.write_text('<h2>Sources</h2><a href="https://a.example/x">A</a><a href="https://b.example/y">B</a>')
+    assert "not read a single page" in j.unread_sources()
+    j.read.append("https://a.example/x/")
+    assert "b.example" in j.unread_sources() and "a.example" not in j.unread_sources()
+    j.read.append("https://b.example/y#part")
+    assert j.unread_sources() == ""
+
+
+async def test_research_comes_before_the_page(tmp_path):
+    sent = []
+    j = job(tmp_path, "research bees and make a page", designer=brain(says("<!DOCTYPE html></html>"), sent=sent))
+    assert "research first" in await j.use("design_page", {"name": "t.html", "brief": "x"}) and not sent
+    j.read += ["https://a.example", "https://b.example"]
+    assert (await j.use("design_page", {"name": "t.html", "brief": "x"})).startswith("Saved")
+
+
 async def test_it_always_ends(tmp_path):
     count = iter(range(999))
     b = brain(lambda _: says("", ("write_file", {"name": f"{next(count)}.md", "content": "x"})))

@@ -37,6 +37,7 @@ import wave
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import __version__
 from . import capture as capture_mod
@@ -47,7 +48,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
-from . import browser, chrome_link, helper, sight, tooluse, workings
+from . import agent, browser, chrome_link, helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .desk import Desk, aloud
@@ -601,6 +602,10 @@ class Daemon:
         self._job_question: asyncio.Future | None = None
         self.helper.brain.note = lambda model, how, took: log_event(
             "helper.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
+        self.helper.designer.note = self.helper.brain.note
+        self._translator = agent.Brain(agent.TRANSLATOR if self.helper.ready() else ())
+        self._translator.note = lambda model, how, took: log_event(
+            "tooluse.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._nus_pointer = Pointer(
             self._nus_surface,
             config=config,
@@ -3357,12 +3362,13 @@ class Daemon:
                  and not (m.get("role") == "assistant" and tooluse.denies(str(m.get("text") or "")))]
         if before:
             turns.append(("user", before))
+        prompt = tooluse.prompt(text, turns, screen=bool(self.desk.screen),
+                                whatsapp=bool(self.desk.whatsapp),
+                                now=f"{datetime.now():%A %H:%M}", jobs=self.helper.ready())
         try:
-            result = await self._generate(
-                tooluse.prompt(text, turns, screen=bool(self.desk.screen),
-                               whatsapp=bool(self.desk.whatsapp),
-                               now=f"{datetime.now():%A %H:%M}", jobs=self.helper.ready()),
-                purpose="user_turn", is_user_turn=True)
+            quick = await self._translator.at_once(prompt) if self.config.gemini_mode == "live" else None
+            result = (SimpleNamespace(text=quick[0], model=quick[1]) if quick else
+                      await self._generate(prompt, purpose="user_turn", is_user_turn=True))
         except Exception as exc:        # it only helps; the chat turn still answers
             log_event("tooluse.failed", level="warn", detail=type(exc).__name__)
             return None

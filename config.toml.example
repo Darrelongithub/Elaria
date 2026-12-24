@@ -599,7 +599,8 @@ browser = false
 # Use your normal, signed-in Chrome instead, in tabs she opens herself. Run
 # `assist chrome` once to connect it. What she reads there goes to her model.
 your_chrome = false
-# Models to think with, best first; empty uses Google's with GEMINI_API_KEY.
+# Models to think with, best first; empty uses Groq's
+# with ELARIA_GROQ_API_KEY and Google's with GEMINI_API_KEY for pages and backup.
 # Anything that speaks the chat-completions format works, a local server included.
 # key is the NAME of an environment variable, never the key itself:
 # brains = [{ model = "some-model", url = "http://127.0.0.1:11434/v1", key = "" }]

@@ -6,6 +6,7 @@ code, or reaches the translating model call (`tooluse`), never bare chat.
 """
 from types import SimpleNamespace
 
+import dataclasses
 import pytest
 
 from assistant import sight
@@ -109,3 +110,16 @@ async def test_facts_come_from_code(her, via, said):
 async def test_talk_stays_talk(her, said):
     reply = await her._ask({"text": said, "speak": False})
     assert not her.did and her.models[-1:] == ["chat"], reply["reply"]
+
+
+@pytest.mark.parametrize("quick, asked", [(("volume up", "fast"), 0), (None, 1)])
+async def test_the_quick_model_translates_and_gemini_is_the_backup(her, quick, asked):
+    class Quick:
+        async def at_once(self, prompt):
+            return ('{"commands": ["volume up"], "ask": ""}', "fast") if quick else None
+
+    her._translator = Quick()
+    her.config = dataclasses.replace(her.config, gemini_mode="live")
+    done = await her._pick_for("I can barely hear this song", [], offline=False)
+    assert her.models.count("translate") == asked
+    assert (done is not None) == bool(quick)
