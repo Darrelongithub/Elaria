@@ -38,6 +38,7 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-C1 | `reach/egress.py` | robots.txt 3xx treated as "no rules" → fetch proceeds against a redirected `Disallow:` (fail-open) | FIXED in [REACH-WIRE](reports/RPT-REACH-WIRE.md) (fixture-tested) |
 | BUG-C2 | `alive_sync.py`, `alive/envelope.py` | Signed envelopes deduped by filename, not envelope ID — rename-copy replays an instruction into `awaiting_approval` | OPEN |
 | BUG-C3 | `alive/webhook.py`, `heartbeat.py` | Monthly WhatsApp service-message cap counts only stranger turns; owner acks uncounted (runbook invariant unenforced) | OPEN |
+| BUG-V8 | `tests/test_z_wake_answer.py`, maybe `daemon.py` | `test_after_her_name_alone_she_waits_for_the_rest[9.0-2]` fails now and then: called twice, the request after the second call is not answered. Failed 3 of 6 runs on `6e5fa8f`, so it predates the email work. Not known whether the sped-up test audio or the real listener loses it | OPEN |
 | BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | FIXED 2026-12-24 — trim and purge both reconfirm the remote by hash first |
 
 ## P2 — edge-case wrong

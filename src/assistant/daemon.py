@@ -38,11 +38,13 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote, urlencode
 
 from . import __version__
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
+from .clipboard import copy_text
 from .config import DEFAULTS, Config, load_config, load_humour_profile
 from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
@@ -590,12 +592,15 @@ class Daemon:
             )
         self._eye = sight.Eye()
         self.helper = helper.Helper(
-            config.section("helper"), fetch=self._job_reads, laptop=self._job_does, ask=self._job_asks,
+            config.section("helper"), fetch=self._job_reads,
+            owner=str(config.section("disclosure").get("owner_name") or "").strip() or helper.account_name(),
+            laptop=self._job_does, ask=self._job_asks,
             browser=(None if config.section("helper").get("browser") is not True else
                      chrome_link.SignedInBrowser(config.socket_path.parent / "chrome.sock")
                      if config.section("helper").get("your_chrome") is True else
                      browser.Browser(config.data_dir / "browser")))
         self.helper.on_wait = self._job_waits
+        self.helper.compose = self._job_writes
         self.helper.on_step = lambda job, name, error: log_event(
             "helper.step", verdict="refused" if error else "ok",
             detail=f"job={job.number}; {name[:30]}; {error[:70]}")
@@ -3321,6 +3326,22 @@ class Daemon:
         if got.doc is None:
             return f"Error: couldn't read that page ({got.terminal.value}). Try another."
         return f"{got.doc.title}\n{got.doc.text}"
+
+    async def _job_writes(self, job, to: str, subject: str, body: str) -> tuple[str, bool]:
+        """Open a written email in their own Gmail, filled in. Nothing here can send it."""
+        if (job.number not in self.helper.jobs or job.stopped or is_halted(self.config.socket_path.parent)
+                or self.showoff.status().get("active")):
+            return "", False
+        fields, how = {"view": "cm", "fs": "1", "to": to, "su": subject, "body": body}, ""
+        address = "https://mail.google.com/mail/?" + urlencode(fields, quote_via=quote)
+        if len(address) > 6000:         # longer than Gmail takes in an address
+            if not (await asyncio.to_thread(copy_text, body))["copied"]:
+                return "", False
+            how = "It was too long to fill in, so I copied it: paste it into the message."
+            address = "https://mail.google.com/mail/?" + urlencode({**fields, "body": ""}, quote_via=quote)
+        done = await asyncio.to_thread(self.desk._do_url, address, "Gmail")
+        log_event("helper.email", verdict="opened" if done.ok else "failed")
+        return how, done.ok
 
     async def _job_does(self, job, command: str) -> tuple[str, bool]:
         """One laptop command from a background job. Checked here, not by the model."""

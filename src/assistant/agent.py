@@ -281,6 +281,10 @@ TOOLS = [
           "for anything to look at. The designer knows only your brief, so put every fact, number, date and source address in it.",
           name="such as report.html", brief="what to make and everything it must contain"),
     _tool("write_file", "Save a whole file in the job folder.", name="such as report.html", content="everything in it, for notes, tables and drafts"),
+    _tool("draft_email", "Write an email for the user. It opens in their Gmail, filled in, and they send it themselves. "
+          "Once per email; never use write_file for one.",
+          to="the address, only if the user said one, otherwise empty", who="who it is for, as the user called them",
+          subject="a short plain subject", body="the whole email in plain text, no markdown"),
     _tool("edit_file", "Replace one exact piece of a saved file.", name="the file", old="exact text now", new="new text"),
     _tool("read_file", "Read a file from the job folder.", name="the file"),
     _tool("laptop", "Control this laptop with one short command: \"open spotify\", \"open youtube\", \"volume 30\", "
@@ -313,6 +317,8 @@ class Work:
     browser: object | None = None
     ask: Callable[[str], Awaitable[bool]] | None = None
     designer: Brain | None = None
+    compose: Callable[[str, str, str], Awaitable[tuple[str, bool]]] | None = None
+    drafts: list[str] = field(default_factory=list)     # what to say about each email
     private: bool = False
     hidden: set[str] = field(default_factory=set)      # words only their own chats and pages hold
     public: set[str] = field(default_factory=set)
@@ -362,6 +368,29 @@ class Work:
             wrong += [u for u in map(_plain, re.findall(r"https?://[^\s\"'<>)]+", part[0]))
                       if "w3.org" not in u and u not in map(_plain, self.read)]
         return f"these listed sources were never opened: {', '.join(dict.fromkeys(wrong))}." if wrong else ""
+
+    async def _email(self, to: str, who: str, subject: str, body: str) -> str:
+        if _LOOK_IT_UP.search(self.asked) and not self.read and self.refused < 2:
+            self.refused += 1
+            return "Error: look it up first with search and read_page, then write the email from that."
+        if len(self.drafts) >= 5:
+            return "Error: five emails are enough for one job."
+        subject, body = " ".join(subject.split())[:200], re.sub(r"\*\*|^#+ ", "", body, flags=re.M).strip()
+        if not body or len(body) > 20_000:
+            return "Error: write a whole email, not too long."
+        # Only an address they said themselves: a page must not choose who gets it.
+        address = to.strip().casefold()
+        address = address if address in addresses(self.asked) else ""
+        who = " ".join(re.sub(r"\S+@\S+", " ", who).split())[:60]
+        file = self.folder / f"email {len(self.drafts) + 1}.txt"
+        file.write_text(f"To: {address or who}\nSubject: {subject}\n\n{body}\n")
+        how, ok = await self.compose(address, subject, body) if self.compose else ("", False)
+        said = f"Your email{' to ' + who if who else ''} is written" + (
+            f" and opening in Gmail. {how}".rstrip() if ok else ", but Gmail didn't open. It's saved in the job's folder.")
+        left = (["add the address"] if not address else []) + (
+            ["fill in the parts in square brackets"] if re.search(r"\[[^\]\n]+\]", body) else [])
+        self.drafts.append(f"{said} Check it, {''.join(x + ', ' for x in left)}then press Send." if ok else said)
+        return f"{'Opened in Gmail' if ok else 'Saved, but Gmail did not open'}. It has NOT been sent; the user does that."
 
     async def _design(self, name: str, brief: str) -> str:
         if self.designer is None or not self.designer.brains:
@@ -439,6 +468,8 @@ class Work:
             cut = file.suffix == ".html" and "</html>" not in content.lower()
             return f"Saved {given['name']}, {len(content)} characters." + self._sources(content) + (
                 " Warning: it has no </html>, so it was cut off. Write it again, shorter." if cut else "")
+        if name == "draft_email":
+            return await self._email(**{k: str(given[k]) for k in ("to", "who", "subject", "body")})
         if name == "edit_file":
             file = self._file(given["name"])
             text, old = file.read_text(), str(given["old"])
@@ -458,6 +489,10 @@ class Work:
         return "Error: there is no such tool."
 
 
+#: Asking for an email to be written, not talking about one.
+EMAIL = (r"(?:draft|write|send|compose)\s+(?:\w+\s+){0,5}?e-?mails?(?!\s+(?:address|app|client))|(?:^|(?:please|you|and|then|elaria|ok|okay)[\s,]+)e-?mail\s+"
+         r"(?!(?:is|was|address|app|from|me|and|or|inbox|client|account|about|marketing)\b)\w+")
+_LOOK_IT_UP = re.compile(r"\b(?:research|find out|look up)\b", re.I)
 _RESEARCH = re.compile(r"\b(?:research|sources?|references?|report|facts?|find out|look up|study)\b", re.I)
 #: A sources list is a heading and what follows it, not any use of the word.
 _SOURCES = re.compile(r"(?:<h\d[^>]*>[^<\n]{0,30}\b|^[#*\s]*)(?:sources|references|bibliography|further reading)\b"
@@ -467,6 +502,14 @@ _SOURCES = re.compile(r"(?:<h\d[^>]*>[^<\n]{0,30}\b|^[#*\s]*)(?:sources|referenc
 def _words(text: str) -> set[str]:
     """Words worth keeping private; tiny ones without a digit tell nothing."""
     return {w for w in re.findall(r"\w+", text.casefold()) if len(w) > 3 or any(c.isdigit() for c in w)}
+
+
+def addresses(said: str) -> set[str]:
+    """Email addresses in what they said, typed or spoken ("ann at mail dot com")."""
+    text = said.casefold()
+    for word, mark in (("at", "@"), ("dot", "."), ("underscore", "_"), ("dash", "-")):
+        text = re.sub(rf"\s+{word}\s+", mark, text)
+    return {m.rstrip(".") for m in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", text)}
 
 
 def _plain(url: str) -> str:
@@ -483,6 +526,7 @@ The brief:
 
 Use only facts from the brief. If you list sources, list only these addresses: {read}.
 Answer with the HTML alone, from <!DOCTYPE html> to </html>."""
+_CLAIMS_SENT = re.compile(r"[^.!?]*\b(?:sent|emailed|sending)\b[^.!?]*[.!?]*", re.I)
 _TELLS_NOTHING = re.compile(r"^\s*(?:open|volume|pause|play|resume|next|previous|mute|unmute|brightness|scroll|switch|take|remind)\b", re.I)
 _SEARCH_PAGE = re.compile(r"^https://www\.youtube\.com/feed/history$|^https://(?:en\.wikipedia\.org/wiki/[\w%().,'-]{1,120}|www\.youtube\.com/(?:watch\?v=[\w-]{11})?)$|^https://(?:www\.youtube\.com/results\?search_query=|en\.wikipedia\.org/w/index\.php\?search=)[\w+%.-]{1,150}$")
 _WANTS_FILE = re.compile(
@@ -537,11 +581,15 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
         calls = message.get("tool_calls") or []
         if not calls:
             made = any(p.is_file() and p.name != NOTES for p in job.folder.rglob("*"))
-            if _WANTS_FILE.search(job.asked) and not made and not nudged:
+            email = re.search(rf"\b(?:{EMAIL})\b", job.asked, re.I)
+            if (email or _WANTS_FILE.search(job.asked)) and not made and not nudged:
                 nudged = True
                 messages.append({"role": "user", "content": "Nothing has been saved yet, and the job asks for something "
-                                 "to be made. Make it now with write_file, or say plainly why you can't."})
+                                 f"to be made. Make it now with {'draft_email' if email else 'write_file'}, "
+                                 "or say plainly why you can't."})
                 continue
+            if email and not made:
+                return "I didn't manage to write that email. Ask me again."
             broken = [f"{name} ({errors[name]})" for name, fine in worked.items() if not fine]
             if broken and not owned_up:
                 owned_up = True
@@ -550,6 +598,12 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
                                  "message again, saying plainly what did not happen."})
                 continue
             said = str(message.get("content") or "")
+            if job.drafts:
+                # Whether an email went out is not left to a model's wording.
+                others = [p for p in job.folder.rglob("*") if p.is_file() and p.name != NOTES
+                          and not re.fullmatch(r"email \d\.txt", p.name)]
+                only = not others and not (worked.keys() - {"draft_email", "search", "read_page", "read_file", "edit_file"})
+                said = " ".join(job.drafts) if only else f"{re.sub(_CLAIMS_SENT, ' ', said)} {' '.join(job.drafts)}".strip()
             unread = job.unread_sources()
             if unread and not checked:
                 checked = True

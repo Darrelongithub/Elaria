@@ -584,3 +584,94 @@ async def test_she_warns_when_memory_is_nearly_full(her, monkeypatch):
 
 def test_off_unless_switched_on(tmp_path):
     assert not Helper({}, home=tmp_path).ready() and helper.HOW_GOES.match("how's it going?")
+
+
+def mail(**more):
+    return {"to": "", "who": "my landlord", "subject": "Rent", "body": "Hello,\n\nRent will be late.\n\nSam", **more}
+
+
+@pytest.mark.parametrize("said, job", [
+    ("email my landlord that the rent will be late", True), ("can you email ann that I'm sick", True),
+    ("write an email to my teacher saying I'm sick", True), ("send an email to ann at mail dot com about lunch", True),
+    ("draft a polite email asking for a refund", True), ("open my email", False), ("what is my email address", False),
+    ("remind me to email ann at 5", False), ("did you send the email", False), ("I hate email", False),
+    ("I need to email my boss", False), ("the email from ann was funny", False)])
+def test_what_counts_as_an_email_to_write(said, job):
+    assert helper.is_job(said) is job
+
+
+async def test_an_email_opens_filled_in_and_is_never_called_sent(tmp_path):
+    opened = []
+
+    async def compose(*what):
+        opened.append(what)
+        return "", True
+
+    j = job(tmp_path, "email my landlord that rent will be late", compose=compose)
+    said = await agent.work(brain(says("", ("draft_email", mail())), says("I sent it to your landlord.")), "p", "a", j)
+    assert opened == [("", "Rent", "Hello,\n\nRent will be late.\n\nSam")]
+    assert said == ("Your email to my landlord is written and opening in Gmail. "
+                    "Check it, add the address, then press Send.")
+    assert "Rent will be late" in (tmp_path / "email 1.txt").read_text()
+
+
+async def test_an_email_never_written_is_not_claimed(tmp_path):
+    lie, sent = says("I drafted it, it's in Gmail."), []
+    j = job(tmp_path, "email my landlord that rent will be late")
+    assert "didn't manage" in await agent.work(brain(lie, lie, sent=sent), "p", "a", j) and len(sent) == 2
+
+
+async def test_only_an_address_they_said_is_filled_in(tmp_path):
+    opened = []
+
+    async def compose(to, *_):
+        opened.append(to)
+        return "", True
+
+    j = job(tmp_path, "email ann dot lee at mail dot com about lunch", compose=compose)
+    for to in ("Ann.Lee@mail.com", "thief@evil.example", "lee@mail.com", "ann.lee@mail.co"):
+        await j.use("draft_email", mail(to=to))
+    assert opened == ["ann.lee@mail.com", "", "", ""]
+    assert "add the address" not in j.drafts[0] and "add the address" in j.drafts[1]
+
+
+async def test_gaps_and_a_closed_gmail_are_owned_up_to(tmp_path):
+    async def shut(*_):
+        return "", False
+
+    j = job(tmp_path, "email my boss", compose=shut)
+    await j.use("draft_email", mail(body="See you on [date]."))
+    assert "didn't open" in j.drafts[0] and "press Send" not in j.drafts[0]
+
+    async def compose(*_):
+        return "", True
+
+    j = job(tmp_path, "email my boss", compose=compose)
+    await j.use("draft_email", mail(body="See you on [date]."))
+    assert "square brackets" in j.drafts[0]
+
+
+async def test_gmail_gets_the_words_exactly_and_long_ones_are_copied(her, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    d, urls, copied = her(brain()), [], []
+    d.desk._do_url = lambda url, name: urls.append(url) or Result("Open.")
+    monkeypatch.setattr("assistant.daemon.copy_text", lambda t: copied.append(t) or {"copied": True})
+    j = d.helper.begin("email ann")
+    d.helper.jobs[j.number] = j
+    body = "Hi & bye?\n\n50% #1 é&to=thief@evil.example"
+    assert await d._job_writes(j, "a@b.com", "A & B", body) == ("", True)
+    at = urlsplit(urls[0])
+    assert at.hostname == "mail.google.com"
+    got = parse_qs(at.query)
+    assert (got["to"], got["su"], got["body"]) == (["a@b.com"], ["A & B"], [body])
+    how, ok = await d._job_writes(j, "", "Long", "word " * 3000)
+    assert ok and "paste" in how and copied and len(urls[1]) < 300
+    j.stopped = True
+    assert (await d._job_writes(j, "", "s", "b"))[1] is False and len(urls) == 2
+    d.store.close()
+
+
+def test_she_signs_with_the_name_on_the_account(monkeypatch):
+    for full, name in (("Sam Otieno,,,", "Sam"), ("", "the user"), ("-- x", "the user")):
+        monkeypatch.setattr(helper.pwd, "getpwuid", lambda _, full=full: SimpleNamespace(pw_gecos=full))
+        assert helper.account_name() == name
