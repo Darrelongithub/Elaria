@@ -33,8 +33,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from . import screen as hands
-from . import laptop, tooluse
+from . import handy, screen as hands
+from . import laptop, tooluse, weather
 from .discovery import EXCLUDED_DIRNAMES
 from .safety import expand, is_protected
 from .whatsapp import NotLinked, WhatsApp
@@ -693,6 +693,10 @@ _WHEN = r"(?:in\s+.{1,30}?(?:seconds?|minutes?|mins?|hours?)|(?:tomorrow|tonight
 _SCREEN_WORD = r"(?:the|my|this)\s+(?:screen|display)"
 #: Everyday wording for things she already does. Doing these here saves the
 #: second or two a model takes to say the same (measured 2026-12-24).
+def _space(m) -> str:
+    return f"{m['w']} {in_figures(m['q'])}"
+
+
 _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
     (r"(?:it's|it\s+is|that's|this\s+is|the\s+(?:music|sound|volume)\s+is)\s+(?:way\s+|a\s+bit\s+|still\s+)?too\s+loud|too\s+loud|"
      r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:quieter|lower|softer)|quieter", "volume down"),
@@ -701,7 +705,7 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
     (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?brighter|brighten\s+{_SCREEN_WORD}|"
      rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+(?:dark|dim)", "brightness up"),
     (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?(?:darker|dimmer)|dim\s+{_SCREEN_WORD}|"
-     rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+bright", "brightness down"),
+     rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+bright|it's\s+(?:way\s+|a\s+bit\s+)?too\s+bright", "brightness down"),
     (r"(?:play|go\s+back\s+to|back\s+to)\s+the\s+(?:previous|last)\s+(?:song|track|one)|go\s+back\s+a\s+(?:song|track)", "previous song"),
     (r"(?:put\s+on|play)\s+(?:some|a\s+bit\s+of|my)\s+(?:music|songs|tunes)|put\s+(?:the\s+|some\s+)?music\s+on", "play"),
     (r"screen\s?shot(?:\s+(?:this|that|it|my\s+screen|the\s+screen))?|(?:take|grab|get)\s+(?:a\s+)?(?:picture|photo|snapshot|capture)\s+of\s+"
@@ -709,6 +713,9 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
     (r"google\s+(?P<q>(?!chrome\b|maps\b|drive\b|docs\b).+)", r"search google for {q}"),
     (r"(?:shut|kill)\s+(?:down\s+)?(?P<q>(?!up\b|down\b).+)", r"close {q}"),
     (r"(?:play|go\s+to)\s+(?:the\s+)?next\s+(?P<q>video|song|track|one)", r"next {q}"),
+    (r"skip\s+(?:this|it|that)", "next song"),
+    (r"(?P<w>(?:go|switch|move|jump)\s+to\s+(?:workspace|desktop))\s+(?P<q>one|two|three|four|five|six|seven|eight|nine|ten)", _space),
+    (r"how\s+(?:long|much\s+time)\s+(?:is\s+)?(?:left|remaining)(?:\s+on\s+(?:the|my)\s+(?:timer|alarm))?|when(?:'s|\s+is)\s+my\s+(?:next\s+)?(?:reminder|alarm|timer)", "what are my reminders"),
     (r"paste(?:\s+(?:it|that|this))?(?:\s+here)?", "press ctrl+v"),
     (r"(?:i\s+(?:need|want)|give\s+me|i'd\s+like)\s+an?\s+(?P<w>reminder|alarm|timer)\b(?P<q>.*)", r"set a {w}{q}"),
     (r"(?P<w>reminder|alarm)\s+(?P<q>(?:for|at|to|in|tomorrow|tonight|on)\b.*\d.*)", r"set a {w} {q}"),
@@ -725,9 +732,10 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
 
 def usual_words(ask: str) -> str:
     """The wording she knows for an everyday way of saying it, else `ask` itself."""
+    ask = re.sub(r"^its(?=\s+(?:\w+\s+)*too\s)", "it's", ask, flags=_I)
     for pattern, means in _SAME_AS:
         if m := pattern.match(ask):
-            return means.format(**m.groupdict())
+            return means(m) if callable(means) else means.format(**m.groupdict())
     if re.search(r"\b(?:volume|sound|brightness)\b", ask, _I):
         return in_figures(ask)
     return ask
@@ -740,7 +748,7 @@ class Desk:
         self.on_reminder = on_reminder or (lambda: None)
         self.enabled = config.section("desk").get("enabled") is True
         self.desktop = desktop or Desktop()
-        self.home = Path(home or Path.home())
+        self.home, self._data_dir = Path(home or Path.home()), Path(config.data_dir)
         self.index = HomeIndex(
             Path(config.data_dir) / "desk-index.json", self.home,
             protected=config.section("policy").get("protected") or [])
@@ -781,7 +789,8 @@ class Desk:
         whole = self._parse_one(text)
         if whole is not None and whole.kind != "unknown":
             return [whole]
-        parts = [p for p in _SPLIT.split(_TAIL.sub("", text)) if p.strip()]
+        # "Open YouTube. Turn it down." has a full stop where people often say "and".
+        parts = [p for said in _SENTENCES.split(_TAIL.sub("", text)) for p in _SPLIT.split(said) if p.strip()]
         if not 2 <= len(parts) <= 6:
             return [whole] if whole else None
         steps = [self._parse_one(p) for p in parts]
@@ -808,6 +817,10 @@ class Desk:
             return None
         if made := laptop.parse(ask):
             return Step("laptop", {"do": made[0], **made[1]})
+        if made := handy.parse(ask, bool(self.screen)):
+            return Step("handy", {"do": made[0], **made[1]})
+        if made := weather.parse(ask):
+            return Step("weather", made)
         ask = usual_words(ask)
         if self.whatsapp:
             if made := self.whatsapp.parse(ask):
@@ -1066,7 +1079,7 @@ class Desk:
 
     def perform(self, steps: list[Step], *, ordered: bool = False) -> Result:
         """Independent steps run side by side; "then" keeps them in order."""
-        if any(s.kind == "screen" for s in steps):
+        if any(s.kind in ("screen", "handy") for s in steps):
             return self._in_turn(steps)
         touched = [s.args.get("what", s.kind) for s in steps]
         if len(steps) == 1 or ordered or len(set(touched)) < len(touched):
@@ -1088,7 +1101,7 @@ class Desk:
             made = self._do(step)
             # A window that has only just opened may not have drawn yet.
             tries = 8 if n and steps[n - 1].kind in ("app", "url", "path") else 0
-            while made.again and tries and step.kind == "screen":
+            while made.again and tries and step.kind in ("screen", "handy"):
                 time.sleep(0.5)
                 tries -= 1
                 made = self._do(step)
@@ -1320,6 +1333,29 @@ class Desk:
         except Exception as exc:
             return Result(f"That failed ({type(exc).__name__}), so assume it didn't happen.", False)
         return made if isinstance(made, Result) else Result(made)
+
+    def _do_weather(self, what: str, when: str, where: str) -> Result:
+        return Result(*weather.report(what, when, where))
+
+    def _do_handy(self, do: str, **a) -> Result:
+        def go():
+            if do == "tab":
+                front = self.screen.window()
+                if not hands._BROWSER.search(str(front.get("class"))):
+                    raise hands.NotYet("Your browser isn't in front.")
+                self.screen.key(front, a["mods"], a["key"])
+                return a["done"]
+            if do in ("coin", "dice", "pick"):
+                return handy.chance(do, **a)
+            if do == "up":
+                return handy.uptime()
+            if do == "folder":
+                return handy.folder(self.home, a["name"], a["where"])
+            lists = handy.Lists(self._data_dir / "lists.json")
+            if do == "note":
+                return lists.note(a["what"], self.now())
+            return getattr(lists, do)(a["list"], *([a["what"]] if "what" in a else []))
+        return self._guard(go)
 
     # the laptop itself
 
@@ -1842,7 +1878,7 @@ class Desk:
 
 
 #: What may be combined in one request, or saved as a playbook.
-_TOGETHER = frozenset({"shut", "inbox", "level", "mute", "media", "screenshot", "app", "url", "path",
+_TOGETHER = frozenset({"handy", "weather", "shut", "inbox", "level", "mute", "media", "screenshot", "app", "url", "path",
                        "close", "screen"})
 
 
