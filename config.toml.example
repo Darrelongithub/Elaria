@@ -582,6 +582,10 @@ every_s = 5
 # false: everyone who texts is a guest, your own number included. She answers as
 # your receptionist, runs nothing, and keeps their questions for you.
 owner_texts = true
+# true: your own number works like her console. Anything she does by voice she
+# does from there, asking first for the same things. Mail, files and what is on
+# the screen are not sent to WhatsApp.
+console = false
 
 [desk]
 # Plain-code actions on this laptop: find and open files, projects and apps,

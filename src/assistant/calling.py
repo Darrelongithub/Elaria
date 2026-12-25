@@ -79,6 +79,9 @@ class CallListener:
         self.request = b""
         #: How loud the last speaker was, for `open` to know them again by.
         self.near = 0.0
+        #: The last six seconds of the room, and how loud is loud in it.
+        self._room: deque[float] = deque(maxlen=200)
+        self._counted, self._bar = 0, self.STILL
         self.reset()
 
     def open(self, wait_s: float, *, near: float = 0.0, tone_s: float = 0.0) -> None:
@@ -120,6 +123,11 @@ class CallListener:
     #: The room is 0.002 to 0.008 with people about, and 0.018 in heavy rain
     #: (2026-12-26). At 0.020 recorded calls were heard exactly as at 0.010.
     STILL = 0.020
+    #: In a steady din only what stands out of it by this much can be a call,
+    #: up to STILL_MOST (the quietest real call peaked at 0.040). On recorded
+    #: calls in rain-level noise: 8 of 13 heard against 4 with the filter always
+    #: on, a third less work, and no more false alarms (2026-12-26).
+    STANDS_OUT, STILL_MOST = 2.0, 0.035
     #: Go on cleaning this long after a sound (longer than the 1.5 s a call is
     #: judged by), and go back this far before one: the filter needs a moment
     #: to know the room, and a name can start softly.
@@ -132,7 +140,13 @@ class CallListener:
 
         Cleaning every frame all day cost a third of a core (2026-12-25).
         """
-        self._stillness = 0.0 if self.listening or frame_rms(frame) >= self.STILL else self._stillness + FRAME_S
+        level = frame_rms(frame)
+        self._room.append(level)
+        self._counted += 1
+        if self._counted % 16 == 0 and len(self._room) >= 60:
+            usual = sorted(self._room)[len(self._room) // 2]
+            self._bar = max(self.STILL, min(self.STILL_MOST, self.STANDS_OUT * usual))
+        self._stillness = 0.0 if self.listening or level >= self._bar else self._stillness + FRAME_S
         if self._stillness < self.HOLD_S:
             return False
         self._asleep = True

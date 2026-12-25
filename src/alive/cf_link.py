@@ -79,7 +79,7 @@ async def handle(method: str, headers: dict, body: bytes, *, deps, now: datetime
             made = {"deleted": bool(await deps.backend.delete(prefix, name))}
         elif do == "say":
             # To the owner only; the 24-hour window and the daily cap still hold.
-            text, key = str(ask.get("text") or "").strip()[:1500], str(ask.get("key") or "")
+            text, key = str(ask.get("text") or "").strip()[:4000], str(ask.get("key") or "")
             if not text or not key or not deps.config.owner_texts:
                 return 400, b"bad request"
             await deps.transport.send_service_reply(

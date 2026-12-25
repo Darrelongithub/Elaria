@@ -63,12 +63,14 @@ def _late(sent_at, most_s: float = 900) -> bool:
 
 class PhoneLine:
     def __init__(self, url: str, key_file: Path, state_dir: Path, *, desk, queue, store, backend=None, chat=None,
-                 reception=None, owner_texts: bool = True):
+                 reception=None, owner_texts: bool = True, console=None):
         held = keys(key_file)
         self.desk, self.queue, self.store = desk, queue, store
         #: Answers what is only conversation; None keeps it all for the laptop.
         self.chat = chat
         self.reception, self.owner_texts = reception, owner_texts
+        #: (what was said, message id) -> the reply, with everything voice can do; None keeps to the short list.
+        self.console = console
         self.backend = backend or LinkBackend(url, held.get("ALIVE_MAC_KEY", ""))
         self.config = AliveSyncConfig(
             state_dir=state_dir, mac_key=held.get("ALIVE_MAC_KEY", ""),
@@ -163,8 +165,30 @@ class PhoneLine:
             self.reception.told(who, words)
         return f"Told {name} on WhatsApp: {words}" if gone else f"That didn't reach {name}."
 
+    def _at_the_console(self, item: dict, said: str) -> dict:
+        ok, key = True, str(item["id"])
+        if item.get("forwarded"):
+            reply = "That's a forwarded message, so I haven't acted on it. Tell me yourself if you want something done with it."
+        elif _late(item.get("sent_at")):
+            reply = f"You sent this a while ago, while the laptop was off, so I haven't done it: \"{said[:120]}\". Send it again if you still want it."
+        else:
+            try:
+                reply = self.console(said, key) or _TRY_AGAIN
+            except Exception as exc:
+                log_event("phone.console", level="error", detail=type(exc).__name__)
+                reply, ok = "Something went wrong with that. Check before asking me again.", False
+        self.store.update_cloud_job(item["job_id"], status="done" if ok else "failed")
+        log_event("phone.message", verdict="console", detail=f"job={item['job_id']}")
+        try:
+            self.backend.say(reply, key=key)
+        except Exception as exc:
+            log_event("phone.reply", level="warn", verdict="not sent", detail=type(exc).__name__)
+        return {"kind": "console", "text": reply, "said": said}
+
     def _answer(self, item: dict) -> dict:
         said = str(item["body"]).strip()
+        if self.console is not None:
+            return self._at_the_console(item, said)
         # "Tomorrow at 9" read a day late would be set for the wrong day.
         steps = (None if item["suspected_injection"] or len(said) > 300 or _late(item.get("sent_at"))
                  else self.desk.parse(said))

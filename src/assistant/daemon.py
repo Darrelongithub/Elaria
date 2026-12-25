@@ -348,6 +348,8 @@ class Daemon:
             f"elaria_ipc_principal_{id(self)}", default=None)
         self._ipc_method: ContextVar[str | None] = ContextVar(
             f"elaria_ipc_method_{id(self)}", default=None)
+        #: The WhatsApp message a turn came from; the work it starts inherits it.
+        self._phone_turn: ContextVar[str | None] = ContextVar(f"elaria_phone_{id(self)}", default=None)
         # Judged relay sessions (HR-C-4): the transport is injected by
         # whoever constructs browser-link objects; None means relay
         # arming refuses fail-closed (never unjudged).
@@ -3452,6 +3454,8 @@ class Daemon:
 
     async def _tell(self, text: str) -> None:
         """Say something unasked, once nobody is mid-sentence."""
+        if self._phone_turn.get() and await self._to_phone(text):
+            return
         for _ in range(20):
             if not self._calling_now():
                 break
@@ -3475,8 +3479,9 @@ class Daemon:
         self.sessions.append("assistant", question, channel="job", via="own-job", ts=iso_now())
         await self.broadcast({"event": "job.question", "id": job.number})
         try:
-            await self._tell(question + " Say Elaria, yes, or no.")
-            said = await asyncio.wait_for(waiting, 180)
+            away = self._phone_turn.get()
+            await self._tell(question + (" Reply yes or no." if away else " Say Elaria, yes, or no."))
+            said = await asyncio.wait_for(waiting, 600 if away else 180)
         except TimeoutError:
             said = False
         finally:
@@ -3634,7 +3639,8 @@ class Daemon:
                              self.config.data_dir / "whatsapp-line", desk=self.desk, queue=self.cloud_queue,
                              store=self.store, chat=partial(self._phone_chat_wait, asyncio.get_running_loop()),
                              reception=self._reception_desk(asyncio.get_running_loop()),
-                             owner_texts=settings.get("owner_texts") is not False)
+                             owner_texts=settings.get("owner_texts") is not False,
+                             console=partial(self._console_wait, asyncio.get_running_loop()) if settings.get("console") is True else None)
             self._phone = line
         except Exception as exc:
             log_event("phone.line", level="error", verdict="off", detail=type(exc).__name__)
@@ -3686,6 +3692,42 @@ class Daemon:
             return f"Which one: {' or '.join(p['name'] or 'the one with no name' for _, p in people[:4])}?"
         return await asyncio.to_thread(self._phone.tell, people[0][0], words)
 
+    def _console_wait(self, loop, said: str, mid: str) -> str:
+        return asyncio.run_coroutine_threadsafe(self._phone_console(said, mid), loop).result(150)
+
+    #: Answers with these in them stay on the laptop: mail, files, the screen.
+    _STAYS_HERE = ("gemini-file", "gemini-screen")
+
+    async def _phone_console(self, said: str, mid: str) -> str:
+        """The owner, on their own number: a whole turn, as if they were at the laptop."""
+        if _BRIEF_NOW.match(said):
+            return "Your brief has your mail in it, so I only say it at the laptop."
+        self._phone_turn.set(mid)
+        before = {r["id"] for r in self.store.reminders()}
+        got = await self._ask({"text": said, "speak": False})
+        if set_here := {r["id"] for r in self.store.reminders()} - before:
+            held = json.loads(self.store.get_state("phone_reminders") or "[]")
+            self.store.set_state("phone_reminders", json.dumps(sorted({*held, *set_here})[-50:]))
+        if got.get("via") in self._STAYS_HERE:
+            return "I have it, but what's in your files and on your screen stays on the laptop. Ask me there."
+        yes_or_no = self.desk._waiting and self.desk._waiting[1] is not None
+        return str(got.get("reply") or "") + (" Reply yes or no." if yes_or_no else "")
+
+    _phone_told = 0
+
+    async def _to_phone(self, text: str) -> bool:
+        """Something that came later (a job's end, its question) to whoever asked from the phone."""
+        self._phone_told += 1
+        if self._phone is None:
+            return False
+        try:
+            await asyncio.to_thread(self._phone.backend.say, text,
+                                    f"{self._phone_turn.get()}:later:{int(time.time())}:{self._phone_told}")
+            return True
+        except Exception as exc:
+            log_event("phone.reply", level="warn", verdict="not sent", detail=type(exc).__name__)
+            return False
+
     def _phone_chat_wait(self, loop, said: str) -> str:
         """`_phone_chat`, for the thread that collects the messages."""
         return asyncio.run_coroutine_threadsafe(self._phone_chat(said), loop).result(60)
@@ -3709,6 +3751,8 @@ class Daemon:
 
     async def _phone_news(self, news: dict) -> None:
         """Shown, never spoken: it can come at any hour."""
+        if news["kind"] == "console":           # the turn kept its own record
+            return
         if news["kind"] == "guest":
             from .initiative import notify_guest
 
@@ -3847,6 +3891,10 @@ class Daemon:
                 self._finish_reminder(reminder, "failed")
             return
         self._finish_reminder(reminder, "done")
+        if reminder["id"] in json.loads(self.store.get_state("phone_reminders") or "[]"):
+            token = self._phone_turn.set(f"reminder{reminder['id']}")
+            await self._to_phone(text)
+            self._phone_turn.reset(token)
         log_event("reminder.delivered", verdict="shown",
                   detail=f"reminder={reminder['id']}; late_s={late:.0f}")
         await self.broadcast({"event": "reminder.due", "id": reminder["id"]})

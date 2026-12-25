@@ -516,6 +516,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
                                   "id": envelope.get("id"),
                                   "body": body,
                                   "sent_at": envelope.get("sent_at"),
+                                  "forwarded": envelope.get("forwarded") is True,
                                   "suspected_injection": bool(
                                       envelope.get("suspected_injection"))})
             journal_log.log_event("alive_instruction_replayed", verdict="awaiting_approval",

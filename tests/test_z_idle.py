@@ -123,3 +123,18 @@ def test_a_finished_press_gives_the_microphone_back(config):
     d._ptt_released_at, d._ptt_results = None, {"one": {}}
     assert d._wake_capture_busy() is None           # ended by itself
     d.store.close()
+
+
+def test_steady_rain_is_not_a_call_but_a_call_over_it_is():
+    ear = CallListener(Spotter(), Cleaner())
+    for frame in frames(12, 1000):                  # 0.018 all the time
+        ear.still(frame) or ear.feed(frame)
+    assert ear._asleep and len(ear.cleaner.fed) * 0.03 < 6
+    assert any(not ear.still(f) and ear.feed(f) == "called" for f in frames(1, 3000))
+
+
+def test_the_bar_never_passes_the_quietest_real_call():
+    ear = CallListener(Spotter(), Cleaner())
+    for frame in frames(12, 9000):
+        ear.still(frame) or ear.feed(frame)
+    assert ear._bar == ear.STILL_MOST < 0.040

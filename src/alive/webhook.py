@@ -537,7 +537,9 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             config=config, store=store, kind=kind,
             id_=message_id, sender=sender, sent_at=sent_at,
             body_text=body_text, now=now,
-            suspected=suspected_injection(text_body) if text_body else False)
+            suspected=suspected_injection(text_body) if text_body else False,
+            # Somebody else's words, passed on: not a command from the owner.
+            extra={"forwarded": True} if any((message.get("context") or {}).get(k) for k in ("forwarded", "frequently_forwarded")) else None)
         envelope = staged[0]
         from .cf_link import SEEN, awake
 
