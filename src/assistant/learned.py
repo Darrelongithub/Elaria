@@ -36,7 +36,7 @@ _RULE = re.compile(
 _NOT_RULE = re.compile(r"\b(?:remind(?!\s+me\s+of)|reminder|alarm|timer|password|pin|tell me (?:you|that you|he|she|they|it))\b", _I)
 _PHRASE = re.compile(
     _LEAD + r"(?:when(?:ever)?|if)\s+i\s+say\s+[\"“']?(?P<said>[^,\"”]{2,40}?)[\"”']?(?:\s*,\s*|\s+)(?:then\s+)?"
-    r"(?:(?:i\s+mean|it\s+means|that\s+means|you\s+should|i\s+want\s+you\s+to|you)\s+|(?=(?:open|play|close|start|run|set|turn|mute|unmute|show|switch|pause|make|go)\b))"
+    r"(?:(?:i\s+mean|it\s+means|that\s+means|you\s+should|i\s+want\s+you\s+to|you)\s+|(?=(?:open|play|close|start|run|set|turn|mute|unmute|show|switch|pause|make|go|what's|search|find|take)\b))"
     r"(?P<means>.{3,160}?)[\s.!]*$", _I)
 _MEANT = re.compile(_LEAD + r"(?:(?:no|nah|nope|not that)[\s,.]+)*(?:i\s+(?:meant|said|was saying|mean))\s+(?:to\s+(?:say\s+)?)?(?P<means>.{2,120}?)[\s.!]*$", _I)
 _LIST = re.compile(_LEAD + r"what (?:have you|did you|you(?:'ve| have)) learn(?:ed|t)?(?:\s+(?:from|about) me| so far| lately)*[\s?.!]*$|"

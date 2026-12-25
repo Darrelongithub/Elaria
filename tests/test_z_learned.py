@@ -47,6 +47,11 @@ def test_a_phrase_of_their_own_works_at_once_and_after_a_restart(mind):
     assert mind.file.stat().st_mode & 0o077 == 0
 
 
+def test_a_phrase_can_stand_for_a_question(mind):
+    assert "Got it" in mind.taught("when I say how loud, what's the volume", lambda t: t == "what's the volume")
+    assert mind.means("how loud") == "what's the volume"
+
+
 def test_a_phrase_can_neither_hide_a_command_nor_promise_the_impossible(mind):
     assert "already" in mind.taught("when I say mute, open spotify", can)
     assert "don't know how" in mind.taught("when I say magic, you fly to the moon", can)
