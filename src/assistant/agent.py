@@ -64,6 +64,10 @@ class Brain:
     START_S, PATIENT_S, WHOLE_S, GIVE_UP_S = 30.0, 120.0, 240.0, 420.0
     #: A minute's limit clears in seconds; that beats spending the backup.
     WORTH_WAITING_S = 20.0
+    #: One Google request in four hung for 45 s or more (2026-12-25), while the
+    #: next model was free. A step this late is asked of that one as well; a
+    #: page takes longer to write, and no more than ABREAST are asked at once.
+    LATE_S, LATE_PAGE_S, ABREAST = 6.0, 45.0, 4
 
     def __init__(self, brains=BRAINS, *, client: httpx.AsyncClient | None = None):
         self.brains = [dict(b) for b in brains if os.environ.get(str(b.get("key") or "")) or not b.get("key")]
@@ -151,15 +155,19 @@ class Brain:
                 fitting = fit(messages, brain.get("room"))
                 if fitting is None:
                     continue
-                message = await self._ask(
-                    brain, fitting, tools, self.PATIENT_S if again or brain["model"] == self._last else self.START_S)
+                others = [b for b in self.brains if b is not brain and b["url"] == brain["url"] == GOOGLE
+                          and self._rest.get(b["model"], 0) <= now and fit(messages, b.get("room")) is not None]
+                message = await self._race(
+                    brain, others, messages, tools,
+                    self.PATIENT_S if again or brain["model"] == self._last else self.START_S)
                 if message is None and self._slipped == brain["model"]:
                     message = await self._ask(brain, fitting, tools, self.PATIENT_S)
                 if message is not None and cut_short(message):
                     # Some services close a broken-off script as if it were whole.
-                    self.note(brain["model"], "cut short", 0.0)
+                    author = str(message.get("_by") or brain["model"])
+                    self.note(author, "cut short", 0.0)
                     spare, self._last = message, ""
-                    self._rest[brain["model"]] = time.monotonic() + 5.0
+                    self._rest[author] = time.monotonic() + 5.0
                     continue
                 if message is not None:
                     return message
@@ -175,6 +183,43 @@ class Brain:
                 break
             await asyncio.sleep(max(0.05, min(soonest - time.monotonic(), 15.0)))
         raise NoBrain
+
+    async def _race(self, brain: dict, others: list[dict], messages: list[dict], tools: list[dict],
+                    patience: float) -> dict | None:
+        """Ask one; if it is late, the next as well. The first answer wins.
+
+        After the next best comes the last on the list: the plainest, and the
+        one that has always answered.
+        """
+        others = others[:1] + others[-1:] + others[1:-1] if len(others) > 2 else others
+        late = self.LATE_S if tools else self.LATE_PAGE_S
+
+        def ask(one: dict) -> asyncio.Task:
+            return asyncio.create_task(self._ask(one, fit(messages, one.get("room")) or messages, tools, patience))
+
+        going, raced = {ask(brain): brain}, False
+        try:
+            while going:
+                done, _ = await asyncio.wait(going, timeout=late if others and len(going) < self.ABREAST else None,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    going.pop(task)
+                    if (message := task.result()) is not None:
+                        return message
+                # Until somebody is late, whose turn it is is for `_think` to say.
+                raced = raced or not done
+                if raced and len(going) < self.ABREAST:
+                    others = [b for b in others if self._rest.get(b["model"], 0) <= time.monotonic()]
+                    if others:
+                        one = others.pop(0)
+                        going[ask(one)] = one
+            return None
+        finally:
+            for task, one in going.items():
+                task.cancel()
+                self.note(one["model"], "too late", late)
+                self._rest[one["model"]] = max(self._rest.get(one["model"], 0), time.monotonic() + 60.0)
+            await asyncio.gather(*going, return_exceptions=True)
 
     @contextlib.asynccontextmanager
     async def _line(self, brain: dict, key: str, body: dict, patience: float):
@@ -636,10 +681,19 @@ class Work:
         return saved if saved.startswith("Error") or "Warning" in saved else (
             saved + " The page is finished. Open it if they should see it, then end the job; don't read it back.")
 
+    def _named(self, url: str) -> bool:
+        """The bare front page of a well-known site they named: "open YouTube and …"."""
+        from .desk import _SITES
+
+        return any(url.rstrip("/").removeprefix("https://").removeprefix("www.")
+                   == site.removeprefix("https://").removeprefix("www.")
+                   and url.startswith("https://") and re.search(rf"\b{name}\b", self.asked, re.I)
+                   for name, site in _SITES.items() if len(name) > 1)
+
     async def _browse(self, name: str, given: dict) -> str:
         if name == "browser_open":
             url = str(given["url"])
-            if not (self._may_read(url) or _SEARCH_PAGE.match(url)):
+            if not (self._may_read(url) or _SEARCH_PAGE.match(url) or self._named(url)):
                 return "Error: only open addresses that came from search or the request."
             seen = await self.browser.go(url)
             self.read.append(url)
@@ -673,7 +727,7 @@ class Work:
             return text if sent == query else f"(Searched for \"{sent}\"; private words were left out.)\n{text}"
         if name == "read_page":
             url = str(given["url"])
-            if not (self._may_read(url) or _SEARCH_PAGE.match(url)):
+            if not (self._may_read(url) or _SEARCH_PAGE.match(url) or self._named(url)):
                 return "Error: only read addresses that came from search."
             text = await self.fetch(url)
             if text.startswith("Error"):

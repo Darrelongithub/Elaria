@@ -377,8 +377,9 @@ class Helper:
         return sorted(str(p.relative_to(job.folder)) for p in job.folder.rglob("*")
                       if p.is_file() and agent.own_work(p.relative_to(job.folder)))[:20]
 
-    async def stop(self) -> int:
-        jobs = list(self.jobs.values())
+    async def stop(self, since: float = 0.0) -> int:
+        """Stop every job, or those begun after `since`."""
+        jobs = [job for job in self.jobs.values() if job.began >= since]
         for job in jobs:
             job.stopped = True
             if job.task is not None:

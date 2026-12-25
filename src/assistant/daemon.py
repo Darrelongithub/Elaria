@@ -4315,6 +4315,10 @@ class Daemon:
         self._track_task(asyncio.create_task(asyncio.to_thread(notify_lock, self._lock_on)))
         return {"locked": self._lock_on, "dismissed": False}
 
+    #: When the last spoken request was taken up, and how long a job it began
+    #: still counts as part of the mistake.
+    _called_at, JUST_NOW_S = float("-inf"), 30.0
+
     async def _dismiss(self) -> bool:
         """It was a mistake: stop listening, thinking and talking. False if she wasn't."""
         caller, answering = self._caller, self._call_task
@@ -4327,6 +4331,9 @@ class Daemon:
         self._talk = None
         if thinking:
             answering.cancel()
+        # What a mistaken call has just set going is a mistake too.
+        if time.monotonic() - self._called_at < self.JUST_NOW_S:
+            await self.helper.stop(since=self._called_at)
         await asyncio.to_thread(self.speech.interrupt_speech)
         self._set_speaking(False)
         self._wake_log("wake.dismissed")
@@ -4401,7 +4408,7 @@ class Daemon:
         session_id = f"wake-{int(time.time() * 1000)}"
         offs = self._talk_offs
         text, known = "", False
-        self._words_lost = False
+        self._words_lost, self._called_at = False, time.monotonic()
         try:
             started = time.monotonic()
             if not await self._whole_passes(voice):

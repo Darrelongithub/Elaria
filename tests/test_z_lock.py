@@ -171,3 +171,86 @@ def test_a_voice_that_runs_on_is_dropped_and_asked_again():
     transport._voice_config = lambda voice: None
     made = transport.generate_audio("live", "Hello.", "Flare")
     assert len(calls) == 2 and len(made["pcm"]) == 48000
+
+
+async def test_f2_also_stops_the_job_a_mistaken_call_began(her, monkeypatch):
+    monkeypatch.setattr(her.speech, "interrupt_speech", lambda: None)
+    now = time.monotonic()
+    her._speaking_until, her._called_at = now + 5, now - 3
+    mine, older = (SimpleNamespace(began=now - ago, stopped=False, task=None) for ago in (1, 90))
+    her.helper.jobs = {1: older, 2: mine}
+    assert (await her._lock_switch({}))["dismissed"]
+    assert mine.stopped and not older.stopped
+    her._speaking_until, her._called_at = time.monotonic() + 5, now - 60
+    await her._lock_switch({})
+    assert not older.stopped
+    her.helper.jobs = {}
+
+
+class Minds:
+    """`Brain._ask` with set delays: seconds to answer, or None to fail at once."""
+
+    def __init__(self, monkeypatch, **slow):
+        from assistant import agent
+
+        monkeypatch.setattr(agent.Brain, "LATE_S", 0.05)
+        self.brain = agent.Brain([{"model": m, "url": agent.GOOGLE} for m in slow])
+        self.asked, self.cancelled = [], []
+
+        async def ask(one, messages, tools, patience):
+            name = one["model"]
+            self.asked.append(name)
+            try:
+                if slow[name] is None:
+                    self.brain._rest[name] = time.monotonic() + 60
+                    return None
+                await asyncio.sleep(slow[name])
+            except asyncio.CancelledError:
+                self.cancelled.append(name)
+                raise
+            return {"role": "assistant", "content": name, "_by": name}
+
+        self.brain._ask = ask
+
+    async def think(self, tools=("a tool",)):
+        return (await asyncio.wait_for(self.brain.think([{"role": "user", "content": "x"}], list(tools)), 2))["content"]
+
+
+async def test_a_model_that_hangs_is_overtaken_and_rested(monkeypatch):
+    minds = Minds(monkeypatch, stuck=30, quick=0.01)
+    assert await minds.think() == "quick" and minds.cancelled == ["stuck"]
+    assert await minds.think() == "quick" and minds.asked == ["stuck", "quick", "quick"]
+
+
+async def test_nobody_else_is_asked_when_the_first_is_in_time(monkeypatch):
+    minds = Minds(monkeypatch, first=0.01, second=0.01)
+    assert await minds.think() == "first" and minds.asked == ["first"]
+
+
+async def test_a_page_gets_longer_before_another_is_asked(monkeypatch):
+    minds = Minds(monkeypatch, writing=0.2, other=0.01)
+    assert await minds.think(tools=()) == "writing" and minds.asked == ["writing"]
+
+
+async def test_one_that_fails_is_followed_by_the_next(monkeypatch):
+    minds = Minds(monkeypatch, broken=None, fine=0.01)
+    assert await minds.think() == "fine"
+
+
+@pytest.mark.parametrize(("url", "fine"), [
+    ("https://www.youtube.com", True), ("https://youtube.com/", True), ("http://youtube.com", False),
+    ("https://youtube.com/redirect?q=secret", False), ("https://youtube.com.evil.example", False),
+    ("https://www.reddit.com", False)])
+def test_a_site_they_named_may_be_opened_at_its_front_door(url, fine):
+    from assistant.agent import Work
+
+    assert Work._named(SimpleNamespace(asked="Open YouTube and find me a talk on bees"), url) is fine
+
+
+async def test_the_surest_is_brought_in_early_and_a_failure_is_replaced_at_once(monkeypatch):
+    minds = Minds(monkeypatch, stuck=30, second=30, third=30, fourth=30, surest=0.03)
+    assert await minds.think() == "surest" and minds.asked == ["stuck", "second", "surest"]
+    minds = Minds(monkeypatch, stuck=30, broken=None, fine=0.01)
+    monkeypatch.setattr(type(minds.brain), "LATE_S", 0.3)
+    began = time.monotonic()
+    assert await minds.think() == "fine" and time.monotonic() - began < 0.5
