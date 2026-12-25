@@ -4,12 +4,13 @@ Each phrase goes through `Daemon._ask` in the isolated test home; what she would
 do is recorded and nothing is done. A phrase either reaches its tool in plain
 code, or reaches the translating model call (`tooluse`), never bare chat.
 """
+from datetime import datetime
 from types import SimpleNamespace
 
 import dataclasses
 import pytest
 
-from assistant import sight
+from assistant import sight, workings
 from assistant.daemon import Daemon
 from assistant.desk import Result
 
@@ -123,3 +124,30 @@ async def test_the_quick_model_translates_and_gemini_is_the_backup(her, quick, a
     done = await her._pick_for("I can barely hear this song", [], offline=False)
     assert her.models.count("translate") == asked
     assert (done is not None) == bool(quick)
+
+
+@pytest.mark.parametrize(("asked", "answer"), [
+    ("remind me what day christmas was on", "Friday, December 25."), ("what day was christmas", "Friday, December 25."),
+    ("what day is christmas next year", "Saturday, December 25, 2027."), ("what day of the week is new year's day", "Friday, January 1, 2027."),
+    ("when is easter", "Sunday, March 28, 2027."), ("when was easter", "Sunday, April 5."), ("when is good friday", "Friday, March 26, 2027."),
+    ("what day is the 14th of february", "Sunday, February 14, 2027."), ("what day was 1 january 2000", "Saturday, January 1, 2000."),
+    ("what date is next friday", "Friday, January 1, 2027."), ("what was the date last monday", "Monday, December 21."),
+    ("what date was last saturday", "Saturday, December 19."), ("when is boxing day", "Saturday, December 26."),
+    ("when is the 29th of february", "Tuesday, February 29, 2028."), ("what day is jamhuri day", "Sunday, December 12, 2027."),
+    ("how many days since christmas", "That was yesterday."), ("how many days since 1 january", "359 days. It was on a Thursday."),
+    ("how many weeks until 1 march", "9 weeks and 2 days. It's on a Monday."), ("how many days between 3 january and 5 march", "61 days."),
+    ("is 2028 a leap year", "Yes."), ("is 2100 a leap year", "No."), ("how many days in february", "28, or 29 in a leap year."),
+    ("how many days are in april", "30."), ("what week of the year is it", "Week 52."), ("how many minutes in a day", "1,440 minutes."),
+    ("what time will it be in 3 hours", "1:30 PM."), ("how long until midnight", "13 hours and 30 minutes."),
+    ("split 4500 between 3", "1,500 each."), ("square root of 144", "12."), ("2 cups in ml", "500 ml."),
+    ("how many days until christmas", "364 days. It's on a Saturday.")])
+def test_dates_are_worked_out_not_guessed(asked, answer):
+    assert workings.solve(asked, datetime(2026, 12, 26, 10, 30).astimezone()) == answer
+
+
+@pytest.mark.parametrize("asked", [
+    "when is my exam", "what day is the party", "when was the war", "what day is it", "when is he coming", "how long until the food is ready",
+    "how many days since we talked", "when is the 31st of february", "what day works for you", "split the bill", "when is lunch",
+    "what day was the best", "how many days in a row", "when did christmas start", "divide 5 by 0", "how many weeks in lbs", "when was nairobi founded"])
+def test_other_questions_are_not_dates(asked):
+    assert workings.solve(asked, datetime(2026, 12, 26, 10, 30).astimezone()) is None

@@ -23,7 +23,11 @@ _MONTHS = {m: n for n, m in enumerate(
     "january february march april may june july august september october november december".split(), 1)}
 _DAYS = {"new year": (1, 1), "new years": (1, 1), "new year's": (1, 1), "new year's day": (1, 1),
          "christmas": (12, 25), "christmas day": (12, 25), "valentine's": (2, 14),
-         "valentine's day": (2, 14), "valentines": (2, 14), "halloween": (10, 31)}
+         "valentine's day": (2, 14), "valentines": (2, 14), "halloween": (10, 31),
+         "boxing": (12, 26), "christmas eve": (12, 24), "new year's eve": (12, 31), "new years eve": (12, 31),
+         # Kenya's
+         "labour": (5, 1), "madaraka": (6, 1), "mazingira": (10, 10), "mashujaa": (10, 20), "jamhuri": (12, 12)}
+_WEEK = "monday tuesday wednesday thursday friday saturday sunday".split()
 _CITIES = {"nairobi": "Africa/Nairobi", "london": "Europe/London", "paris": "Europe/Paris",
            "berlin": "Europe/Berlin", "new york": "America/New_York", "los angeles": "America/Los_Angeles",
            "chicago": "America/Chicago", "toronto": "America/Toronto", "tokyo": "Asia/Tokyo",
@@ -40,6 +44,9 @@ for _kind, _table in {
                "foot feet ft": "0.3048", "inch inches": "0.0254"},
     "weight": {"kg kilo kilos kilogram kilograms": "1000", "g gram grams": "1",
                "lb lbs pound pounds": "453.59237", "ounce ounces oz": "28.349523125"},
+    "volume": {"litre litres liter liters l": "1", "ml millilitre millilitres milliliter milliliters": "0.001",
+               "cup cups": "0.25", "tablespoon tablespoons tbsp": "0.015", "teaspoon teaspoons tsp": "0.005"},
+    "time": {"second seconds": "1", "minute minutes": "60", "hour hours": "3600", "day days": "86400", "week weeks": "604800"},
 }.items():
     for _names, _size in _table.items():
         for _name in _names.split():
@@ -118,27 +125,78 @@ def _arrival(text: str) -> str | None:
     return f"At {_clock(end) if start[3] else _clock(end)[:-3]}."
 
 
-def _until(text: str, today: date) -> str | None:
-    m = re.fullmatch(r"how (?:many days|long)\s+(?:is it\s+|are there\s+|left\s+)?(?:un)?(?:til|till|to)\s+(.+?)[?.! ]*", text, _I)
-    if not m:
-        return None
-    name = re.sub(r"^the\s+", "", m[1].lower().replace("’", "'"))
-    when = _DAYS.get(name)
-    if not when and (d := re.fullmatch(r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)|([a-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?)", name)):
+def easter(year: int) -> date:
+    a, b, c = year % 19, year // 100, year % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    k = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * k) // 451
+    return date(year, (h + k - 7 * m + 114) // 31, (h + k - 7 * m + 114) % 31 + 1)
+
+
+def _find_day(name: str, today: date, way: int = 1) -> date | None:
+    """"The 14th of February", "christmas next year", "last monday", "easter".
+
+    With no year it is the nearest one ahead, or behind for `way` -1.
+    """
+    name = re.sub(r"^(?:on\s+)?(?:the\s+|this\s+)?", "", name.lower().strip(" ?.!"))
+    if name in ("today", "now"):
+        return today
+    if name in ("tomorrow", "yesterday"):
+        return today + timedelta(days=1 if name == "tomorrow" else -1)
+    if m := re.fullmatch(rf"(next|last|coming)?\s*({'|'.join(_WEEK)})", name):
+        gap = (_WEEK.index(m[2]) - today.weekday()) % 7 or 7
+        back = m[1] == "last" or (not m[1] and way < 0)
+        return today + timedelta(days=(gap - 7 or -7) if back else gap)
+    year, said = None, re.fullmatch(r"(.+?),?\s+(?:(?:in\s+|of\s+)?(\d{4})|(next|last|this)\s+year)", name)
+    if said:
+        name = said[1]
+        year = int(said[2]) if said[2] else today.year + {"next": 1, "last": -1, "this": 0}[said[3]]
+    when = _DAYS.get(name) or _DAYS.get(name.removesuffix(" day"))
+    if not when and (d := re.fullmatch(r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)|([a-z]+)\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?)", name)):
         month = _MONTHS.get(d[2] or d[3])
         when = (month, int(d[1] or d[4])) if month else None
-    if not when:
+    moving = {"easter": 0, "easter sunday": 0, "good friday": -2, "easter monday": 1}.get(name)
+    if (not when and moving is None) or (year is not None and not 1 <= year <= 9998):
         return None
-    for year in range(today.year, today.year + 5):
+    # Nine years reaches a 29 February from anywhere, 2100 included.
+    for y in ([year] if year is not None else range(today.year, today.year + 9 * way, way)):
         try:
-            then = date(year, *when)
+            then = easter(y) + timedelta(days=moving) if moving is not None else date(y, *when)
         except ValueError:
             continue
-        if then >= today:
-            left = (then - today).days
-            return ("That's today." if not left else "That's tomorrow." if left == 1 else
-                    f"{left} days. It's on a {then:%A}.")
+        if year is not None or (then - today).days * way >= 0:
+            return then
     return None
+
+
+def _count(n: int, thing: str) -> str:
+    return f"{n:,} {thing}{'' if n == 1 else 's'}"
+
+
+def _until(text: str, today: date) -> str | None:
+    """How far off a day is, or how long ago, or between two."""
+    if m := re.fullmatch(r"how (?:many (days|weeks)|long)\s+(?:is it\s+|are there\s+|are\s+|is\s+)?(?:between|from)\s+(.+?)\s+(?:and|to|until)\s+(.+)", text, _I):
+        a, b = _find_day(m[2], today), _find_day(m[3], today)
+        if a and b and b < a and not re.search(r"\d{4}|\byear\b", m[3]):
+            b = _find_day(m[3], a)
+        return _far(abs((b - a).days), m[1]) + "." if a and b else None
+    m = re.fullmatch(r"how (?:many (days|weeks)|long)\s+(?:is it\s+|are there\s+|are\s+|has it been\s+|left\s+)?((?:un)?(?:til|till)|to|since)\s+(.+)", text, _I)
+    if not m:
+        return None
+    way = -1 if m[2].lower() == "since" else 1
+    then = _find_day(m[3], today, way)
+    left = (then - today).days * way if then else -1
+    if left < 0:
+        return None
+    if left < 2:
+        return "That's today." if not left else "That's tomorrow." if way > 0 else "That was yesterday."
+    return f"{_far(left, m[1])}. It {'was' if way < 0 else 'is'} on a {then:%A}.".replace("It is", "It's")
+
+
+def _far(days: int, unit: str | None) -> str:
+    if str(unit or "").lower() != "weeks" or days < 7:
+        return _count(days, "day")
+    return _count(days // 7, "week") + (f" and {_count(days % 7, 'day')}" if days % 7 else "")
 
 
 def _convert(text: str) -> str | None:
@@ -147,8 +205,8 @@ def _convert(text: str) -> str | None:
          or None)
     if m:
         n, a, b = Decimal(m[1]), m[2].lower(), m[3].lower()
-    elif m := re.fullmatch(rf"how many\s+({unit})\s+(?:is|are|in)\s+(\d+(?:\.\d+)?)\s*({unit})[?.! ]*", text, _I):
-        n, a, b = Decimal(m[2]), m[3].lower(), m[1].lower()
+    elif m := re.fullmatch(rf"how many\s+({unit})\s+(?:is|(?:are\s+(?:there\s+)?)?in|are)\s+(an?|\d+(?:\.\d+)?)\s*({unit})[?.! ]*", text, _I):
+        n, a, b = Decimal(1 if m[2][0] in "aA" else m[2]), m[3].lower(), m[1].lower()
     elif m := re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*(?:degrees\s+)?(c|celsius|f|fahrenheit)\s+(?:in|to)\s+"
                            r"(c|celsius|f|fahrenheit)[?.! ]*", text, _I):
         n, a, b = Decimal(m[1]), m[2][0].lower(), m[3][0].lower()
@@ -174,15 +232,46 @@ def _elsewhere(text: str, now: datetime) -> str | None:
     return f"It's {_clock(there)}{day} in {m[1].title()}."
 
 
+def _spell(day: date, today: date) -> str:
+    return f"{day:%A}, {day:%B} {day.day}{'' if day.year == today.year else f', {day.year}'}."
+
+
 def _which_day(text: str, today: date) -> str | None:
-    """"What day is it tomorrow", "what's the date in 2 weeks"."""
-    m = re.fullmatch(r"what(?:'s| is| was| will)?\s+(?:the\s+)?(?:date|day)(?:\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?)?\s+"
-                     r"(?:(?:on\s+)?(tomorrow|yesterday)|in\s+(\d{1,4})\s+(day|week)s?(?:'? time)?)[?.! ]*", text, _I)
+    """"What day is it tomorrow", "what's the date in 2 weeks", "what day was christmas"."""
+    text = re.sub(r"^(?:(?:remind|tell)\s+me|do you know)\s+(?=what|when)", "", text, flags=_I).rstrip(" ?.!")
+    if re.fullmatch(r"what\s+week\s+(?:of\s+the\s+year\s+)?(?:is\s+it|are\s+we\s+in)(?:\s+now)?", text, _I):
+        return f"Week {today.isocalendar().week}."
+    if m := re.fullmatch(r"(?:is|was|will)\s+(\d{4})\s+(?:be\s+)?a\s+leap\s+year", text, _I):
+        y = int(m[1])
+        return f"{'Yes' if y % 4 == 0 and (y % 100 or y % 400 == 0) else 'No'}."
+    if m := re.fullmatch(rf"how many days\s+(?:are\s+(?:there\s+)?in|does|in)\s+({'|'.join(_MONTHS)})(?:\s+(\d{{4}}))?(?:\s+have)?", text, _I):
+        y, n = int(m[2] or today.year), _MONTHS[m[1].lower()]
+        if not 1 <= y <= 9998:
+            return None
+        days = ((date(y + 1, 1, 1) if n == 12 else date(y, n + 1, 1)) - date(y, n, 1)).days
+        return f"{days}{', or 29 in a leap year' if n == 2 and not m[2] and days == 28 else ''}."
+    if m := re.fullmatch(r"what(?:'s| is| was| will)?\s+(?:the\s+)?(?:date|day)(?:\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?)?\s+in\s+(\d{1,4})\s+(day|week)s?(?:'? time)?", text, _I):
+        return _spell(today + timedelta(days=int(m[1]) * (7 if m[2].lower() == "week" else 1)), today)
+    m = (re.fullmatch(r"(?:what(?:'s|\s+is|\s+was|\s+will)?\s+(?:the\s+)?(?:date|day(?:\s+of\s+the\s+week)?)|when)(?:'s)?(\s+(?:is|was|will|did|does))?(?:\s+it)?(?:\s+be)?"
+                      r"(?:\s+(?:on|of))?\s+(.+?)(\s+(?:be|on|fall(?:\s+on)?|was|is))?(?:\s+on)?", text, _I))
     if not m:
         return None
-    ahead = {"tomorrow": 1, "yesterday": -1}[m[1].lower()] if m[1] else int(m[2]) * (7 if m[3].lower() == "week" else 1)
-    day = today + timedelta(days=ahead)
-    return f"{day:%A}, {day:%B} {day.day}{'' if day.year == today.year else f', {day.year}'}."
+    past = bool(re.search(r"\b(?:was|did)\b", text, _I))
+    then = _find_day(m[2], today, -1 if past else 1)
+    return _spell(then, today) if then else None
+
+
+def _in_hours(text: str, now: datetime) -> str | None:
+    m = re.fullmatch(r"what(?:'s|\s+is)?\s+(?:the\s+)?time\s+(?:will\s+it\s+be\s+|is\s+it\s+)?in\s+(?:(\d{1,3})\s+(hour|minute)s?|(half an|an) hour)(?:'? time)?[?.! ]*", text, _I)
+    if m:
+        mins = {"half an": 30, "an": 60}[m[3].lower()] if m[3] else int(m[1]) * (60 if m[2].lower() == "hour" else 1)
+        then = now + timedelta(minutes=mins)
+        return f"{_clock(then)}{'' if then.date() == now.date() else f' on {then:%A}'}."
+    if m := re.fullmatch(r"how (?:long|many hours)\s+(?:is it\s+|are\s+(?:there\s+)?|left\s+)?(?:un)?(?:til|till|to)\s+(midnight|midday|noon)[?.! ]*", text, _I):
+        left = ((0 if m[1].lower() == "midnight" else 12) * 60 - now.hour * 60 - now.minute) % 1440
+        parts = [_count(n, w) for n, w in ((left // 60, "hour"), (left % 60, "minute")) if n]
+        return f"{' and '.join(parts) or 'Right now'}."
+    return None
 
 
 def solve(text: str, now: datetime | None = None) -> str | None:
@@ -197,4 +286,10 @@ def solve(text: str, now: datetime | None = None) -> str | None:
     ask = _ASK.sub("", figures, count=1)
     if (value := _sum(ask)) is not None:
         return f"{say(value)}."
-    return _convert(ask) or _until(ask, now.date()) or _which_day(figures, now.date()) or _arrival(figures)
+    plain = ask.rstrip(" ?.!")
+    if m := re.fullmatch(r"(?:the\s+)?square root of (\d{1,12})", plain, _I):
+        return f"{say(Decimal(m[1]).sqrt())}."
+    if (m := re.fullmatch(r"(?:split|share|divide)\s+(\d+(?:\.\d+)?)\s+(?:between|among|by|into)\s+(\d{1,6})(?:\s+(?:people|ways|of us|friends|parts))?", plain, _I)) and int(m[2]):
+        return f"{say(Decimal(m[1]) / int(m[2]))}{' each' if not re.search(r' by ', plain) else ''}."
+    today = now.date()
+    return _convert(ask) or _in_hours(figures, now) or _until(plain, today) or _which_day(figures, today) or _arrival(figures)
