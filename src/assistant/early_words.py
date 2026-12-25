@@ -77,6 +77,10 @@ class EarlyWords:
         """Every word up to the last pause is here, and they sound complete."""
         return self._all_in() and sounds_finished(" ".join(self._said))
 
+    @property
+    def so_far(self) -> str:
+        return " ".join(self._said)
+
     def _all_in(self) -> bool:
         # Every pause owes words, and the last pause owes the last ones.
         return bool(self._todo.empty() and self._ended

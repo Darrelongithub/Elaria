@@ -40,7 +40,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, mailbox, sight, tooluse, workings
+from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, mailbox, sight, tooluse, tube, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -3324,6 +3324,18 @@ class Daemon:
             await asyncio.to_thread(self.helper.coach.complaint, text)
         if self.builder is not None and (built := await self._build_for(text, offline=offline)) is not None:
             return built, DESK_VIA, None
+        if (self.helper.browser is not None and not offline and not self.helper.browser.lock.locked()
+                and (what := tube.wanted(text)) is not None and not self.showoff.status().get("active")):
+            try:
+                name = await tube.play(self.helper.browser, what)
+            except browser.Refused as why:
+                log_event("tube.failed", level="warn", detail=str(why)[:120])
+                if "hasn't started" in str(why):
+                    return f"{why}.", DESK_VIA, None
+            else:
+                self.desk.opened("YouTube", ["youtube"])
+                log_event("tube.playing")
+                return f"Playing {name}.", DESK_VIA, None
         if any(step.kind == "schedule" for step in self.desk.parse(text) or []):
             return None                     # the desk keeps it for its time
         if not helper.is_job(text):
@@ -4221,6 +4233,7 @@ class Daemon:
         if self._call_early is not None:
             self._call_early.add(caller.fresh())
             caller.complete = self._call_early.finished()
+            caller.known = caller.complete and self._knows_at_once(self._call_early.so_far)
             return
         if self._call_line is not None and not caller.spoke and (
                 time.monotonic() - self._call_line_at > self.LINE_S):
@@ -4251,9 +4264,23 @@ class Daemon:
                 self._call_check = self._track_task(asyncio.create_task(
                     self._voice_passes(voice)))
 
+    _known_words = ("", False)
+
+    def _knows_at_once(self, text: str) -> bool:
+        """A whole command as it stands, that more words wouldn't change: act on a shorter pause."""
+        if self._known_words[0] != text:
+            steps = self.desk.parse(text) or []
+            self._known_words = (text, bool(steps) and all(s.kind in (
+                "level", "level?", "mute", "media", "inbox", "shut", "close", "app", "screenshot", "reminders", "scheduled") for s in steps))
+        return self._known_words[1]
+
     async def _voice_passes(self, voice: bytes) -> bool:
+        # Calling her by name earns some doubt. Joining in on an open conversation
+        # doesn't: whoever sits beside the owner is just as near the microphone.
+        gate = self.wake_guard.gate
+        mark = gate.uncertain if self._talk is None else gate.high
         score = await asyncio.to_thread(self.wake_guard.scorer.score_owner, voice)
-        return score is not None and score >= self.wake_guard.gate.uncertain
+        return score is not None and score >= mark
 
     async def _say_often(self) -> None:
         """Make the lines she says most while nobody is waiting for them."""

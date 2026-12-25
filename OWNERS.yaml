@@ -544,6 +544,7 @@
     "src/assistant/helper.py",
     "src/assistant/sight.py",
     "src/assistant/tooluse.py",
+    "src/assistant/tube.py",
     "src/assistant/workings.py",
     "src/assistant/_screen_linux.py",
     "src/assistant/whatsapp.py",

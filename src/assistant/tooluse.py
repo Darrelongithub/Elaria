@@ -37,7 +37,7 @@ SCREEN_COMMANDS = (
 WHATSAPP_COMMANDS = (("whatsapp mum: i'm on my way", "a WhatsApp message"),)
 
 #: Undone in a second, or only looks. Everything else is read back first.
-_AT_ONCE = frozenset({"inbox", "level", "level?", "mute", "media", "screenshot", "app", "find", "latest",
+_AT_ONCE = frozenset({"shut", "inbox", "level", "level?", "mute", "media", "screenshot", "app", "find", "latest",
                       "list", "projects", "worked", "remind", "reminders", "reminded", "path"})
 _SCREEN_AT_ONCE = frozenset({"windows", "look", "focus", "scroll"})
 _NEVER = frozenset({"schedule", "unschedule", "unknown", "save", "drop", "run", "me", "access", "open_shown"})

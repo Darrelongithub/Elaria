@@ -281,7 +281,7 @@ class Voices:
     """The lock knows the owner by loudness here: TALK passes, others do not."""
 
     def score_owner(self, pcm):
-        return 0.5 if max(array.array("h", pcm)) > 2500 else 0.0
+        return 0.9 if max(array.array("h", pcm)) > 2500 else 0.0
 
 
 def converse(daemon, *steps):

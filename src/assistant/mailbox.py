@@ -246,7 +246,7 @@ class Mailbox:
                                             f"&permmsgid=msg-f:{int(one.number, 16)}")
             if page:
                 break
-            del self._keys[one.account]
+            self._keys.pop(one.account, None)
         lines = [line for line in read_letter(page).split("\n") if not _HELD.search(line) and not self.personal(line)]
         return replace(one, body="\n".join(lines)[:_BODY_MOST])
 
@@ -262,8 +262,12 @@ class Mailbox:
         letters = [one for a in self.wanted for one in every.get(a, (0, []))[1]]
         clear = [one for one in letters if not self.private(one)]
         if whole:
-            clear = [await self._whole(one) if n < self.WHOLE else one for n, one in enumerate(
-                sorted(clear, key=lambda one: one.sent, reverse=True))]
+            clear.sort(key=lambda one: one.sent, reverse=True)
+            # The first of each account finds its key; then the rest go together.
+            firsts = {one.account: n for n, one in reversed(list(enumerate(clear)))}
+            for each in (set(firsts.values()), set(range(min(len(clear), self.WHOLE))) - set(firsts.values())):
+                for n, one in zip(sorted(each), await asyncio.gather(*(self._whole(clear[n]) for n in sorted(each))), strict=True):
+                    clear[n] = one
         return clear, len(letters) - len(clear), [a for a in self.wanted if a not in every]
 
     def private(self, one: Letter) -> bool:

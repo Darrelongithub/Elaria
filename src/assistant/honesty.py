@@ -389,6 +389,9 @@ _NEGATED = re.compile(
 _CLAIM_DID = re.compile(
     rf"\bi(?:'ve|’ve|\s+have)?\s+(?:already\s+|just\s+|now\s+|also\s+|gone\s+ahead\s+and\s+)*"
     rf"(?:{_DID})\b", _I)
+_CLAIM_DID_SW = re.compile(
+    r"\b(?:ni(?:me|li|sha|mesha)|tume)(?:i|ki|vi|u|ya|zi|m|ku)?(?:fungua|funga|weka|tuma|washa|zima|futa|cheza|"
+    r"hifadhi|lipa|nunua|pigia|ongeza|punguza|badilisha)\b", _I)
 _CLAIM_STATE = re.compile(
     r"\b(?:your|the|an?|that|it|this)(?:'s|’s)?\s+(?:[\w:'’.-]+\s+){0,5}?"
     r"(?:is|are|was|were|has\s+been|have\s+been|'s)?\s*(?:now\s+|all\s+|already\s+|"
@@ -485,7 +488,7 @@ def _claims(sentence: str, asked: str, *, wants_action: bool,
             continue
         if _PROMISE.search(clause) and not _TEXT_OBJECT.search(clause):
             return "promise"
-        if _CLAIM_DID.search(clause) and not _TEXT_OBJECT.search(clause):
+        if (_CLAIM_DID.search(clause) or _CLAIM_DID_SW.search(clause)) and not _TEXT_OBJECT.search(clause):
             return "action"
         if wants_action and (
                 _BARE_DONE.search(clause) or _BARE_DOING.search(clause)

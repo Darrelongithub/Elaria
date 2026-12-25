@@ -741,6 +741,8 @@ class Desk:
         self._shown: list[dict] = []
         self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
+        #: What she opened last: (when, its name, words its window title holds).
+        self._opened_last: tuple[float, str, list[str]] | None = None
         #: "school" -> what opens that inbox, where it is signed in.
         self.inboxes: dict[str, list[str]] = {}
         #: Set by the daemon when she can do whole jobs.
@@ -844,6 +846,8 @@ class Desk:
         if (m := _ORDINAL.match(ask)) and self._shown:
             nth = {"second": 1, "2nd": 1, "third": 2, "3rd": 2}.get((m[1] or "").lower(), 0)
             return Step("open_shown", {"n": nth})
+        if (m := _CLOSE.match(ask)) and not m[1] and (tab := self._tab_meant(m[2])):
+            return Step("shut", {"name": tab[0], "marks": tab[1]})
         if (m := _CLOSE.match(ask)) and (app := self.desktop.app(m[2])):
             return Step("close", {"id": app[0], "name": app[1], "all": bool(m[1])})
         if m := _SEARCH.fullmatch(ask):
@@ -1366,10 +1370,60 @@ class Desk:
             return Result(f"{name} is still open. It may be asking you to save something.", False)
         return f"{name} is closed." if len(found) == 1 else f"Closed {len(found)} {name} windows."
 
+    def opened(self, name: str, marks: list[str]) -> None:
+        self._opened_last = (time.monotonic(), name, marks)
+
+    def _tab_meant(self, said: str) -> tuple[str, list[str]] | None:
+        """(what to call it, words its title holds) for a page she can close."""
+        plain = re.sub(r"^(?:the|my|that|this)\s+|\s+(?:tab|page|site|website|window)$", "", said.strip(), flags=_I).lower()
+        if plain in ("it", "that", "this", "tab", "page", "that one"):
+            last = self._opened_last
+            return (last[1], last[2]) if last and time.monotonic() - last[0] < 1800 else None
+        if (m := re.fullmatch(r"(\w+)\s+(?:e-?mails?|g?mail|inbox)", plain)) and m[1] in self.inboxes:
+            return f"Your {m[1]} mail", self._inbox_marks(m[1])
+        if plain in ("video", "youtube video"):
+            plain = "youtube"
+        if plain in _SITES and not self.desktop.app(plain):
+            return {"youtube": "YouTube"}.get(plain, plain.title()), [plain]
+        return None
+
+    def _inbox_marks(self, name: str) -> list[str]:
+        return [self.inboxes[name][-1].rpartition("authuser=")[2].lower()]
+
+    def _do_shut(self, name: str, marks: list[str]):
+        """Close one browser tab: the one in front of a window, known by its title."""
+        if self.screen is None:
+            return Result("I need screen control to close a tab, and it's switched off.", False)
+
+        def there() -> list[dict]:
+            return [w for w in self.screen.windows() if re.search(r"chrom|firefox|brave|vivaldi|zen|edge", str(w.get("class")), _I)
+                    and any(mark in str(w.get("title", "")).lower() for mark in marks)]
+
+        def shut():
+            found = there()
+            for _ in range(20):             # just opened: its title comes with the page
+                if found or self._opened_last is None or self._opened_last[1] != name or time.monotonic() - self._opened_last[0] > 20:
+                    break
+                time.sleep(0.25)
+                found = there()
+            if not found:
+                return Result(f"I can't see {name[:1].lower() + name[1:] if name.startswith('Your') else name} in front of any window. "
+                              "If it's behind another tab, bring it up and ask again.", False)
+            before = str(found[0].get("title"))
+            self.screen.key(found[0], ["CTRL"], "w")
+            for _ in range(15):
+                time.sleep(0.1)
+                if not any(w["address"] == found[0]["address"] and str(w.get("title")) == before for w in there()):
+                    return Result(f"{name} is closed.")
+            return Result(f"{name} is still open. It may be asking you something.", False)
+        return self._guard(shut)
+
     def _do_url(self, url: str, name: str, app: str = ""):
+        self.opened(name, [name.lower()])
         return self._opened(name, ["gtk-launch", app, url] if app else ["xdg-open", url])
 
     def _do_inbox(self, name: str):
+        self.opened(f"Your {name} mail", self._inbox_marks(name))
         return self._opened(f"Your {name} mail", self.inboxes[name])
 
     def _do_path(self, path: str, name: str, others: int = 0):
@@ -1685,7 +1739,7 @@ class Desk:
 
 
 #: What may be combined in one request, or saved as a playbook.
-_TOGETHER = frozenset({"inbox", "level", "mute", "media", "screenshot", "app", "url", "path",
+_TOGETHER = frozenset({"shut", "inbox", "level", "mute", "media", "screenshot", "app", "url", "path",
                        "close", "screen"})
 
 

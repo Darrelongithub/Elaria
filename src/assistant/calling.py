@@ -39,6 +39,8 @@ class CallListener:
     FIRST_WORD_S, PAUSE_S, MOST_S = 8.0, 1.6, 60.0
     #: The pause that is enough once the words so far sound like a whole request.
     SHORT_PAUSE_S = 0.8
+    #: And when they are, word for word, something she can do at once.
+    KNOWN_PAUSE_S = 0.5
     #: People further off, or a television, are this much quieter than whoever
     #: is at the laptop. Without it a room with company never falls silent.
     FURTHER_OFF = 0.3
@@ -78,7 +80,7 @@ class CallListener:
         self.listening = False
         self._patience, self._tone, self._known = self.FIRST_WORD_S, self.TONE_S, 0.0
         #: Set from outside when the words so far sound complete.
-        self.complete = False
+        self.complete = self.known = False
         self._began = 0.0
         self._before = bytearray()
         self._heard = bytearray()
@@ -142,7 +144,7 @@ class CallListener:
             self._silent = 0.0 if voice else self._silent + FRAME_S
         elif voice:
             self._said += FRAME_S
-            self._silent, self.complete = 0.0, False
+            self._silent, self.complete, self.known = 0.0, False, False
             if self._first is None:
                 self._began = self._elapsed
                 straight = self._straight_on and self._elapsed <= self._tone + 0.25
@@ -151,7 +153,7 @@ class CallListener:
         else:
             self._silent += FRAME_S
         if self.spoke:
-            pause = self.SHORT_PAUSE_S if self.complete else self.PAUSE_S
+            pause = self.PAUSE_S if not self.complete else self.KNOWN_PAUSE_S if self.known else self.SHORT_PAUSE_S
             if self._silent >= pause or self._elapsed - self._began >= self.MOST_S:
                 return self._finish("asked")
             return None

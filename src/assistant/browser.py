@@ -317,14 +317,16 @@ class Browser:
     async def _settle(self) -> str:
         """Loaded, and no longer filling itself in: many pages do that afterwards."""
         before = None
-        for turn in range(60):
-            if turn >= 24 and before and before[2]:
+        for turn in range(120):
+            if turn >= 20 and before and before[2]:
                 break                       # restless, but there is something to read
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25)
             with contextlib.suppress(Refused):
                 self._world = None
                 now = await self._run("[document.readyState, eyes.look().items.length, Math.ceil(document.body.innerText.trim().length / 64)]")
-                if now[0] == "complete" and now[2] and now == before:
+                # Busy pages never stand quite still: nearly the same is settled.
+                if before and now[0] == "complete" and now[2] and all(
+                        abs(a - b) <= max(a, b) * 0.05 for a, b in zip(now[1:], before[1:], strict=True)):
                     break
                 before = now
         return await self.look()
