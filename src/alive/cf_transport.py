@@ -224,12 +224,6 @@ class CFWhatsAppTransport:
                   cost_kes_cents_est=0, at=iso_z(now))
         return response
 
-    async def show_typing(self, message_id: str) -> None:
-        """Mark their message read and show "typing" until the answer comes (25 s at most)."""
-        if not await self.store.platform_blocked():
-            await self._send({"messaging_product": "whatsapp", "status": "read", "message_id": message_id,
-                              "typing_indicator": {"type": "text"}})
-
     async def send_utility_template(self, to_e164: str, template: str,
                                     params: list[str], *,
                                     now: datetime | None = None,

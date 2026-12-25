@@ -621,11 +621,6 @@ async def _handle_cf_message(message: dict, deps: CFDeps, now: datetime) -> dict
     await _finish_committed(message_id, deps, now)
     if not acceptance.created:
         return {"outcome": "duplicate"}
-    if result.get("typing"):
-        try:
-            await deps.transport.show_typing(message_id)
-        except Exception as exc:        # only a courtesy
-            _log(deps, "typing_failed", level="warn", error=type(exc).__name__, at=iso_z(now))
     if (acceptance.created and commit.envelope is not None
             and not acceptance.envelope_created):
         _log(deps, "envelope_suppressed_by_cap", level="warn", wamid=message_id,
