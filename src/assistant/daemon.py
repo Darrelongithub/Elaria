@@ -4135,6 +4135,8 @@ class Daemon:
             self._talk_tone = 0.0
             self._call_dial()
             await self._emit_capture_state("open", reason="in conversation")
+        if caller.still(frame):
+            return
         look = asyncio.ensure_future(asyncio.to_thread(caller.feed, frame))
         waited = caller.waited
         try:

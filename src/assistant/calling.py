@@ -93,7 +93,44 @@ class CallListener:
         self._straight_on = False
         self._levels: deque[float] = deque(maxlen=round(10 / FRAME_S))
 
+    #: Cleaning can't make a sound louder, and her name must peak at CALL_PEAK
+    #: to be looked at: with nothing over this, there is no call to miss.
+    #: The room is 0.002 to 0.008 with people about (2026-12-25).
+    STILL = 0.010
+    #: Go on cleaning this long after a sound (longer than the 1.5 s a call is
+    #: judged by), and go back this far before one: the filter needs a moment
+    #: to know the room, and a name can start softly.
+    HOLD_S, RUN_UP_S = 1.6, 0.5
+    #: Seconds of stillness so far, and whether the filter is resting.
+    _stillness, _asleep = 0.0, False
+
+    def still(self, frame: bytes) -> bool:
+        """Take in a frame of a still room, or False if it needs `feed`.
+
+        Cleaning every frame all day cost a third of a core (2026-12-25).
+        """
+        self._stillness = 0.0 if self.listening or frame_rms(frame) >= self.STILL else self._stillness + FRAME_S
+        if self._stillness < self.HOLD_S:
+            return False
+        self._asleep = True
+        self._peaks.append(0.0)
+        self._wait(frame, False)
+        return True
+
+    def _run_up(self, size: int) -> None:
+        """Clean what came just before the sound, as if it had never rested."""
+        self._asleep = False
+        past = bytes(self._before[-bytes_for(self.RUN_UP_S):])
+        levels = [frame_rms(self.cleaner.feed(past[at:at + size])) for at in range(0, len(past), size)]
+        for heard in (self._voice, self._peaks):
+            for _ in range(min(len(heard), len(levels))):
+                heard.pop()
+        self._voice.extend(level >= self.VOICE_RMS for level in levels)
+        self._peaks.extend(levels)
+
     def _speaking(self, frame: bytes) -> bool:
+        if self._asleep:
+            self._run_up(len(frame))
         level = frame_rms(self.cleaner.feed(frame))
         if not self.listening:
             self._peaks.append(level)

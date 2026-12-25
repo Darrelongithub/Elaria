@@ -46,7 +46,7 @@ from typing import Protocol
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
-from .listener import LocalListener, listen_for, same_speech
+from .listener import LocalListener, is_swahili, listen_for, same_speech, same_swahili
 from .proc import child_kwargs
 
 # The ack strings are load-bearing for audibility, not style. This voice cannot
@@ -1040,6 +1040,11 @@ class SpeechService:
         if said and said != speech_words(text)[:len(said)]:
             same, _detail = same_speech(text, str(audio.get("transcription")))
             return (True, "transcript matches as spoken") if same else (False, why)
+        if is_swahili(text) and hasattr(self.listener, "hear_swahili"):
+            heard = self.listener.hear_swahili(audio["pcm"], int(audio.get("sample_rate") or 24000))
+            if heard is not None:
+                return (True, "heard locally, in Kiswahili") if same_swahili(text, heard) else (
+                    False, f"{why}; a local listener heard {heard[:80]!r}")
         heard = listen_for(self.listener, audio["pcm"],
                            int(audio.get("sample_rate") or 24000),
                            lambda said: same_speech(text, said)[0])

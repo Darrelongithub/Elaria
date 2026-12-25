@@ -123,6 +123,27 @@ def _letters(text: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
 
 
+#: Kiswahili verbs carry their subject and tense in front: ni-me-fungua.
+_SW_VERB = re.compile(r"(?:ni|u|a|tu|m|wa|i|ya|ki|vi)(?:na|ta|me|li|nge|ki)[a-z]{3,}|(?:si|ha|hai|hatu|hawa|hu)(?:ta|ja|ku)[a-z]{3,}")
+_SW_WORDS = frozenset("sawa ni na ya wa kwa za la cha si yako yangu tu pia sana vizuri poa mambo".split())
+
+
+def is_swahili(text: str) -> bool:
+    """Mostly Kiswahili, so English ears would mishear it."""
+    from .cleanup import SW_MARKERS
+
+    words = re.findall(r"[a-z]+", str(text or "").lower())
+    hits = sum(w in SW_MARKERS or w in _SW_WORDS or bool(_SW_VERB.fullmatch(w)) for w in words)
+    return len(words) >= 2 and hits >= 2 and hits / len(words) >= 0.4
+
+
+def same_swahili(source: str, heard: str) -> bool:
+    """The small model hears the sounds well (0.92 to 1.0 measured) and puts the
+    spaces anywhere, so the letters are compared. An answer instead of a reading
+    shares about half of them."""
+    return SequenceMatcher(None, _letters(source), _letters(heard), autojunk=False).ratio() >= 0.88
+
+
 def same_speech(source: str, heard: str) -> tuple[bool, str]:
     """Is `heard` a listener's account of someone reading `source` aloud?"""
     want, got = spoken_words(source), spoken_words(heard)
@@ -188,6 +209,17 @@ class LocalListener:
                     self._why = f"{type(exc).__name__}: {exc}"[:160]
         return self._model
 
+    #: Knows Kiswahili; loaded the first time she speaks it.
+    _polyglot: LocalListener | None = None
+
+    def hear_swahili(self, pcm: bytes, sample_rate: int) -> str | None:
+        if self._polyglot is None:
+            self._polyglot = LocalListener()
+            self._polyglot.model_name, self._polyglot.language = "base", "sw"
+        return self._polyglot.hear(pcm, sample_rate)
+
+    language = "en"
+
     def quick(self, pcm: bytes, sample_rate: int) -> str | None:
         """`hear` in under half the time, and wrong more often: see `listen_for`."""
         return self.hear(pcm, sample_rate, trim=True)
@@ -208,7 +240,7 @@ class LocalListener:
                 seconds = len(pcm) / 2 / sample_rate
                 self._look_only_at(model, seconds if trim else 30.0)
                 segments, _info = model.transcribe(
-                    io.BytesIO(buffer.getvalue()), language="en", beam_size=1,
+                    io.BytesIO(buffer.getvalue()), language=self.language, beam_size=1,
                     without_timestamps=True, condition_on_previous_text=False,
                     temperature=0.0, chunk_length=10 if len(pcm) < sample_rate * 18
                     else None,
