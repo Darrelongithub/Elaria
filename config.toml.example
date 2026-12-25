@@ -597,6 +597,13 @@ mouse = false
 whatsapp = false
 country_code = ""
 
+[mail]
+# Reads unread Gmail through a small read-only extension in your Chrome
+# (`assist mail connect`). Only the accounts named here are looked into. Bank,
+# login-code and private mail is held back by code, which can miss some.
+enabled = false
+read = []
+
 [helper]
 # Whole jobs ("research X and make me a page about it") done in the background by
 # her own loop. A job gets web reading (needs reach.enabled), its own folder under

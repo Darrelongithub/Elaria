@@ -2790,6 +2790,8 @@ def build_parser() -> argparse.ArgumentParser:
     relay_archive.add_argument("--confirm", action="store_true", required=True,
                                help="confirm the move into durable archive")
     sub.add_parser("chrome", help="connect Elaria to your normal Chrome (once)")
+    mail = sub.add_parser("mail", help="let Elaria read your unread Gmail")
+    mail.add_argument("do", choices=["connect", "accounts"])
     sub.add_parser("browser", help="open Elaria's own browser yourself, to sign it in to something such as YouTube")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
@@ -3293,6 +3295,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if args.command == "mail":
+            if args.do == "connect":
+                from .mailbox import connect_by_hand as connect_mail
+
+                return connect_mail(config.socket_path.parent / "mail.sock")
+            print(json.dumps(call(config.socket_path, "mail", {}, timeout=90), indent=2))
+            return 0
         if args.command == "chrome":
             from .chrome_link import connect_by_hand
 

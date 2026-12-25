@@ -40,7 +40,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, coach, helper, sight, tooluse, workings
+from . import __version__, agent, borrowed, browser, chrome_link, coach, helper, mailbox, sight, tooluse, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -606,6 +606,10 @@ class Daemon:
                      chrome_link.SignedInBrowser(config.socket_path.parent / "chrome.sock")
                      if config.section("helper").get("your_chrome") is True else
                      browser.Browser(config.data_dir / "browser")))
+        self.mailbox = None
+        if config.section("mail").get("enabled") is True:
+            self.mailbox = mailbox.Mailbox(config.socket_path.parent / "mail.sock", config.section("mail").get("read") or [],
+                                           personal=self.knows.personal)
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
         self.helper.about = lambda: self.knows._file("about.md")
@@ -1343,6 +1347,7 @@ class Daemon:
             "status": self._status,
             "cost": self._cost,
             "tasks": self._tasks,
+            "mail": self._mail,
             "ack": self._ack,
             "halt": self._halt,
             "resume": self._resume,
@@ -3609,6 +3614,15 @@ class Daemon:
         await self.broadcast({"event": "reminder.due", "id": reminder["id"]})
         if not self.presence.status().enabled:
             await self._maybe_speak_reply(text, {"speak": True})
+
+    async def _mail(self, params: dict) -> dict:
+        """Which accounts she can see, and how much is waiting. Never what it says."""
+        if self.mailbox is None:
+            return {"on": False}
+        accounts = await self.mailbox.accounts()
+        letters, held, missing = await self.mailbox.unread()
+        return {"on": True, "profiles": self.mailbox.profiles, "accounts": accounts, "read": list(self.mailbox.wanted),
+                "unread": len(letters), "held_back": held, "not_reached": missing}
 
     async def _tasks(self, params: dict) -> dict:
         limit = max(1, min(1000, int(params.get("limit") or 200)))
@@ -7833,6 +7847,11 @@ class Daemon:
                 await self.helper.browser.listen()
             except OSError as exc:
                 log_event("helper.chrome", level="error", verdict="not listening", detail=type(exc).__name__)
+        if self.mailbox is not None:
+            try:
+                await self.mailbox.listen()
+            except OSError as exc:
+                log_event("mail.link", level="error", verdict="not listening", detail=type(exc).__name__)
         if self.helper.ready():
             for job in self.helper.left_over():
                 self._track_task(asyncio.create_task(self._finish_job(job)))

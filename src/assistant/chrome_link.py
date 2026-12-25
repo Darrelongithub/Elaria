@@ -121,17 +121,18 @@ class SignedInBrowser(Browser):
         self.line.unlink(missing_ok=True)
 
 
-def install(line: Path, *, home: Path | None = None, folder: Path | None = None) -> Path:
+def install(line: Path, *, home: Path | None = None, folder: Path | None = None,
+            name: str = NAME, extension: str = EXTENSION_ID) -> Path:
     """Tell Chrome which program Elaria's extension, and no other, may talk to."""
     folder = folder or (home or Path.home()) / ".config/google-chrome/NativeMessagingHosts"
     folder.mkdir(parents=True, exist_ok=True)
-    runner = folder / f"{NAME}.sh"
+    runner = folder / f"{name}.sh"
     quoted = str(line).replace("'", "'\\''")
     runner.write_text(f"#!/bin/sh\nexec '{sys.executable}' -m assistant.chrome_link '{quoted}'\n")
     runner.chmod(0o700)
-    (folder / f"{NAME}.json").write_text(json.dumps({
-        "name": NAME, "description": "Elaria on this laptop", "path": str(runner), "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{EXTENSION_ID}/"]}, indent=2))
+    (folder / f"{name}.json").write_text(json.dumps({
+        "name": name, "description": "Elaria on this laptop", "path": str(runner), "type": "stdio",
+        "allowed_origins": [f"chrome-extension://{extension}/"]}, indent=2))
     return folder
 
 

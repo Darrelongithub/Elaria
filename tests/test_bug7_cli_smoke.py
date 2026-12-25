@@ -49,6 +49,8 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
     return [
         ["browser"],
         ["chrome"],
+        ["mail", "connect"],
+        ["mail", "accounts"],
         ["doctor", "--json"],
         ["relay", "arm", "--file", str(tmp_path / "missing-relay.json"), "--confirm"],
         ["relay", "status"],
@@ -214,7 +216,7 @@ def test_every_cli_subcommand_entry_point_is_alive(tmp_path, capsys,
     monkeypatch.setattr("assistant.cli._record_pcm", lambda config, seconds: b"\0" * 192000)
 
     # Never a real window, nor the owner's real Chrome.
-    monkeypatch.setattr("assistant.chrome_link.install", lambda line: None)
+    monkeypatch.setattr("assistant.chrome_link.install", lambda line, **k: None)
     monkeypatch.setattr("assistant.browser.Browser.program", staticmethod(lambda: None))
 
     table = _smoke_table(tmp_path)

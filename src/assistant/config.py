@@ -835,6 +835,11 @@ DEFAULTS: dict = {
         "open_models": False,
         "brains": [],
     },
+    # Reading unread Gmail through the owner's Chrome (mailbox.py). Off by default.
+    "mail": {
+        "enabled": False,
+        "read": [],
+    },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
         "enabled": False,
