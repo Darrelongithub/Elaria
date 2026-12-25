@@ -394,7 +394,7 @@ _CLAIM_DID = re.compile(
     rf"\bi(?:'ve|’ve|\s+have)?\s+(?:already\s+|just\s+|now\s+|also\s+|gone\s+ahead\s+and\s+)*"
     rf"(?:{_DID})\b", _I)
 _CLAIM_DID_SW = re.compile(
-    r"\b(?:ni(?:me|li|sha|mesha)|tume)(?:i|ki|vi|u|ya|zi|m|ku)?(?:fungua|funga|weka|tuma|washa|zima|futa|cheza|"
+    r"\b(?:ni(?:me|li|sha|mesha)|tume)(?:i|ki|vi|li|u|ya|zi|m|ku|wa)?(?:fungua|funga|wekea|weka|tumia\s+(?=(?:e-?mail|barua|ujumbe|meseji|message|text|file|faili|picha|hiyo|hii))|tuma|pangia|andikia|tafutia|washa|zima|futa|cheza|"
     r"hifadhi|lipa|nunua|pigia|ongeza|punguza|badilisha)\b", _I)
 _CLAIM_STATE = re.compile(
     r"\b(?:your|the|an?|that|it|this)(?:'s|’s)?\s+(?:[\w:'’.-]+\s+){0,5}?"

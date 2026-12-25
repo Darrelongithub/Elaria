@@ -493,6 +493,12 @@ class CFStore:
                 ("message_id", "name", "envelope_b64", "kind", "seq",
                  "accepted_at", "pushed_at", "push_error")}
 
+    async def inbox_mark(self) -> str:
+        """Changes whenever something new is ready for the laptop to collect.
+        One row, since it is read all day and the free plan counts rows."""
+        row = await self.query_one("SELECT value FROM kv WHERE key='inbox_mark'")
+        return str(_field(row, "value")) if row else "0"
+
     async def unpushed_envelopes(self, limit: int = 100) -> list[dict]:
         rows = await self.query(
             "SELECT message_id, name, envelope_b64 FROM inbox_envelopes "
@@ -506,7 +512,10 @@ class CFStore:
         result = await self._run(
             "UPDATE inbox_envelopes SET pushed_at=? WHERE message_id=? AND name=? "
             "AND pushed_at IS NULL", iso_z(now), message_id, name)
-        return _changes(result) == 1
+        if _changes(result) != 1:
+            return False
+        await self.kv_set("inbox_mark", name)
+        return True
 
     async def mark_envelope_conflict(self, message_id: str, error: str) -> bool:
         result = await self._run(

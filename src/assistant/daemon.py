@@ -3653,7 +3653,7 @@ class Daemon:
                     if failed in (1, 20):
                         log_event("phone.line", level="warn", verdict="unreachable", detail=type(exc).__name__)
             # Quicker while they are texting back and forth.
-            pace = min(2.0, every) if not failed and time.monotonic() - talked < 180 else every
+            pace = 0.3 if line.waits and not failed else min(2.0, every) if not failed and time.monotonic() - talked < 180 else every
             await asyncio.sleep(min(600.0, pace * 2 ** min(failed, 5)))
 
     _phone = None

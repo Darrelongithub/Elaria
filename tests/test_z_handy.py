@@ -95,3 +95,27 @@ async def test_the_whole_way_through(config, monkeypatch):
 def test_sentences_are_steps_when_every_one_is_understood(desk, said, kinds):  # noqa: F811
     steps = desk.parse(said)
     assert (steps and [s.kind for s in steps]) == kinds
+
+
+@pytest.mark.parametrize("said", ["Suckle the word blueprint", "circle the word blueprint", "sakal the word blueprint",
+                                  "Look at my screen right now and find me the word blueprint and circle it.", "find the word blueprint on my screen and circle it"])
+def test_circle_is_understood_however_it_was_heard(said):
+    from assistant.nus_pointer import parse_point_instruction
+
+    assert "blueprint" in parse_point_instruction(said).target_name and "circle" not in parse_point_instruction(said).target_name
+
+
+@pytest.mark.parametrize("said", ["cycle to the shops", "suckle the lamb", "find my cv", "sickle cell and the word is out"])
+def test_not_everything_like_circle_is(said):
+    from assistant.nus_pointer import parse_point_instruction
+
+    assert parse_point_instruction(said) is None
+
+
+@pytest.mark.parametrize(("reply", "true"), [
+    ("Nimekutumia barua pepe.", False), ("Nimekuwekea alarm ya saa kumi.", False), ("Nimekuandikia ujumbe.", False), ("Sawa, nimefungua.", False),
+    ("Niko poa, nimefurahi kukusikia.", True), ("Nimeelewa.", True), ("Nimetumia muda mwingi kufikiria.", True)])
+def test_kiswahili_claims_are_checked_too(reply, true):
+    from assistant.honesty import honest_reply
+
+    assert (honest_reply(reply, "nisaidie")["text"] == reply) is true

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -73,13 +74,32 @@ class PhoneLine:
             state_dir=state_dir, mac_key=held.get("ALIVE_MAC_KEY", ""),
             from_hash_salt=held.get("ALIVE_FROM_HASH_SALT", ""), owner_e164=held.get("ALIVE_OWNER_E164", ""))
         self.state_dir = state_dir
+        #: What the service last said its inbox looked like; None when it can't say.
+        self._mark: str | None = ""
+        self._listed = 0.0
+
+    @property
+    def waits(self) -> bool:
+        """The service holds the question open, so there is no need to pause between them."""
+        return bool(self._mark)
+
+    def _anything_new(self, state) -> bool:
+        mark = self._mark
+        if mark is not None and hasattr(self.backend, "wait"):
+            mark = self.backend.wait(mark)
+            # Look for itself now and then, in case something slipped by.
+            if mark is not None and mark == self._mark and time.monotonic() - self._listed < 120:
+                return False
+        new = any(not state.already_seen(name) for name in self.backend.list("inbox"))
+        if not new:
+            self._mark, self._listed = mark, time.monotonic()
+        return new      # the mark is kept only once everything has been collected
 
     def tick(self) -> list[dict]:
         """Collect once and act. Returns what to tell the owner at the laptop."""
         state = AliveSyncState(self.state_dir)      # its database belongs to this thread
         try:
-            # Reading first keeps an idle round to one request.
-            if not any(not state.already_seen(name) for name in self.backend.list("inbox")):
+            if not self._anything_new(state):
                 return []
             got = ingest(self.backend, self.queue, self.config, state, owner_texts=self.owner_texts)
             told = [self._answer(item) for item in got.queued]
@@ -118,7 +138,9 @@ class PhoneLine:
     def _write_to(self, to: str, mid: str, text: str, ids=(), key: str = "") -> bool:
         for left in (1, 0):
             try:
-                if not to:              # the one number an older service lets her write to
+                if not to:
+                    raise ValueError("no way to write to them")
+                if to == "line":        # the number the line belongs to
                     self.backend.say(text, key=key or mid)
                     return True
                 return self.backend.answer(text, to=to, mid=mid, key=key or mid, ids=ids)

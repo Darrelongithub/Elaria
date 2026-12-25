@@ -487,7 +487,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             result.guests.append({
                 "id": message_id, "who": str(envelope.get("from_hash") or ""), "name": str(envelope.get("name") or ""),
                 "said": str((envelope.get("said") or envelope.get("body")) if kind != "unsupported" else ""),
-                "to": str(envelope.get("reply_to") or ""), "sent_at": envelope.get("sent_at"),
+                "to": str(envelope.get("reply_to") or ("line" if kind == "instruction" else "")), "sent_at": envelope.get("sent_at"),
                 # What an older service sends says nothing; it answered by itself.
                 "waiting": kind == "instruction" or envelope.get("waiting") is True})
         if kind == "instruction" and not owner_texts:

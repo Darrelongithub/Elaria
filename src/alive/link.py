@@ -46,6 +46,17 @@ class LinkBackend:
     def list(self, prefix: str) -> list[str]:
         return sorted(self._ask("list", prefix=prefix)["names"])
 
+    def wait(self, mark: str) -> str | None:
+        """Returns as soon as there is something new, or after a few seconds; None if the service can't."""
+        try:
+            return str(self._ask("wait", mark=mark)["mark"])
+        except SyncRemoteUnreachable:
+            raise
+        except SyncError as exc:
+            if str(exc).endswith(": 400"):      # an older service
+                return None
+            raise
+
     def get(self, prefix: str, name: str) -> bytes:
         return base64.b64decode(self._ask("get", prefix=prefix, name=name)["data"])
 

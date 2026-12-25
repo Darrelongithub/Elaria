@@ -2,12 +2,13 @@
 
 The laptop collects the owner's messages, tidies up after itself and answers.
 Every request is signed with a key only the two of them hold, is good for two
-minutes, and can do six things. It can message the owner, and people who wrote to
+minutes, and can do seven things. It can message the owner, and people who wrote to
 the number themselves in the last 24 hours; nobody else.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -23,6 +24,8 @@ FRESH_S = 120
 #: How recently the laptop must have called for the line to say it is on.
 AWAKE_S = 60
 SEEN = "laptop_seen"
+#: How long to hold the laptop's question open for a message, and between looks.
+HOLD_S, LOOK_S = 6.0, 0.6
 _READS = frozenset({"inbox", "reminder_log", "heartbeat", "receipts", "commitments"})
 _WRITES = frozenset({"receipts", "commitments"})
 _DROPS = frozenset({"inbox", "reminder_log", "receipts", "commitments"})
@@ -59,6 +62,13 @@ async def handle(method: str, headers: dict, body: bytes, *, deps, now: datetime
         if do == "list" and prefix in _READS:
             await deps.store.kv_set(SEEN, str(now.timestamp()))
             made = {"names": await deps.backend.list(prefix)}
+        elif do == "wait":
+            await deps.store.kv_set(SEEN, str(now.timestamp()))
+            mark, looks = await deps.store.inbox_mark(), int(HOLD_S / LOOK_S)
+            while mark == str(ask.get("mark") or "") and looks > 0:
+                await asyncio.sleep(LOOK_S)
+                mark, looks = await deps.store.inbox_mark(), looks - 1
+            made = {"mark": mark}
         elif do == "get" and prefix in _READS:
             made = {"data": base64.b64encode(await deps.backend.get(prefix, name)).decode()}
         elif do == "put" and prefix in _WRITES:

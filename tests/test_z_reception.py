@@ -244,3 +244,73 @@ async def test_he_hears_and_answers_by_voice(config, tmp_path):
     assert (await d._ask({"text": "tell Brian I'm free at 6", "speak": False}))["reply"] == "Told Brian on WhatsApp: I'm free at 6"
     assert sent == [("a", "I'm free at 6")]
     d.store.close()
+
+
+def test_an_answer_never_goes_to_the_wrong_person(front):
+    """An older service gives no way to write to a guest; the line's own number must not get it."""
+    who = "f" * 64
+    front.line.reception.hear(who, ["is he free"], "Brian", answered=True, to=("", "wamid.old"))
+    before = list(front.env.http.texts)
+    assert "didn't reach" in front.line.tell(who, "yes, come at 6")
+    assert front.env.http.texts == before and front.line.reception.waiting()
+
+
+def test_two_people_at_once_each_get_their_own(front):
+    front.line.reception.think = lambda p: json.dumps({"reply": "Hey Ann, lemme ask him." if "kesho" in p else "Hey Brian, lemme ask him.", "ask": "wants x"})
+    write(front, "is he free", "wamid.t1")
+    write(front, "yuko kesho", "wamid.t2", sender=OTHER)
+    front.line.tick()
+    assert sorted(front.env.http.texts) == ["Hey Ann, lemme ask him.", "Hey Brian, lemme ask him."]
+
+
+def test_one_persons_crash_does_not_cost_the_next_their_answer(front):
+    good = front.line.reception.hear
+
+    def hear(who, texts, *a, **k):
+        if "boom" in texts[0]:
+            raise RuntimeError
+        return good(who, texts, *a, **k)
+    front.line.reception.hear = hear
+    write(front, "boom", "wamid.u1")
+    write(front, "is he free", "wamid.u2", sender=OTHER)
+    front.line.tick()
+    assert front.env.http.texts == [SAFE]
+
+
+def test_a_flood_from_one_person_stops_costing_replies(line):  # noqa: F811
+    for i in range(45):
+        write(line, f"hey {i}", f"wamid.f{i}")
+    assert len(line.env.http.texts) == 41
+
+
+def test_the_laptop_hears_of_a_message_at_once(front, monkeypatch):
+    from alive import cf_link
+
+    monkeypatch.setattr(cf_link, "HOLD_S", 0.2)
+    monkeypatch.setattr(cf_link, "LOOK_S", 0.05)
+    phone, asked = front.line, []
+    phone.tick()
+    assert phone.waits
+    real = phone.backend.list
+    phone.backend.list = lambda prefix: asked.append(prefix) or real(prefix)
+    assert phone.tick() == [] and not asked            # nothing new: one held question, no listing
+    write(front, "is he free", "wamid.w1")
+    assert phone.tick() == [{"kind": "guest"}] and front.env.http.texts == [SAFE]
+    phone.tick()
+    assert phone.tick() == [] and front.env.http.texts == [SAFE]
+
+
+def test_an_older_service_is_still_asked_the_old_way(front):
+    phone = front.line
+    phone._mark = ""
+    phone.backend.wait = lambda mark: None
+    write(front, "is he free", "wamid.w2")
+    assert phone.tick() == [{"kind": "guest"}] and phone.tick() == [] and not phone.waits
+
+
+def test_an_older_services_refusal_is_read_as_cannot(front, monkeypatch):
+    from alive.sync import SyncError
+
+    ask = front.line.backend._ask
+    monkeypatch.setattr(front.line.backend, "_ask", lambda do, **k: (_ for _ in ()).throw(SyncError("the line refused wait: 400")) if do == "wait" else ask(do, **k))
+    assert front.line.backend.wait("") is None
