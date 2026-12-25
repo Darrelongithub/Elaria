@@ -581,6 +581,9 @@ class SpeechService:
         # can drain them (cutoff < 100 ms contract).
         self._popen_factory = popen_factory or subprocess.Popen
         self._active_players: set = set()
+        #: How many times she was cut off, and the players of whole files now running.
+        self._cuts = 0
+        self._file_players: set = set()
         settings = config.section("tts") if config else {}
         cache_setting = settings.get("cache_dir")
         self.cache_dir = (Path(cache_setting).expanduser() if cache_setting
@@ -1336,6 +1339,7 @@ class SpeechService:
                     "returncode": None, "error": self.last_voice_error}
         attempts: list[str] = []
         last: dict = {}
+        cuts = self._cuts
         for command in candidates:
             argv = [*command, str(path)]
             # VB-10: the player is spawned with PR_SET_PDEATHSIG in its own
@@ -1345,7 +1349,7 @@ class SpeechService:
             protect = self._player_runner is subprocess.run
             spawn_mark = time.monotonic()
             try:
-                result = self._player_runner(
+                result = (self._play_file if protect else self._player_runner)(
                     argv, capture_output=True,
                     timeout=self._playback_timeout_s(path),
                     **(child_kwargs() if protect else {}))
@@ -1356,6 +1360,9 @@ class SpeechService:
                         "returncode": None, "error": err}
                 continue
             returncode = getattr(result, "returncode", 0)
+            if self._cuts != cuts:
+                return {"played": False, "player": command[0], "argv": argv,
+                        "returncode": returncode, "error": "speech interrupted"}
             if returncode == 0:
                 if session_id is not None:
                     since = ("" if synth_mark is None else
@@ -1377,6 +1384,19 @@ class SpeechService:
         self.last_voice_error = "; ".join(attempts)[:400]
         return {**last, "played": False,
                 "error": self.last_voice_error or "playback failed"}
+
+    def _play_file(self, argv, *, capture_output: bool, timeout: float, **how):
+        """`subprocess.run`, but `interrupt_speech` can reach the player."""
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **how) as process:
+            self._file_players.add(process)
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except BaseException:
+                process.kill()
+                raise
+            finally:
+                self._file_players.discard(process)
+        return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
     def play_audio(self, path: Path) -> bool:
         return bool(self._play_with_detail(path).get("played"))
@@ -1411,6 +1431,10 @@ class SpeechService:
         latency scene card measures it on hardware. The turn-state reset
         (duplex gate, task bookkeeping) is the daemon caller's job."""
         results = []
+        self._cuts += 1             # what is still being made is not to be played
+        for process in list(self._file_players):
+            process.terminate()
+            results.append({"cutoff_ms": 0.0})
         for player in list(self._active_players):
             self._active_players.discard(player)   # an interrupted queue is dead
             try:
@@ -1430,6 +1454,7 @@ class SpeechService:
     def speak(self, text: str, *, play: bool = True,
               session_id: str | None = None) -> SpeechResult:
         route, why = self.voice_route()
+        cuts = self._cuts
         if route == "silent":
             # Muted on purpose and reported as such - an intentional silence the
             # caller can show, not an error to chase and not a local voice sneaking
@@ -1468,11 +1493,11 @@ class SpeechService:
         if result.synth_mark is None:
             result.synth_mark = time.monotonic()
         if player is not None:
-            self._active_players.discard(player)
             if player.first_slice_mark is not None:
                 detail = player.close(
                     timeout_s=(self._playback_timeout_s(Path(result.audio_path))
                                if result.audio_path else 30.0))
+                self._active_players.discard(player)    # it could be cut off until now
                 result.streamed = True
                 result.first_slice_mark = player.first_slice_mark
                 if detail.get("played"):
@@ -1492,6 +1517,10 @@ class SpeechService:
                 result.error = detail.get("error") or None
             else:
                 player.close(timeout_s=1.0)   # nothing arrived (cache hit)
+                self._active_players.discard(player)
+        if self._cuts != cuts:
+            result.error = "speech interrupted"
+            return result
         if play and result.audio_path:
             route_after, why_after = self.voice_route()
             if route_after == "silent":

@@ -1429,6 +1429,7 @@ class Daemon:
             "hotword.stop": self._hotword_stop,
             "hotword.purge": self._hotword_purge,
             "talk": self._talk_switch,
+            "lock": self._lock_switch,
             "privacy.status": self._privacy_status,
             "privacy.set": self._privacy_set,
             "privacy.toggle": self._privacy_toggle,
@@ -2554,6 +2555,7 @@ class Daemon:
             # record is the journal (session.silent_close persona events).
             "last_session_line": self._last_session_line,
             "reply_substitutions": self._reply_substitution_records(limit=5),
+            "voice_lock": self._lock_on,
             "hotword": {"armed": self.wake_guard.armed,
                         "state": self.wake_guard.state,
                         "watchdog": self.wake_guard.watchdog.state},
@@ -4230,6 +4232,7 @@ class Daemon:
 
     def _call_ahead(self, caller) -> None:
         """Start on the words while they talk, if the voice lock already opens."""
+        self._judge_ahead(caller)
         if self._call_early is not None:
             self._call_early.add(caller.fresh())
             caller.complete = self._call_early.finished()
@@ -4274,7 +4277,65 @@ class Daemon:
                 "level", "level?", "mute", "media", "inbox", "shut", "close", "app", "screenshot", "reminders", "scheduled") for s in steps))
         return self._known_words[1]
 
+    #: The owner's F2. On again whenever she starts.
+    _lock_on = True
+    #: The voice being judged in the pause that may end the request, and by what.
+    _judged: tuple[bytes, asyncio.Task] | None = None
+
+    def _judge_ahead(self, caller) -> None:
+        """The last check takes a quarter of a second: do it before they are waiting."""
+        if not self._lock_on or (self._judged is not None and not self._judged[1].done()):
+            return
+        voice = caller.whole_voice()
+        if voice and (self._judged is None or self._judged[0] != voice):
+            self._judged = voice, self._track_task(asyncio.create_task(self._voice_passes(voice)))
+
+    async def _whole_passes(self, voice: bytes) -> bool:
+        judged, self._judged = self._judged, None
+        if judged is not None and judged[0] == voice:
+            return await judged[1]
+        return await self._voice_passes(voice)
+
+    async def _lock_switch(self, params: dict) -> dict:
+        """F2. While she listens, thinks or talks it means nobody called her;
+        otherwise it turns the voice lock on or off."""
+        self._require_ipc_owner()
+        action = str(params.get("action") or "press")
+        if action not in ("press", "on", "off", "status"):
+            raise ValueError("lock needs press, on, off or status")
+        if action == "status":
+            return {"locked": self._lock_on, "dismissed": False}
+        if action == "press" and await self._dismiss():
+            return {"locked": self._lock_on, "dismissed": True}
+        self._lock_on = not self._lock_on if action == "press" else action == "on"
+        self._wake_log("wake.lock", on=self._lock_on)
+        self._track_task(asyncio.create_task(self._wake_chime(yes=self._lock_on)))
+        from .initiative import notify_lock
+
+        self._track_task(asyncio.create_task(asyncio.to_thread(notify_lock, self._lock_on)))
+        return {"locked": self._lock_on, "dismissed": False}
+
+    async def _dismiss(self) -> bool:
+        """It was a mistake: stop listening, thinking and talking. False if she wasn't."""
+        caller, answering = self._caller, self._call_task
+        listening = self._talk is not None or (caller is not None and caller.listening)
+        thinking = answering is not None and not answering.done()
+        if not (listening or thinking or self.is_speaking()):
+            return False
+        self._talk_drop = caller is not None and caller.listening
+        self._talk_offs += 1
+        self._talk = None
+        if thinking:
+            answering.cancel()
+        await asyncio.to_thread(self.speech.interrupt_speech)
+        self._set_speaking(False)
+        self._wake_log("wake.dismissed")
+        self._track_task(asyncio.create_task(self._wake_chime(yes=False)))
+        return True
+
     async def _voice_passes(self, voice: bytes) -> bool:
+        if not self._lock_on:
+            return True
         # Calling her by name earns some doubt. Joining in on an open conversation
         # doesn't: whoever sits beside the owner is just as near the microphone.
         gate = self.wake_guard.gate
@@ -4343,7 +4404,7 @@ class Daemon:
         self._words_lost = False
         try:
             started = time.monotonic()
-            if not await self._voice_passes(voice):
+            if not await self._whole_passes(voice):
                 self._wake_log("wake.other_voice", session_id=session_id)
                 if self._talk is None:      # in conversation, others may talk too
                     await self._wake_chime(yes=False)

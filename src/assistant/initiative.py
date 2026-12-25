@@ -578,6 +578,22 @@ REMINDER_TITLE = "Reminder"
 REMINDER_BODY = "One is due now. Ask Elaria: what was my reminder?"
 
 
+#: On or off, and what off means. Fixed strings, like every note on the screen.
+LOCK_NOTES = {True: ("Voice lock on", "Elaria answers only you."),
+              False: ("Voice lock off", "Anyone near this laptop can ask Elaria anything, "
+                                        "your mail included. F2 turns it back on.")}
+
+
+def notify_lock(on: bool, run=subprocess.run) -> None:
+    """Say which way the voice lock went; the newest note replaces the last."""
+    try:
+        run(["notify-send", "-a", "Elaria", "-t", "4000", "-h",
+             "string:x-canonical-private-synchronous:elaria-lock", *LOCK_NOTES[bool(on)]],
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return                          # the tone already said it
+
+
 def notify_reminder(run=subprocess.run) -> str:
     """Show that a reminder is due. '' when shown, else why not.
 

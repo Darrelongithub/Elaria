@@ -177,6 +177,13 @@ class CallListener:
         short = self._said < self.ENOUGH_S
         return (bytes(self._before[-bytes_for(1.2):]) if short else b"") + heard
 
+    def whole_voice(self) -> bytes:
+        """What will be judged if they are done now, or b"" while they talk."""
+        # `_so_far` keeps 0.3 s after the last sound: from then on it stands still.
+        if not self.listening or not self.spoke or self._silent < 0.33:
+            return b""
+        return self._to_judge(self._so_far())
+
     def early_voice(self) -> bytes:
         """Enough of the request to judge the voice while they talk, or b""."""
         if not self.listening or self._said < self.WORD_S or (

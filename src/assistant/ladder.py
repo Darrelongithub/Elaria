@@ -68,6 +68,7 @@ class BindEntry:
     had_mods: bool             # raw mods/modmask present
     key: str                   # the bind's key, lowercased ("f2")
     ignore_mods: bool | None = None
+    lock: bool = False         # described as the voice lock switch
 
 
 # The compositor-resolved modifier mask as `hyprctl -j binds` reports it in
@@ -457,7 +458,8 @@ class Ladder:
                 had_mods=had_mods,
                 key=key_expanded,
                 ignore_mods=(bool(raw_ignore)
-                             if isinstance(raw_ignore, bool) else None)))
+                             if isinstance(raw_ignore, bool) else None),
+                lock="voice lock" in str(entry.get("description") or "").lower()))
         why = f"{len(entries)} bind entries"
         if masks_used:
             why += "; chords from compositor modmask"
@@ -481,7 +483,8 @@ class Ladder:
         merely FAILED to resolve its $variables is never bare (`had_mods`).
         """
         bare = [e for e in entries if e.key == "f2" and not e.had_mods]
-        press = any(not e.release for e in bare)
+        # `assist lock press` is the owner's own switch and holds no microphone.
+        press = any(not e.release and not e.lock for e in bare)
         release = any(e.release for e in bare)
         return press, release
 

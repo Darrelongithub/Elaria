@@ -237,6 +237,10 @@ voice lock judges the request. After an answer she keeps listening for 12 second
 needed; "that's all" or a quiet spell ends it with a falling tone. `assist conversation` (bind it to
 a key) switches a conversation on or off by hand; it ends by itself after two quiet minutes.
 
+**F2** (`assist lock press`) turns the voice lock off and on; it is on again whenever she starts.
+With it off, anyone near the laptop can ask her anything. While she is listening, thinking or
+talking, F2 means "nobody called you" instead: she stops at once and the lock stays as it was.
+
 `assist hotword enroll` learns your voice from five sentences (audio stays in memory; only a
 voiceprint is kept), then `assist hotword start`, or `[hotword] autostart = true`. Say her name
 and the request in one breath. Everything up to "that was you, calling her" is decided on the

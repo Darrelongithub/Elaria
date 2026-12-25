@@ -446,6 +446,9 @@ class _SdkTransport:
         never passes a playback sink while the fidelity gate is pending.
         """
         config = self._voice_config(voice_name)
+        # Speech is about 0.08 s a letter. One render of 49 letters came back 44 s
+        # long with a perfect transcript (2026-12-25): she would have hung there.
+        longest_s = 6.0 + 0.2 * len(text)
 
         async def render(line=None) -> dict:
             pcm = bytearray()
@@ -509,6 +512,8 @@ class _SdkTransport:
                             match = re.search(r"rate=(\d+)", mime)
                             if match:
                                 rate = int(match.group(1))
+                            if len(pcm) / 2 / rate > longest_s:
+                                raise LiveStalled(f"the render ran on past {longest_s:.0f}s of sound")
                     output = getattr(content, "output_transcription", None)
                     if output is not None:
                         fragment = getattr(output, "text", None)
