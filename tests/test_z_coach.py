@@ -52,7 +52,7 @@ async def test_an_ordinary_job_is_planned_and_checked_by_the_big_free_models(tmp
     big = Mind("1. Name three types.", "The date of Krakatoa is wrong: it was 1883.", "OK")
     mind = coach_with(tmp_path, big)
     worker = Worker(("write_file", {"name": "notes.md", "content": "Krakatoa, 1983"}), "Done.",
-                    ("write_file", {"name": "notes.md", "content": "Krakatoa, 1883"}), "Your notes are ready.")
+                    ("write_file", {"name": "notes.md", "content": "Krakatoa, 1883"}), "Good catch on both, 1883 it is. Your notes are ready.")
     job = work(tmp_path, coach=mind)
     assert await agent.work(worker, "p", job.asked, job) == "Your notes are ready."
     assert "Name three types" in worker.seen[0][-1]["content"]

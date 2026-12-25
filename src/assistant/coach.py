@@ -57,7 +57,7 @@ What it says it did: {said}
 
 {work}
 
-Is anything asked for missing, wrong, invented or broken? Work out figures yourself where you can. Ignore taste and small polish. If a file was cut short here, don't call that a fault. If all is well, answer only OK. Otherwise list at most three faults, one a line, each with what is wrong and how to fix it."""
+Is anything asked for missing, wrong, invented or broken? Work out figures yourself where you can. Report only what would mislead them or leave them without something they asked for; never names, headings, layout or wording. If a file was cut short here, don't call that a fault. If all is well, answer only OK. Otherwise list at most three faults, one a line, each with what is wrong and how to fix it."""
 
 
 class _Counted:

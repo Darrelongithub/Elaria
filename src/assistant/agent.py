@@ -732,6 +732,7 @@ PLAN_WAIT_S = 15.0
 #: Asking for an email to be written, not talking about one.
 EMAIL = (r"(?:draft|write|send|compose)\s+(?:\w+\s+){0,5}?e-?mails?(?!\s+(?:address|app|client))|(?:^|(?:please|you|and|then|elaria|ok|okay)[\s,]+)e-?mail\s+"
          r"(?!(?:is|was|address|app|from|me|and|or|inbox|client|account|about|marketing)\b)\w+")
+_TO_CHECKER = re.compile(r"^\s*(?:(?:good (?:catch|point)|you(?:'|’)?re right|you are right|thanks|thank you|agreed|fair (?:point|enough)|noted)\b[^.!?\n]*(?:[.!?](?=\s)|\n)\s*)+", re.I)
 #: Quick things, where a plan only costs time.
 _NO_PLAN = re.compile(rf"\b(?:{EMAIL}|play|watch|listen|open)\b", re.I)
 _LOOK_IT_UP = re.compile(r"\b(?:research|find out|look up)\b", re.I)
@@ -905,10 +906,12 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
                 if job.faults:
                     messages.append({"role": "user", "content": "A careful colleague checked your work and says:\n" + "\n".join(job.faults)
                                      + "\nFix what they are right about; they can be wrong, so test before you change figures. Then give "
-                                     "your final message to the user, without mentioning the check."})
+                                     "your final message afresh, to the user, who knows nothing of this check."})
                     continue
             job.seal()
             said = str(message.get("content") or "")
+            if job.faults:              # an answer to the colleague is not for the user
+                said = _TO_CHECKER.sub("", said, count=1) or said
             if loose:               # said by code: a copy is easily taken for the real thing
                 said += f" Your real {' and '.join(loose)} doesn't have {'those' if job.settled else 'my'} changes; they're saved in the job's folder."
             if job.drafts:
