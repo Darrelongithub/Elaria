@@ -57,7 +57,8 @@ def test_a_reminder_from_the_phone_is_set_and_answered(line):
     assert line.env.http.texts[-1] == told[0]["text"]
     assert line.line.tick() == [] and len(line.d.store.reminders()) == 1
     write(line, "what reminders do i have", "wamid.b")
-    assert line.env.http.texts[-1] == "One moment."          # it has just called in
+    typing = line.env.http.calls[-1][3]                     # it has just called in
+    assert typing["typing_indicator"] == {"type": "text"} and typing["message_id"] == "wamid.b" and "text" not in typing
     line.line.tick()
     assert "stretch" in line.env.http.texts[-1].lower()
 

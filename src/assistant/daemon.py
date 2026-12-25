@@ -753,7 +753,9 @@ class Daemon:
         key = (state, reason)
         if getattr(self, "_capture_state_last", None) == key:
             return
-        self._capture_state_last = key
+        was_here, self._capture_state_last = self._orb_up(), key
+        if was_here and not self._orb_up():
+            self._left_at = time.monotonic()
         # The orb stays while she works on what was just asked.
         await self._show_orb("thinking" if (state, reason) == ("armed", "request heard") else state)
         event = {"event": "capture.state", "state": state}
@@ -764,6 +766,14 @@ class Daemon:
         except Exception as exc:
             print(f"[assistd] capture.state emit failed: "
                   f"{type(exc).__name__}: {exc}", flush=True)
+
+    #: When she last went from busy to gone.
+    _left_at = float("-inf")
+
+    def _orb_up(self) -> bool:
+        """Does she look busy: listening, thinking or talking?"""
+        last = getattr(self, "_capture_state_last", None)
+        return last is not None and (last == ("armed", "request heard") or last[0] in ("verifying", "open", "muted"))
 
     async def _show_orb(self, state: str, *, again: bool = True) -> None:
         surface = getattr(self, "_nus_surface", None)
@@ -3625,7 +3635,7 @@ class Daemon:
         except Exception as exc:
             log_event("phone.line", level="error", verdict="off", detail=type(exc).__name__)
             return
-        every, failed, talked = max(15.0, float(settings.get("every_s") or 30)), 0, -1e9
+        every, failed, talked = max(3.0, float(settings.get("every_s") or 5)), 0, -1e9
         while True:
             if not (self.mode_manager.status(refresh=False).is_offline
                     or is_halted(self.config.socket_path.parent) or self.showoff.status().get("active")):
@@ -3638,8 +3648,8 @@ class Daemon:
                     failed += 1
                     if failed in (1, 20):
                         log_event("phone.line", level="warn", verdict="unreachable", detail=type(exc).__name__)
-            # Mid-conversation, half a minute between answers is a long time.
-            pace = 5.0 if not failed and time.monotonic() - talked < 300 else every
+            # Quicker while they are texting back and forth.
+            pace = min(2.0, every) if not failed and time.monotonic() - talked < 180 else every
             await asyncio.sleep(min(600.0, pace * 2 ** min(failed, 5)))
 
     def _phone_chat_wait(self, loop, said: str) -> str:
@@ -4338,8 +4348,13 @@ class Daemon:
             raise ValueError("lock needs press, on, off or status")
         if action == "status":
             return {"locked": self._lock_on, "dismissed": False}
-        if action == "press" and await self._dismiss():
-            return {"locked": self._lock_on, "dismissed": True}
+        if action == "press":
+            # A press meant for her can land just after she finished, and a second
+            # one often follows: neither may touch the lock.
+            gone = time.monotonic() - self._left_at < self.JUST_LEFT_S
+            if await self._dismiss() or gone:
+                self._left_at = time.monotonic()
+                return {"locked": self._lock_on, "dismissed": True}
         self._lock_on = not self._lock_on if action == "press" else action == "on"
         self._wake_log("wake.lock", on=self._lock_on)
         self._track_task(asyncio.create_task(self._wake_chime(yes=self._lock_on)))
@@ -4351,14 +4366,19 @@ class Daemon:
     #: When the last spoken request was taken up, and how long a job it began
     #: still counts as part of the mistake.
     _called_at, JUST_NOW_S = float("-inf"), 30.0
+    #: For this long after she goes quiet, F2 is still about her.
+    JUST_LEFT_S = 2.5
 
     async def _dismiss(self) -> bool:
         """It was a mistake: stop listening, thinking and talking. False if she wasn't."""
         caller, answering = self._caller, self._call_task
         listening = self._talk is not None or (caller is not None and caller.listening)
         thinking = answering is not None and not answering.done()
-        if not (listening or thinking or self.is_speaking()):
+        pressed = self._dictation_task is not None          # Win+N
+        if not (listening or thinking or pressed or self.is_speaking() or self._orb_up()):
             return False
+        if pressed:
+            await self._cancel_dictation({}, cancel_source="cli")
         self._talk_drop = caller is not None and caller.listening
         self._talk_offs += 1
         self._talk = None
@@ -4370,6 +4390,9 @@ class Daemon:
         await asyncio.to_thread(self.speech.interrupt_speech)
         self._set_speaking(False)
         self._wake_log("wake.dismissed")
+        # Nothing else would tell the orb: it stayed up "thinking", and the next
+        # press switched the lock (2026-12-26).
+        await self._emit_capture_state("armed", reason="dismissed")
         self._track_task(asyncio.create_task(self._wake_chime(yes=False)))
         return True
 

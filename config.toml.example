@@ -578,7 +578,7 @@ ttl_ms = 12000
 # on. Needs the service in src/alive/cloudflare and scripts/whatsapp_keys.py.
 enabled = false
 url = ""
-every_s = 30
+every_s = 5
 
 [desk]
 # Plain-code actions on this laptop: find and open files, projects and apps,

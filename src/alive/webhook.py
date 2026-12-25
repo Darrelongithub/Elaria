@@ -536,15 +536,17 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
         envelope = staged[0]
         from .cf_link import SEEN, awake
 
-        # While the laptop is on it answers for itself, with what it really did.
-        ack = ("One moment." if kind == "instruction" and awake(store.kv_get(SEEN), now) else
+        # While the laptop is on it answers for itself, with what it really did;
+        # until then they see her typing, not a message that says nothing.
+        here = kind == "instruction" and awake(store.kv_get(SEEN), now)
+        ack = (None if here else
                _ack_text(envelope, config) if kind == "instruction" else
                "I can't take files, voice notes or locations on this line — text only.")
         _accept(message_id, sender, ack, store=store, now=now, commit=commit,
                 staged=staged)
         commit.log("instruction_queued", tier=tier,
                   seq=envelope["seq"], suspected=envelope.get("suspected_injection"))
-        return {"outcome": "queued", "tier": tier, "seq": envelope["seq"]}
+        return {"outcome": "queued", "tier": tier, "seq": envelope["seq"], **({"typing": True} if here else {})}
 
     # --- strangers (and approved contacts): S-0 concierge, zero authority ----
     store.increment("turns", tier="T2", now=now)  # total, for reporting

@@ -254,3 +254,24 @@ async def test_the_surest_is_brought_in_early_and_a_failure_is_replaced_at_once(
     monkeypatch.setattr(type(minds.brain), "LATE_S", 0.3)
     began = time.monotonic()
     assert await minds.think() == "fine" and time.monotonic() - began < 0.5
+
+
+async def test_sending_her_away_takes_the_orb_away_too(her):
+    her._caller = SimpleNamespace(listening=False)
+    await her._emit_capture_state("armed", reason="request heard")      # thinking
+    her._call_task = asyncio.create_task(asyncio.sleep(5))
+    assert her._orb_up()
+    assert (await her._lock_switch({}))["dismissed"] and not her._orb_up()
+
+
+async def test_f2_is_about_her_while_the_orb_is_up_and_just_after(her):
+    await her._emit_capture_state("open", reason="called by name")
+    assert await her._lock_switch({}) == {"locked": True, "dismissed": True}
+    assert await her._lock_switch({}) == {"locked": True, "dismissed": True}    # pressed twice
+    await her._emit_capture_state("open", reason="called by name")
+    await her._emit_capture_state("armed", reason="nothing asked")              # she left just before the press
+    assert await her._lock_switch({}) == {"locked": True, "dismissed": True}
+    her._left_at -= 10
+    her._speaking_until = 0.0
+    assert await her._lock_switch({}) == {"locked": False, "dismissed": False}
+    assert await her._lock_switch({}) == {"locked": True, "dismissed": False}   # the lock itself has no wait

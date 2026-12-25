@@ -18,7 +18,7 @@ PATH = "/laptop"
 HEADER = "x-elaria-signature"
 FRESH_S = 120
 #: How recently the laptop must have called for the line to say it is on.
-AWAKE_S = 150
+AWAKE_S = 60
 SEEN = "laptop_seen"
 _READS = frozenset({"inbox", "reminder_log", "heartbeat", "receipts", "commitments"})
 _WRITES = frozenset({"receipts", "commitments"})
