@@ -386,3 +386,64 @@ def test_she_waits_longer_when_a_sentence_is_unfinished(text, done):
     from assistant.early_words import sounds_finished
 
     assert sounds_finished(text) is done
+
+
+def test_she_stops_listening_when_somebody_else_keeps_talking(daemon):
+    class Scorer:
+        def score_owner(self, pcm):
+            return 0.05
+
+    daemon.wake_guard.scorer = Scorer()
+
+    async def go():
+        caller, taken = CallListener(Spotter(), Plain()), 0
+        for frame in CALL + seconds(TALK, 20):
+            await daemon._call_feed(caller, frame)
+            await asyncio.sleep(0.001)          # the check runs beside the talking
+            taken += caller.listening
+        await asyncio.sleep(0.05)
+        return taken * FRAME_S
+
+    assert asyncio.run(go()) < 8                # it used to be the whole 20 seconds
+    assert daemon.tones == [True, False]
+    assert not daemon.asked and not daemon.sent
+
+
+@pytest.mark.parametrize("how", ["times out", "raises"])
+def test_when_the_internet_drops_she_says_so_and_waits(daemon, how):
+    class Scorer:
+        def score_owner(self, pcm):
+            return 0.5
+
+    said = []
+
+    async def lost(session_id, pcm, line=None, *, last_resort=True):
+        if how == "raises":
+            raise TimeoutError
+        daemon._words_lost = True
+        return "", None
+
+    async def speak(text):
+        said.append(text)
+
+    daemon.wake_guard.scorer = Scorer()
+    daemon._wake_words, daemon._speak_in_background = lost, speak
+    asyncio.run(daemon._call_answer(TALK * 60, TALK * 60, None))
+    assert len(said) == 1 and "internet" in said[0]
+    assert daemon._talk == "called" and daemon._talk_left == daemon.ANSWER_S
+    assert daemon.tones == []
+
+
+def test_a_stranger_never_hears_about_the_internet(daemon):
+    class Scorer:
+        def score_owner(self, pcm):
+            raise RuntimeError
+
+    said = []
+
+    async def speak(text):
+        said.append(text)
+
+    daemon.wake_guard.scorer, daemon._speak_in_background = Scorer(), speak
+    asyncio.run(daemon._call_answer(TALK * 60, TALK * 60, None))
+    assert said == [] and daemon.tones == [False]

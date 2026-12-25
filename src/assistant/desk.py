@@ -17,6 +17,7 @@ Rules this module keeps:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pwd
@@ -417,6 +418,23 @@ def session_env() -> dict[str, str]:
     except OSError:
         pass
     return env
+
+
+async def join_session(every: float = 1.0, tries: int = 600) -> bool:
+    """Take on the desktop's settings once it is up.
+
+    At login she starts seconds before the desktop, and everything she runs
+    later (the orb, looking at the screen, the mouse) needs to know where it is.
+    """
+    wanted = ("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")
+    late = not all(os.environ.get(k) for k in wanted)
+    for _ in range(tries):
+        env = session_env()
+        if all(env.get(k) for k in wanted):
+            os.environ.update({k: env[k] for k in wanted})
+            return late
+        await asyncio.sleep(every)
+    return False
 
 
 def run_command(argv: list[str], timeout: float = 5.0) -> tuple[int, str]:
@@ -1630,9 +1648,10 @@ def file_prompt(request: str, name: str, text: str) -> str:
 
 CIRCLED = "There, I've circled it."
 CIRCLED_TOP = "There. It's on the screen more than once, so I circled the top one."
+LOST_WORDS = "I heard you, but the internet dropped. Say that again?"
 #: Said often enough to have ready: her voice takes three seconds to make.
 SAID_OFTEN = (
-    CIRCLED, CIRCLED_TOP, "On it. I'll tell you when it's done.", "Muted.", "Next one.", "Back one.", "Playing.", "Paused.",
+    LOST_WORDS, CIRCLED, CIRCLED_TOP, "On it. I'll tell you when it's done.", "Muted.", "Next one.", "Back one.", "Playing.", "Paused.",
     "Okay, I left it.", "No reminders set.", "Chrome is open.", "Spotify is open.",
     "youtube is open.", *(f"Volume {n}%." for n in range(10, 101, 10)),
     *(f"Brightness {n}%." for n in range(20, 101, 20)),

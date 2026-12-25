@@ -76,3 +76,23 @@ def test_never_mind_ends_it(text):
 @pytest.mark.parametrize("text", ["never mind the volume, open chrome", "nothing is playing", "forget that reminder"])
 def test_but_not_a_request(text):
     assert not _NEVER_MIND.match(text)
+
+
+async def test_she_finds_a_desktop_that_starts_after_her(monkeypatch, tmp_path):
+    import socket
+
+    from assistant import desk
+
+    for name in ("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    joining = asyncio.create_task(desk.join_session(every=0.01))
+    await asyncio.sleep(0.03)
+    assert not joining.done()
+    (tmp_path / "hypr" / "abc").mkdir(parents=True)
+    with socket.socket(socket.AF_UNIX) as screen, socket.socket(socket.AF_UNIX) as hypr:
+        screen.bind(str(tmp_path / "wayland-1"))
+        hypr.bind(str(tmp_path / "hypr" / "abc" / ".socket.sock"))
+        assert await asyncio.wait_for(joining, 2) is True
+    assert desk.os.environ["WAYLAND_DISPLAY"] == "wayland-1"
+    assert desk.os.environ["HYPRLAND_INSTANCE_SIGNATURE"] == "abc"
