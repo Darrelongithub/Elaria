@@ -174,6 +174,17 @@ def _elsewhere(text: str, now: datetime) -> str | None:
     return f"It's {_clock(there)}{day} in {m[1].title()}."
 
 
+def _which_day(text: str, today: date) -> str | None:
+    """"What day is it tomorrow", "what's the date in 2 weeks"."""
+    m = re.fullmatch(r"what(?:'s| is| was| will)?\s+(?:the\s+)?(?:date|day)(?:\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?)?\s+"
+                     r"(?:(?:on\s+)?(tomorrow|yesterday)|in\s+(\d{1,4})\s+(day|week)s?(?:'? time)?)[?.! ]*", text, _I)
+    if not m:
+        return None
+    ahead = {"tomorrow": 1, "yesterday": -1}[m[1].lower()] if m[1] else int(m[2]) * (7 if m[3].lower() == "week" else 1)
+    day = today + timedelta(days=ahead)
+    return f"{day:%A}, {day:%B} {day.day}{'' if day.year == today.year else f', {day.year}'}."
+
+
 def solve(text: str, now: datetime | None = None) -> str | None:
     """The answer to a sum, date or clock question, or None if it isn't plainly one."""
     now = now or datetime.now().astimezone()
@@ -186,4 +197,4 @@ def solve(text: str, now: datetime | None = None) -> str | None:
     ask = _ASK.sub("", figures, count=1)
     if (value := _sum(ask)) is not None:
         return f"{say(value)}."
-    return _convert(ask) or _until(ask, now.date()) or _arrival(figures)
+    return _convert(ask) or _until(ask, now.date()) or _which_day(figures, now.date()) or _arrival(figures)

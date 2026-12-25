@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from . import screen as hands
-from . import tooluse
+from . import laptop, tooluse
 from .discovery import EXCLUDED_DIRNAMES
 from .safety import expand, is_protected
 from .whatsapp import NotLinked, WhatsApp
@@ -470,8 +470,8 @@ _APP_NAMES = {"browser": ("google-chrome", "firefox", "chromium", "brave"),
               "terminal": ("kitty", "foot", "konsole", "org.gnome.Terminal"),
               "file manager": ("org.kde.dolphin", "org.gnome.Nautilus", "thunar"),
               "files": ("org.kde.dolphin", "org.gnome.Nautilus", "thunar"),
-              "chrome": ("google-chrome",), "vs code": ("code", "codium"),
-              "vscode": ("code", "codium"), "code": ("code", "codium"),
+              "chrome": ("google-chrome",), "vs code": ("code", "com.microsoft.VSCode", "codium"),
+              "vscode": ("code", "com.microsoft.VSCode", "codium"), "code": ("code", "com.microsoft.VSCode", "codium"),
               "calculator": ("org.kde.kcalc", "org.gnome.Calculator"),
               "word": ("libreoffice-writer",), "excel": ("libreoffice-calc",)}
 
@@ -645,6 +645,8 @@ _FIND = _p(r"(?:find|locate|look for|search for|where(?:'s| is| are)|where did i
            r"|(?:do\s+i\s+have|have\s+i\s+got)\s+(?:an?y?\s+)?(?:files?|documents?|folders?)\s+(?:about|on|called|named)\s+(.+)")
 _LATEST = _p(r"(?:what(?:'s| is| are)|show me|open|find)\s+(?:my|the)\s+(?:latest|newest|last|most recent|recent)\s+"
              r"(download|document|screenshot|file)s?")
+_OPEN_LATEST = _p(r"open\s+(?:up\s+)?(?:my|the)\s+(?:(?:latest|newest|last|most recent)\s+(download|document|screenshot|file)"
+                  r"|(?:last|latest|newest)\s+(?:thing|file|one)\s+(?:that\s+)?i\s+(?:just\s+)?downloaded)")
 _ACCESS = _p(r"(?:do you have access to|have you got access to|(?:access|see|read|look at|open))\s+"
              r"my\s+(?:files|documents|folders|laptop)")
 _ME = _p(r"(?:what(?:'s| is)\s+my\s+name|who\s+am\s+i|do\s+you\s+know\s+(?:my\s+name|who\s+i\s+am))")
@@ -699,7 +701,11 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
      r"(?:my|the|this)\s+screen|capture\s+(?:my|the|this)\s+screen", "take a screenshot"),
     (r"google\s+(?P<q>(?!chrome\b|maps\b|drive\b|docs\b).+)", r"search google for {q}"),
     (r"(?:shut|kill)\s+(?:down\s+)?(?P<q>(?!up\b|down\b).+)", r"close {q}"),
+    (r"(?:play|go\s+to)\s+(?:the\s+)?next\s+(?P<q>video|song|track|one)", r"next {q}"),
+    (r"paste(?:\s+(?:it|that|this))?(?:\s+here)?", "press ctrl+v"),
     (r"timer\s+(?:of\s+)?(?P<q>\d.*)", r"set a timer for {q}"),
+    (r"(?:set|turn|put)\s+(?:the\s+|my\s+)?(?P<w>volume|brightness)\s+(?:up\s+|down\s+)?(?:to\s+)?half(?:way)?", r"{w} 50"),
+    (r"(?:set|turn|put)\s+(?:the\s+|my\s+)?(?P<w>volume|brightness)\s+(?:up\s+)?(?:to\s+)?(?:full|max(?:imum)?)", r"{w} 100"),
     (r"(?:don't|do\s+not)\s+let\s+me\s+forget\s+(?P<q>.+)", r"remind me {q}"),
     (rf"(?P<w>{_WHEN}),?\s+(?:can\s+you\s+)?remind\s+me\s+(?P<q>(?:to|about|that)\s+.+)", r"remind me {w} {q}"),
     (r"(?:have\s+i\s+got|are\s+there|is\s+there|do\s+i\s+have|did\s+i\s+set)\s+(?:any|an|a)\s+(?:reminders?|alarms?|timers?)"
@@ -775,6 +781,8 @@ class Desk:
         ask = _TAIL.sub("", text[_LEAD.match(text).end():]).replace("’", "'").strip()
         if not ask or len(ask) > 300:
             return None
+        if made := laptop.parse(ask):
+            return Step("laptop", {"do": made[0], **made[1]})
         ask = usual_words(ask)
         if self.whatsapp:
             if made := self.whatsapp.parse(ask):
@@ -833,6 +841,8 @@ class Desk:
             return Step("projects")
         if m := _WORKED.match(ask):
             return Step("worked", {"span": (m[1] or "this week").lower()})
+        if m := _OPEN_LATEST.match(ask):
+            return Step("latest", {"what": (m[1] or "download").lower(), "open": True})
         if m := _LATEST.match(ask):
             return Step("latest", {"what": m[1].lower()})
         if m := _LIST.match(ask):
@@ -1284,6 +1294,67 @@ class Desk:
             return Result(f"That failed ({type(exc).__name__}), so assume it didn't happen.", False)
         return made if isinstance(made, Result) else Result(made)
 
+    # the laptop itself
+
+    def _do_laptop(self, do: str, **a) -> Result:
+        run = self.desktop.run
+        if do in ("battery", "storage", "heat"):
+            return Result(getattr(laptop, do)())
+        if do in ("memory", "slow", "song"):
+            return Result(getattr(laptop, do)(run))
+        if do == "wifi?":
+            return Result(laptop.wifi(run))
+        if do == "again":
+            last = next((m for m in reversed(self.store.recent_messages(12))
+                         if m["role"] == "assistant" and str(m["text"] or "").strip()), None)
+            return Result(last["text"] if last else "I haven't said anything yet.")
+        if do == "switch":
+            def flip():
+                return Result(*laptop.switch(run, a["thing"], a["on"]))
+            if a["thing"] == "wifi" and not a["on"]:
+                return self._confirm("Turn Wi-Fi off? I need it to hear and answer you properly.", flip)
+            return flip()
+        if do == "power":
+            def go():
+                return Result(*laptop.power(run, a["how"]))
+            question = laptop.POWER[a["how"]][0]
+            return self._confirm(question, go) if question else go()
+        if do == "snooze":
+            last = self.store.last_reminder()
+            if last is None or time.time() - last["due"] > 3600:
+                return Result("Nothing has gone off in the last hour.", False)
+            due = self.now() + timedelta(minutes=a["minutes"])
+            self.store.add_reminder(due.timestamp(), last["text"])
+            self.on_reminder()
+            return Result(f"Okay, again at {due:%-I:%M %p}.")
+        if self.screen is None:
+            return Result("I'm not allowed to control the screen.", False)
+        return self._guard(lambda: getattr(self, "_laptop_" + do.replace(" ", "_"))(**a))
+
+    def _laptop_lock(self):
+        # Starting it is not proof: a lock that failed would leave the laptop open.
+        def locked():
+            return self.desktop.run(["pgrep", "-x", "hyprlock"])[0] == 0
+        if not locked():
+            self.screen.dispatch('hl.dsp.exec_cmd("hyprlock")')
+            for _ in range(10):
+                time.sleep(0.2)
+                if locked():
+                    break
+            else:
+                return Result("The lock screen didn't start, so the laptop is still open.", False)
+        return "Locked."
+
+    def _laptop_side(self, way: int):
+        self.screen.dispatch(f'hl.dsp.focus({{ workspace = "{way:+d}" }})')
+        return "Next workspace." if way > 0 else "Previous workspace."
+
+    def _laptop_close_this(self):
+        target = self.screen.window("", any_kind=True)
+        if self.desktop.close([str(target.get("address", ""))]):
+            return Result(f"{self.screen.title(target)} is still open. It may be asking you to save something.", False)
+        return f"Closed {self.screen.title(target)}."
+
     # sound and screen
 
     def _do_level_ask(self, what: str):
@@ -1471,8 +1542,8 @@ class Desk:
         more = f" {len(found) - 3} more match." if len(found) > 3 else ""
         return close + "; ".join(lines) + "." + more
 
-    def _do_latest(self, what: str):
-        index = self.index.ensure(30)
+    def _do_latest(self, what: str, open: bool = False):
+        index = self.index.ensure(5 if open else 30)
         folder = {"download": "Downloads", "document": "Documents"}.get(what)
         pool = [f for f in index.files if not _SECRET.search(f["name"])
                 and (folder is None or f["path"].startswith(str(self.home / folder) + "/"))
@@ -1480,6 +1551,8 @@ class Desk:
         if not pool:
             return Result(f"I can't find any {what}s.", False)
         self._shown = sorted(pool, key=lambda f: -f["used"])[:3]
+        if open:
+            return self._do_open_shown(0)
         return "Newest first: " + "; ".join(
             f"{f['name']}, {_ago(f['used'])}" for f in self._shown) + "."
 

@@ -210,6 +210,8 @@ def test_f28_ptt_shape_a_taken_claim_refuses_instead_of_replying_again(
     monkeypatch.setattr(asr, "transcribe_file", lambda *a, **k: pytest.fail(
         "the batch chain must not run on a clean Live final"))
 
+    # The fake microphone finishes at once; hold the early reply back so the late gate is what is tested.
+    monkeypatch.setattr(daemon, "_early_dispatch_reply", lambda *a, **k: False)
     started = call(config.socket_path, "ptt.start",
                    {"mode": "conversation", "speak": False}, timeout=5.0)
     sid = started["session_id"]

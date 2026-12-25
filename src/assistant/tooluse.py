@@ -28,6 +28,10 @@ COMMANDS = (
      "reminders, alarms, timers"),
     ("what reminders do i have | cancel the reminder about the bank", "existing reminders"),
     ("take a screenshot", "a picture of the screen"),
+    ("what's my battery at | how much storage do i have left | what's eating my ram | why is my laptop slow | "
+     "how hot is my laptop | what song is this | am i online", "how the laptop is doing"),
+    ("turn wifi off | turn bluetooth on | lock my laptop | restart my laptop | shut down my laptop", "the laptop itself"),
+    ("snooze for 10 minutes | say that again", "a reminder that just rang, or her last words"),
 )
 SCREEN_COMMANDS = (
     ("switch to firefox | what windows are open", "windows"),
@@ -89,6 +93,8 @@ def told_to_say(reply: str) -> list[str]:
 
 def at_once(step) -> bool:
     """Undone in a second, or only looks."""
+    if step.kind == "laptop":           # the drastic ones ask for themselves
+        return step.args.get("do") != "close this"
     if step.kind == "screen":
         return step.args.get("do", "") in _SCREEN_AT_ONCE
     return step.kind in _AT_ONCE or step.kind == "url"
