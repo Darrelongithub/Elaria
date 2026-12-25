@@ -218,5 +218,5 @@ def power(run, how: str) -> tuple[str, bool]:
         if seat is None:
             return "I can't tell which session is yours, so I left it.", False
         what.append(seat)
-    code, out = run(["systemd-run", "--user", "--collect", "--quiet", "--on-active=5", *what])
+    code, out = run(["systemd-run", "--user", "--collect", "--quiet", "--on-active=5", "--timer-property=AccuracySec=100ms", *what])
     return (POWER[how][1], True) if code == 0 else (f"That didn't work: {out.strip()[:100] or 'the system refused it'}.", False)

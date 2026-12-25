@@ -184,7 +184,8 @@ class Screen:
         if name.startswith("chrome-"):          # a web app: its class is its address
             return str(window.get("title") or "that window")[:40]
         name = name.rsplit(".", 1)[-1] if re.fullmatch(r"[\w-]+(?:\.[\w-]+)+", name) else name
-        return name.replace("-", " ").strip().capitalize()
+        called = name.replace("-", " ").strip().capitalize()
+        return "VS Code" if called.lower() == "vscode" else called
 
     def window(self, name: str = "", *, any_kind: bool = False) -> dict:
         found = self.windows()

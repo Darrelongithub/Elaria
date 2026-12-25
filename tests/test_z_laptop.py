@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from assistant import laptop
+from assistant import screen as hands
 from assistant.desk import Desk, Desktop
 from assistant.store import Store
 from assistant.workings import solve
@@ -95,6 +96,7 @@ def test_a_yes_shuts_down_after_she_has_spoken(made):
     assert desk.handle("yes").text == "Shutting down."
     (ran,) = machine.did("poweroff")
     assert ran[0] == "systemd-run" and "--on-active=5" in ran
+    assert "--timer-property=AccuracySec=100ms" in ran      # else it may come a minute late
 
 
 def test_logging_out_names_the_desktop_session(made):
@@ -165,3 +167,8 @@ def test_the_newest_download_is_opened_not_listed(made, tmp_path, monkeypatch):
     ("what day was yesterday", "Saturday, December 19.")])
 def test_other_days_are_counted(said, answer):
     assert solve(said, datetime(2026, 12, 20, 9).astimezone()) == answer
+
+
+def test_vs_code_is_called_by_its_name():
+    assert hands.Screen.title({"class": "com.microsoft.VSCode"}) == "VS Code"
+    assert hands.Screen.title({"class": "firefox"}) == "Firefox"
