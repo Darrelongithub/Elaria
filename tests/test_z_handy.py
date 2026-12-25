@@ -119,3 +119,14 @@ def test_kiswahili_claims_are_checked_too(reply, true):
     from assistant.honesty import honest_reply
 
     assert (honest_reply(reply, "nisaidie")["text"] == reply) is true
+
+
+@pytest.mark.parametrize(("said", "job"), [
+    ("write me a two line poem about rain", False), ("write a short story about a dog", False), ("write me a quick summary of tcp", False),
+    ("write a 500 word story", True), ("write a short story and save it as a file", True), ("write me a cover letter", True),
+    ("look up the price of bitcoin", True), ("look up my cv", False), ("look up lofi on youtube", False), ("fix the bug in my code", True),
+    ("draft a short email to my teacher", True)])
+def test_only_real_work_goes_to_the_background(said, job):
+    from assistant import helper
+
+    assert helper.is_job(said) is job

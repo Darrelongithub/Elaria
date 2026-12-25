@@ -47,6 +47,10 @@ _WORK = re.compile(
     r"compare\s+.{3,60}?\s+(?:and|with|to|vs)\s+|from my (?:\w+ )?history|"
     r"(?:play|put on)\s+(?:for\s+)?(?:me\s+)?(?:something|anything|a\s+(?:\w+\s+){0,2}?(?:video|movie|film|documentary|playlist|podcast))\b|"
     r"something (?:\w+ )?(?:interesting|good|fun|new)\b.{0,40}\b(?:watch|play|read|listen)|(?:play|find|show|pick)\b.{0,30}\bsomething\b.{0,40}\b(?:interesting|i(?:'d| would) like|i might like))\b", _I)
+#: A few lines are quicker said than worked on, unless they are wanted as a file.
+_FEW_LINES = re.compile(r"\b(?:(?:one|two|three|four|five|six|[1-9])[\s-]?(?:line|lines|liner|sentence|sentences)|short|quick|tiny|little)\b.{0,25}"
+                        r"\b(?:poem|story|verse|summary|letter|note|notes|e-?mail)\b(?!.*\b(?:file|pdf|docx?|document|save|print|gmail|send)\b)", _I)
+_LOOK_UP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please|can you|could you)[\s,]+)*look\s+up\s+(?!(?:my|at|to|on)\b)(?!.*\bon\s+(?:you\s?tube|google)\b).{3,}", _I)
 _ASKING_ABOUT = re.compile(
     r"^\s*(?:how (?:do|does|did|can|would) (?:i|you|we|people)|remind me|(?:don't|do not) let me forget|why|what (?:is|are|was|does)|should i|did you|have you|when|who|i (?:made|wrote|built|finished|need to|have to|hate|love))\b", _I)
 HOW_GOES = re.compile(
@@ -82,6 +86,10 @@ def is_job(text: str) -> bool:
         return False
     if _EXPLICIT.match(said):
         return True
+    if _LOOK_UP.match(said):
+        return True
+    if _FEW_LINES.search(said) and not re.search(agent.EMAIL, said, _I):
+        return False
     return bool(_WORK.search(said)) and not _ASKING_ABOUT.match(said)
 
 
@@ -102,6 +110,8 @@ class Job:
     took: dict[str, str] = field(default_factory=dict)
     #: Testing a stranger's program: only the locked box, nothing of the owner's.
     sealed: bool = False
+    #: It read something of the owner's, or used their signed-in pages.
+    personal: bool = False
 
 
 @dataclass
@@ -353,6 +363,7 @@ class Helper:
                 ended = True
                 return said
             finally:
+                job.personal = job.personal or work.touched or work.private
                 if work.planning is not None:
                     work.planning.cancel()
                 if self.coach and ended:

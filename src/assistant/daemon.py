@@ -41,7 +41,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, mailbox, sight, tooluse, tube, workings
+from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, lookup, mailbox, sight, tooluse, tube, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -3355,11 +3355,37 @@ class Daemon:
                 return f"Playing {name}.", DESK_VIA, None
         if any(step.kind in ("schedule", "handy", "weather", "remind") for step in self.desk.parse(text) or []):
             return None                     # the desk does these itself
-        if not helper.is_job(text):
+        if not helper.is_job(text) or self._quick_fact(text) is not None:
             return None
         if offline:
             return "That needs the internet and I'm offline, so I haven't started.", DESK_VIA, None
         return self._start_job(text, recent)
+
+    def _quick_fact(self, text: str) -> str | None:
+        if not (self._receptionist.brains and self.config.gemini_mode == "live") or self.showoff.status().get("active"):
+            return None
+        if lookup.change_wanted(text) or lookup.coin_wanted(text) or lookup.news_wanted(text) is not None:
+            return text
+        if found := lookup.wanted(text):
+            return found
+        refused = no_path_request(text)
+        return text if refused is not None and refused.area == "live info" and refused.whole and re.search(r"[a-z]", text) else None
+
+    async def _look_up(self, asked: str) -> str:
+        async def think(prompt: str) -> str:
+            if got := await self._receptionist.at_once(prompt, 7.0):
+                return got[0]
+            return str((await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 12)).text or "")
+        began = time.monotonic()
+        if money := lookup.change_wanted(asked):
+            return (await asyncio.to_thread(lookup.change, *money))[0]
+        if named := lookup.coin_wanted(asked):
+            return (await asyncio.to_thread(lookup.coin, named))[0]
+        if (about := lookup.news_wanted(asked)) is not None:
+            return (await asyncio.to_thread(lookup.news, about))[0]
+        said, ok = await lookup.answer(asked, f"{datetime.now():%A %-d %B %Y}", web=agent.web, think=think)
+        log_event("lookup", verdict="answered" if ok else "unsure", detail=f"s={time.monotonic() - began:.1f}")
+        return said
 
     def _start_job(self, text: str, recent: list[dict]) -> tuple[str, str, str | None]:
         if self.showoff.status().get("active"):
@@ -3448,7 +3474,13 @@ class Daemon:
             self.desk.show([job.folder / name for name in outcome.files])
         if self.disclosure.company():
             text = "That job is finished." if outcome.ok else "That job didn't finish."
-        self.sessions.append("assistant", text, channel="job", via="own-job", ts=iso_now())
+        via = "own-job"
+        if self._phone_turn.get() and job.personal:
+            # Kept as a file answer is, so talk from the phone can't repeat it.
+            via = "gemini-file"
+        self.sessions.append("assistant", text, channel="job", via=via, ts=iso_now())
+        if via != "own-job":
+            text = ("That job is finished." if outcome.ok else "That job didn't finish.") + " It used your own things, so the details are on the laptop."
         await self.broadcast({"event": "job.finished", "id": job.number, "ok": outcome.ok})
         await self._tell(text)
 
@@ -3702,6 +3734,9 @@ class Daemon:
         """The owner, on their own number: a whole turn, as if they were at the laptop."""
         if _BRIEF_NOW.match(said):
             return "Your brief has your mail in it, so I only say it at the laptop."
+        if any(step.kind == "screen" and step.args.get("do") in ("windows", "look")
+               for step in await asyncio.to_thread(self.desk.parse, said) or []):
+            return "What's on your screen stays on the laptop. Ask me there."
         self._phone_turn.set(mid)
         before = {r["id"] for r in self.store.reminders()}
         got = await self._ask({"text": said, "speak": False})
@@ -3741,7 +3776,7 @@ class Daemon:
         prompt, settings = build_chat_prompt(
             (f"Recent messages on WhatsApp:\n{body}\nUser: " if body else "") + said, decision=decision,
             limits_note=limits_note(frozenset({"reminders"})), character=character_note(self.governor.profile, decision),
-            daemon_facts=(f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}.",
+            daemon_facts=(f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is).",
                           "They are texting you on WhatsApp from their phone. Here you can chat, set and list reminders, and say how "
                           "the laptop is doing: code around you does those, and it didn't take this message for one, so if they want "
                           "one, say how to ask, like \"remind me to eat at 6\". You can't open, send, find or look up anything from here, and you have done nothing."))
@@ -7009,7 +7044,7 @@ class Daemon:
             prompt = self.showoff.build_guest_prompt(text)
             prompt, gen_config = build_chat_prompt(
                 prompt, daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is). "
                     "Mention the time only when it matters to the answer."))
             connectivity = await self._connectivity_snapshot()
             if connectivity.is_offline:
@@ -7489,6 +7524,9 @@ class Daemon:
         if reply is None and not params.get("errand"):
             if (worked := workings.solve(route_text)) is not None:
                 reply, via = worked, "local-workings"
+        if (reply is None and speaker == "owner" and not unparsed_command and not params.get("errand")
+                and not connectivity.is_offline and (asked := self._quick_fact(route_text)) is not None):
+            reply, via = await self._look_up(asked), "web-lookup"
         if reply is None and self.desk.enabled and not params.get("errand"):
             read = await self._read_for(route_text, offline=connectivity.is_offline)
             if read is None:
@@ -7621,10 +7659,10 @@ class Daemon:
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
-                limits_note=limits_note(self._desk_areas()),
+                limits_note=limits_note(self._desk_areas() | ({"live info"} if self._receptionist.brains and self.config.gemini_mode == "live" else set())),
                 character=character,
                 daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}. "
+                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is). "
                     "Mention the time only when it matters to the answer."))
             if needs_working_out(route_text):
                 gen_config = {**gen_config, "thinking_config": {"thinking_level": "medium"}}

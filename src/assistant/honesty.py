@@ -350,6 +350,10 @@ def limits_note(able=frozenset()) -> str:
                                 "send emails, SMS or messages on other apps")
         handled += ("It sends WhatsApp messages after the user says yes, for example "
                     "\"WhatsApp Mum: I'm on my way\". ")
+    if "live info" in able:
+        handled += ("It also looks up news, prices, exchange rates, scores and the weather on the web when asked, for example "
+                    "\"what's the price of bitcoin\" or \"look up the next F1 race\". You have no results in front of you now, "
+                    "so never state a live figure yourself; say how to ask. ")
     return handled + (
         "WHAT YOU CANNOT DO: your reply is only text; writing it performs no "
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "

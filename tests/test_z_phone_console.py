@@ -95,7 +95,7 @@ def test_a_reminder_set_there_comes_back_there(console):
 
 def test_work_started_there_reports_and_asks_there(console):
     d, spoken = console.d, []
-    d._maybe_speak_reply = lambda text, *a: spoken.append(text) or asyncio.sleep(0)
+    d._maybe_speak_reply = lambda text, how: (how["speak"] and spoken.append(text)) or asyncio.sleep(0)
 
     send(console, "flip a coin", "wamid.16")
 
@@ -116,3 +116,32 @@ def test_work_started_there_reports_and_asks_there(console):
 
 def test_it_is_off_until_switched_on(config):
     assert config.section("whatsapp_line").get("console") is False
+
+
+@pytest.mark.parametrize(("personal", "told"), [(True, "details are on the laptop"), (False, "RESULT")])
+def test_a_job_that_read_his_things_keeps_them_on_the_laptop(console, personal, told):
+    from assistant import helper
+    d = console.d
+    send(console, "flip a coin", "wamid.20")
+    job = SimpleNamespace(number=1, stopped=False, personal=personal, folder=d.config.socket_path.parent, began=time.monotonic())
+
+    async def run(_job):
+        return helper.Outcome(True, "RESULT", [])
+    d.helper = SimpleNamespace(run=run, brain=SimpleNamespace(used=[]))
+
+    async def go():
+        d._phone_turn.set("wamid.21")
+        await d._finish_job(job)
+    asyncio.run(go())
+    assert told in console.env.http.texts[-1] and ("RESULT" in console.env.http.texts[-1]) is not personal
+
+
+@pytest.mark.parametrize("said", ["what windows are open", "what can you click in firefox"])
+def test_the_screen_is_not_described_on_the_phone(console, monkeypatch, said):
+    from assistant import screen
+    from assistant.desk import Step
+
+    made = screen.parse(said)
+    assert made and made[0] in ("windows", "look")
+    monkeypatch.setattr(console.d.desk, "parse", lambda text: [Step("screen", {"do": made[0], **made[1]})])
+    assert "stays on the laptop" in send(console, said, "wamid.22")

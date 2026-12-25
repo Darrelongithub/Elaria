@@ -520,6 +520,7 @@
     "src/assistant/desk.py",
     "src/assistant/laptop.py",
     "src/assistant/handy.py",
+    "src/assistant/lookup.py",
     "src/assistant/weather.py",
     "src/assistant/screen.py",
     "src/assistant/agent.py",
