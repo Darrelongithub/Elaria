@@ -69,6 +69,21 @@ def from_hash(e164: str, salt: str) -> str:
     return hashlib.sha256(f"{e164}{salt}".encode()).hexdigest()
 
 
+def seal(number: str, message_id: str, key: str) -> str:
+    """A guest's number, so the laptop can have her write back; storage sees only this."""
+    pad = hmac.new(key.encode(), b"elaria guest number v1:" + message_id.encode(), hashlib.sha256).digest()
+    return bytes(a ^ b for a, b in zip(number.encode().ljust(32), pad, strict=True)).hex()
+
+
+def unseal(sealed: str, message_id: str, key: str) -> str:
+    try:
+        pad = hmac.new(key.encode(), b"elaria guest number v1:" + message_id.encode(), hashlib.sha256).digest()
+        number = bytes(a ^ b for a, b in zip(bytes.fromhex(sealed), pad, strict=True)).decode().strip()
+    except (ValueError, UnicodeError, TypeError):
+        return ""
+    return number if re.fullmatch(r"\+\d{7,15}", number) else ""
+
+
 def compute_mac(body: dict, mac_key: str) -> str:
     return hmac.new(mac_key.encode("utf-8"), canonical_json(body),
                     hashlib.sha256).hexdigest()

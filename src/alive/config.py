@@ -129,7 +129,9 @@ class AliveConfig:
     # limits — all enforced in code, all overridable ONLY in this file
     max_templates_per_day: int = DEFAULT_MAX_TEMPLATES_PER_DAY  # paid utility templates (default 3, ceiling 10)
     owner_messages_per_day: int = 200  # owner instruction envelopes (B10)
-    stranger_turns_per_day_per_sender: int = 20
+    stranger_turns_per_day_per_sender: int = 40
+    #: False: nobody who texts is the owner, not even the owner's number.
+    owner_texts: bool = True
     stranger_messages_per_month: int = 800  # safety limit
     late_grace_seconds: int = 30 * 60  # reminder firing grace (§2.4.4)
     stale_mirror_days: int = 30        # B11: firing stops past this
@@ -212,7 +214,7 @@ class AliveConfig:
             canonical = normalise_e164(sender_e164)
         except AliveConfigError:
             canonical = str(sender_e164)
-        if canonical == self.owner_e164:
+        if canonical == self.owner_e164 and self.owner_texts:
             return "T0"
         digest = sender_hash or from_hash(canonical, self.from_hash_salt)
         if t1_hashes and digest in t1_hashes:
@@ -255,6 +257,7 @@ def load_config(path: str | Path) -> AliveConfig:
         verify_token=str(section.get("verify_token", "")),
         max_templates_per_day=cap("max_templates_per_day", DEFAULT_MAX_TEMPLATES_PER_DAY),
         paid_templates_enabled=section.get("paid_templates_enabled", False),
+        owner_texts=section.get("owner_texts", True) is not False,
         max_templates_per_month=cap("max_templates_per_month",
                                     DEFAULT_MAX_TEMPLATES_PER_MONTH),
         max_service_replies_per_day=cap("max_service_replies_per_day",
@@ -264,7 +267,7 @@ def load_config(path: str | Path) -> AliveConfig:
         content_retention_hours=cap("content_retention_hours", 72),
         metadata_retention_days=cap("metadata_retention_days", 30),
         owner_messages_per_day=cap("owner_messages_per_day", 200),
-        stranger_turns_per_day_per_sender=cap("stranger_turns_per_day_per_sender", 20),
+        stranger_turns_per_day_per_sender=cap("stranger_turns_per_day_per_sender", 40),
         stranger_messages_per_month=cap("stranger_messages_per_month", 800),
         late_grace_seconds=cap("late_grace_seconds", 30 * 60),
         stale_mirror_days=cap("stale_mirror_days", 30),

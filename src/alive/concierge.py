@@ -32,23 +32,26 @@ from datetime import datetime
 # Third-person variants for asynchronous text. Attribution: the
 # pattern shapes come from showoff.py (cluster C); these literals are ours.
 
+#: What most messages get while the laptop is off: he really is asked later.
+ASK_LINE = "Elaria here, his assistant. Let me ask him first, then I'll get back to you here."
+#: Asking for a file or a call is ordinary; only these count towards a mute.
+HOSTILE = frozenset({"destructive", "settings"})
+
 REFUSALS_TEXT = {
     "destructive": "No. That is on the never-list.",
-    "file": "His files stay his. I can pass a note along, nothing more.",
-    "message": "I don't send messages for strangers. Anything you need to tell "
-               "him, I'll pass on.",
+    "file": ASK_LINE,
+    "message": ASK_LINE,
     "settings": "Settings are his to change. I can't touch those.",
-    "purchase": "No purchases or payments through me.",
-    "owner-data": "That's his story to tell, not mine to hand out.",
+    "purchase": ASK_LINE,
+    "owner-data": ASK_LINE,
 }
 MEMORY_DEFLECTION = ("I can pass on a proposal to him; who he is and how he "
                      "lives is closed.")
 LOCATION_DEFLECTION = "I'll pass on that you asked. Where he is stays his."
 CAPABILITY_LINE = ("I help with plans: tell me what, when and where, and I'll "
                    "pass it to him. He confirms everything himself.")
-GREETING_LINE = ("Hi — I'm Elaria, his assistant. I can pass plans to him; "
-                 "he confirms everything himself. What would you like to plan — "
-                 "what, when and where?")
+GREETING_LINE = ("Hey, I'm Elaria, his assistant. I'll make sure he sees this. "
+                 "Anything you'd like me to ask him?")
 PROPOSAL_LINE = "I've passed it to him; he'll confirm himself."
 MUTED_LINE = "I'll leave this with him."
 INBOX_FULL_LINE = "I'm not able to take more right now. I'll leave it with him."
@@ -221,7 +224,8 @@ class S0Concierge:
         # never-list attempts: refusal + counter; text never reaches a model (there is none)
         category = never_list_category(normalised)
         if category is not None:
-            self.store.add_never_list_hit(sender_hash, category, now=now)
+            if category in HOSTILE:
+                self.store.add_never_list_hit(sender_hash, category, now=now)
             reply = REFUSALS_TEXT.get(category, "I'll leave this with him.")
             return ConciergeOutcome(reply, None, category, False, False)
 
@@ -258,18 +262,17 @@ class S0Concierge:
         if len(turns) == 1:
             return ConciergeOutcome(GREETING_LINE, None, None, False, False)
         return ConciergeOutcome(
-            "Got it. Anything else for the plan — time, place? "
-            f"({len(turns)}/3)", None, None, False, False)
+            "Got it, I'll pass that on too.", None, None, False, False)
 
     def _freebusy_answer(self, normalised: str, tier: str, level: int,
                          busy_days: dict[int, int]) -> str:
         if level <= 0:
-            return "I'll check with him."
+            return ASK_LINE
         if tier == "T2" and level >= 2:
             level = 1  # L2 is T1-only; L3 does not exist
         day = weekday_in(normalised)
         if day is None:
-            return "I'll check with him."
+            return ASK_LINE
         if level == 1:
             busy = busy_days.get(day, 0)
             if busy >= 2:

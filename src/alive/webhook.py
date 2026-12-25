@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import envelope as envelope_mod
-from .concierge import S0Concierge, asks_availability
+from .concierge import ASK_LINE, ConciergeOutcome, S0Concierge, asks_availability
 from .config import (
     PLATFORM_BLOCKED_CODES,
     AliveConfig,
@@ -60,6 +60,9 @@ if TYPE_CHECKING:  # annotations only: keep sqlite-backed store out of the
 # call sites below: both pull in the filesystem/SQLite host stack, which the
 # Cloudflare deployment (``alive.cf_worker``) must not import. Behaviour on
 # the single-host path is unchanged.
+
+#: How long the laptop has to word an answer to a guest before the plain one goes.
+GUEST_WAIT_S = 40
 
 GRAPH_SIGNATURE_HEADER = "X-Hub-Signature-256"
 
@@ -389,6 +392,8 @@ class _Commit:
     def __init__(self):
         self.envelope: tuple[str, bytes] | None = None
         self.reply = False
+        #: Seconds the laptop has to answer better before the queued reply goes.
+        self.reply_wait_s = 0
         self.events: list[tuple[str, dict]] = []
 
     def log(self, event: str, **fields) -> None:
@@ -553,7 +558,9 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
     sender_day = store.increment(f"sender:{sender_hash[:16]}", tier="T2", now=now)
     if sender_day > config.stranger_turns_per_day_per_sender:
         store.increment("not_stored", tier="T2", now=now)
-        _accept(message_id, sender, "I'll leave this with him.",
+        # Said once: a flood must not spend every reply there is.
+        first = sender_day == config.stranger_turns_per_day_per_sender + 1
+        _accept(message_id, sender, "I'll leave this with him." if first else None,
                 store=store, now=now, commit=commit)
         commit.log("stranger_cap_reached", sender_hash=sender_hash[:16])
         return {"outcome": "capped", "tier": tier}
@@ -566,8 +573,16 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
                 store=store, now=now, commit=commit)
         return {"outcome": "capped", "tier": tier}
 
+    from .cf_link import SEEN, awake
+
+    here = extracted_kind == "text" and awake(store.kv_get(SEEN), now)
     concierge = S0Concierge(store, config)
-    if extracted_kind != "text":
+    if here:
+        # The laptop words the answer; this one goes only if it doesn't.
+        kind, body_text = "stranger_turn", text_body
+        outcome = ConciergeOutcome(ASK_LINE, None, None, False, False)
+        commit.reply_wait_s = GUEST_WAIT_S
+    elif extracted_kind != "text":
         kind = "unsupported"
         body_text = f"unsupported message type: {msg_type}"
         outcome = None
@@ -583,7 +598,9 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
         else:
             kind, body_text = "stranger_turn", text_body
 
-    extra = {"tier": tier}
+    extra = {"tier": tier, "waiting": here, "said": text_body[:2000] if text_body else "",
+             "name": str(message.get("_profile_name", ""))[:60],
+             "reply_to": envelope_mod.seal(sender, message_id, config.mac_key)}
     if outcome is not None:
         extra["never_list_category"] = outcome.never_list_category
         extra["memory_probe"] = outcome.memory_probe

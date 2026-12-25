@@ -170,6 +170,7 @@ class AcceptancePlan:
     reply: tuple[str, str] | None = None                # (recipient, body)
     reply_requires_envelope: bool = False
     reply_fallback: tuple[str, str] | None = None       # capped text if gate closed
+    reply_due_iso: str = ""                             # not before this; "" is now
 
 
 @dataclass(frozen=True)
@@ -445,7 +446,7 @@ class CFStore:
                 "fence, lease_until, next_attempt_at, updated_at) "
                 f"SELECT ?,?,?,'pending',0,0,0,?,? WHERE {gate} "
                 f"AND {fresh} AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=?)",
-                mid, recipient, body, plan.now_iso, plan.now_iso, mid, mid, mid)
+                mid, recipient, body, plan.reply_due_iso or plan.now_iso, plan.now_iso, mid, mid, mid)
         if plan.reply_fallback is not None:
             recipient, body = plan.reply_fallback
             add("reply_fallback",
@@ -557,6 +558,15 @@ class CFStore:
                 "AND state='sending'",
                 state, iso_z(now), reason, wamid, message_id, int(fence))
         return _changes(result) == 1
+
+    async def drop_waiting_reply(self, message_id: str, now: datetime) -> bool:
+        """The laptop answered this one itself. False when a reply already left."""
+        await self._run(
+            "UPDATE outbox SET state='dead', recipient='', body='', updated_at=?, "
+            "reason='answered_by_laptop' WHERE message_id=? AND state='pending'",
+            iso_z(now), message_id)
+        row = await self.reply_row(message_id)
+        return row is None or row["reason"] == "answered_by_laptop"
 
     async def recover_stale_replies(self, now: datetime) -> int:
         """A send interrupted by a crash may or may not have left: never

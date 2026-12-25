@@ -2,7 +2,8 @@
 
 The laptop collects the owner's messages, tidies up after itself and answers.
 Every request is signed with a key only the two of them hold, is good for two
-minutes, and can do five things. Nothing here can message anyone but the owner.
+minutes, and can do six things. It can message the owner, and people who wrote to
+the number themselves in the last 24 hours; nobody else.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import hashlib
 import hmac
 import json
 from datetime import UTC, datetime
+
+from .envelope import unseal
 
 PATH = "/laptop"
 HEADER = "x-elaria-signature"
@@ -67,11 +70,25 @@ async def handle(method: str, headers: dict, body: bytes, *, deps, now: datetime
         elif do == "say":
             # To the owner only; the 24-hour window and the daily cap still hold.
             text, key = str(ask.get("text") or "").strip()[:1500], str(ask.get("key") or "")
-            if not text or not key:
+            if not text or not key or not deps.config.owner_texts:
                 return 400, b"bad request"
             await deps.transport.send_service_reply(
                 deps.config.owner_e164, text, now=now, attempt_key=f"laptop:{key[:100]}")
             made = {}
+        elif do == "answer":
+            # A guest: only the number sealed when they wrote. The line queued for
+            # them is dropped first, so they never get both.
+            text, key = str(ask.get("text") or "").strip()[:1500], str(ask.get("key") or "")
+            ids = [str(i)[:200] for i in (ask.get("ids") or [])][:20]
+            number = unseal(str(ask.get("to") or ""), str(ask.get("id") or ""), deps.config.mac_key)
+            if not text or not key or not number:
+                return 400, b"bad request"
+            left = [i for i in ids if not await deps.store.drop_waiting_reply(i, now)]
+            if ids and len(left) == len(ids):       # the plain line beat her to it
+                made = {"sent": False}
+            else:
+                await deps.transport.send_service_reply(number, text, now=now, attempt_key=f"guest:{key[:100]}")
+                made = {"sent": True}
         else:
             return 400, b"bad request"
     except (binascii.Error, UnicodeError):

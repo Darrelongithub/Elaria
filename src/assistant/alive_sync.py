@@ -372,6 +372,7 @@ class IngestResult:
     quarantined: list[dict] = field(default_factory=list)
     deferred: list[dict] = field(default_factory=list)   # unreadable now; retried
     skipped_known: int = 0
+    guests: list[dict] = field(default_factory=list)     # what other people wrote
     receipt: str | None = None
 
     def as_dict(self) -> dict:
@@ -420,8 +421,12 @@ def _quarantine(config: AliveSyncConfig, state: AliveSyncState, name: str,
 
 
 def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
-           *, now: datetime | None = None) -> IngestResult:
-    """Drain the inbox into the EXISTING approval path. Idempotent."""
+           *, now: datetime | None = None, owner_texts: bool = True) -> IngestResult:
+    """Drain the inbox into the EXISTING approval path. Idempotent.
+
+    ``owner_texts`` False: nobody on the line is the owner, so an instruction
+    is only something a guest said and never becomes a job.
+    """
     now = now or datetime.now(UTC)
     result = IngestResult()
 
@@ -478,7 +483,17 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
             result.expired.append(item)
             continue
 
-        if kind == "instruction":
+        if kind != "instruction" or not owner_texts:
+            result.guests.append({
+                "id": message_id, "who": str(envelope.get("from_hash") or ""), "name": str(envelope.get("name") or ""),
+                "said": str((envelope.get("said") or envelope.get("body")) if kind != "unsupported" else ""),
+                "to": str(envelope.get("reply_to") or ""), "sent_at": envelope.get("sent_at"),
+                # What an older service sends says nothing; it answered by itself.
+                "waiting": kind == "instruction" or envelope.get("waiting") is True})
+        if kind == "instruction" and not owner_texts:
+            state.note_message(message_id)
+            state.note_ingested(name, envelope.get("seq"))
+        elif kind == "instruction":
             body = str(envelope.get("body", ""))
             # crash between enqueue and ledger: the job already exists
             if message_id and _already_queued(cloud_queue, message_id):

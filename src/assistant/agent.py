@@ -39,6 +39,8 @@ WORKERS = ({"model": "openai/gpt-oss-120b", "url": GROQ, "key": "ELARIA_GROQ_API
 #: Putting loose speech into her commands: as good as Gemini at it in a third
 #: of the time, and kept out of WORKERS so jobs can't use up its day.
 TRANSLATOR = ({"model": "openai/gpt-oss-20b", "url": GROQ, "key": "ELARIA_GROQ_API_KEY"},)
+#: Answering people who text her number: the good one, then whichever is left.
+RECEPTION = (*WORKERS, *TRANSLATOR)
 #: Google keeps her voice and personality, designs pages, and steps in for Groq.
 DESIGNERS = tuple({"model": m, "url": GOOGLE, "key": "GEMINI_API_KEY"} for m in (
     # Free plan: about 20 requests a day each, so a job leans on several.

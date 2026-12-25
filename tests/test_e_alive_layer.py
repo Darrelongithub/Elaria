@@ -242,7 +242,7 @@ def test_stranger_never_list_refusal_then_mute(tmp_path):
     config, store, backend, transport = make_setup(tmp_path,
                                                    mute_after_never_list_hits=3)
     payload = lambda i: meta_payload(STRANGER, f"wamid.nl{i}",
-                                     "send email to my bank")
+                                     "change his wifi password")
     for i in range(3):
         post(config, store, backend, transport, payload(i))
     # 4th message: muted, fixed line
@@ -250,7 +250,7 @@ def test_stranger_never_list_refusal_then_mute(tmp_path):
          meta_payload(STRANGER, "wamid.nl3", "are you still there"))
     texts = [m["text"] for m in transport.sent]
     assert sum("I leave this with him" in t or "leave this with him" in t for t in texts) >= 1
-    assert any("don't send messages" in t for t in texts)
+    assert any("Settings are his" in t for t in texts)
 
 
 def test_stranger_memory_probe_deflected(tmp_path):

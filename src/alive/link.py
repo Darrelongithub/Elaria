@@ -59,5 +59,10 @@ class LinkBackend:
         """A WhatsApp message to the owner, and to nobody else."""
         self._ask("say", text=text, key=key)
 
+    def answer(self, text: str, *, to: str, mid: str, key: str, ids=()) -> bool:
+        """To a guest who wrote. `ids`: the messages this answers; none when it is a later word.
+        False when the plain line had already gone out."""
+        return bool(self._ask("answer", text=text, to=to, id=mid, key=key, ids=list(ids)).get("sent"))
+
     def describe(self) -> dict:
         return {"backend": self.name, "kind": "worker"}

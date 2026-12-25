@@ -15,10 +15,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from alive.link import LinkBackend, keys
+from alive.sync import SyncRemoteUnreachable
 
 from . import helper, tooluse, workings
 from .alive_sync import AliveSyncConfig, AliveSyncState, ingest, prune_remote
 from .journal_log import log_event
+from .reception import URGENT
 
 #: Kinds of `desk.Step` a WhatsApp message may use without a yes.
 FROM_THE_PHONE = frozenset({"remind", "reminders", "reminded"})
@@ -59,11 +61,13 @@ def _late(sent_at, most_s: float = 900) -> bool:
 
 
 class PhoneLine:
-    def __init__(self, url: str, key_file: Path, state_dir: Path, *, desk, queue, store, backend=None, chat=None):
+    def __init__(self, url: str, key_file: Path, state_dir: Path, *, desk, queue, store, backend=None, chat=None,
+                 reception=None, owner_texts: bool = True):
         held = keys(key_file)
         self.desk, self.queue, self.store = desk, queue, store
         #: Answers what is only conversation; None keeps it all for the laptop.
         self.chat = chat
+        self.reception, self.owner_texts = reception, owner_texts
         self.backend = backend or LinkBackend(url, held.get("ALIVE_MAC_KEY", ""))
         self.config = AliveSyncConfig(
             state_dir=state_dir, mac_key=held.get("ALIVE_MAC_KEY", ""),
@@ -77,9 +81,12 @@ class PhoneLine:
             # Reading first keeps an idle round to one request.
             if not any(not state.already_seen(name) for name in self.backend.list("inbox")):
                 return []
-            got = ingest(self.backend, self.queue, self.config, state)
+            got = ingest(self.backend, self.queue, self.config, state, owner_texts=self.owner_texts)
             told = [self._answer(item) for item in got.queued]
-            told += [{"kind": "plan", "text": "Someone left you a plan on WhatsApp.", "plan": p} for p in got.proposals]
+            if self.reception is not None:
+                told += self._guests(got.guests)
+            else:
+                told += [{"kind": "plan", "text": "Someone left you a plan on WhatsApp.", "plan": p} for p in got.proposals]
             try:
                 prune_remote(self.backend, self.config, state)
             except Exception as exc:        # tidying can wait
@@ -87,6 +94,52 @@ class PhoneLine:
             return told
         finally:
             state.close()
+
+    def _guests(self, items: list[dict]) -> list[dict]:
+        """One answer to each person, however many messages they sent in a row."""
+        told, people = [], {}
+        for item in items:
+            people.setdefault(item["who"], []).append(item)
+        for who, wrote in people.items():
+            last = wrote[-1]
+            texts = [i["said"].strip()[:2000] or "(sent something that isn't text, which you can't open)" for i in wrote]
+            waiting = [i for i in wrote if i["waiting"]]
+            try:
+                reply, new = self.reception.hear(who, texts, last["name"], answered=not waiting, to=(last["to"], last["id"]))
+                sent = self._write_to(last["to"], last["id"], reply, ids=[i["id"] for i in waiting]) if reply else None
+                log_event("phone.guest", verdict="noted" if sent is None else "answered" if sent else "not sent",
+                          detail=f"messages={len(wrote)} new_question={new}")
+                if new:
+                    told.append({"kind": "guest", **({"urgent": True} if reply == URGENT else {})})
+            except Exception as exc:        # one person's trouble must not cost the next their answer
+                log_event("phone.guest", level="warn", verdict="failed", detail=type(exc).__name__)
+        return told
+
+    def _write_to(self, to: str, mid: str, text: str, ids=(), key: str = "") -> bool:
+        for left in (1, 0):
+            try:
+                if not to:              # the one number an older service lets her write to
+                    self.backend.say(text, key=key or mid)
+                    return True
+                return self.backend.answer(text, to=to, mid=mid, key=key or mid, ids=ids)
+            except SyncRemoteUnreachable:
+                if not left:
+                    raise
+        return False
+
+    def tell(self, who: str, words: str) -> str:
+        """The owner's own answer to someone waiting, as they said it."""
+        person = self.reception.people[who]
+        name, (to, mid) = person["name"] or "them", person.get("to") or ("", "")
+        try:
+            gone = self._write_to(to, mid, f"{self.reception.owner} says: {words}", key=f"{mid}:{len(person['turns'])}:{int(person['at'])}")
+        except Exception as exc:
+            log_event("phone.tell", level="warn", verdict="not sent", detail=type(exc).__name__)
+            return (f"That didn't reach {name}. WhatsApp only lets me write within a day of their last message, "
+                    "or the line may be down. I kept their question.")
+        if gone:
+            self.reception.told(who, words)
+        return f"Told {name} on WhatsApp: {words}" if gone else f"That didn't reach {name}."
 
     def _answer(self, item: dict) -> dict:
         said = str(item["body"]).strip()

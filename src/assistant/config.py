@@ -814,6 +814,7 @@ DEFAULTS: dict = {
         "enabled": False,
         "url": "",
         "every_s": 5,
+        "owner_texts": True,
     },
     # Plain-code actions on this laptop (desk.py): find and open files, apps,
     # sound, brightness, media, reminders, playbooks. Off by default.

@@ -36,6 +36,8 @@
   "vars": {
     // Non-secret caps only (defaults shown; AliveConfig enforces ceilings).
     // The owner number and every credential are Worker *secrets* — see README.
+    // "false" treats every number as a guest, the owner's included.
+    "ALIVE_OWNER_TEXTS": "true",
     "ALIVE_PAID_TEMPLATES_ENABLED": "false",
     "ALIVE_MAX_TEMPLATES_PER_DAY": "3",
     "ALIVE_MAX_TEMPLATES_PER_MONTH": "30",

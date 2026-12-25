@@ -594,6 +594,16 @@ def notify_lock(on: bool, run=subprocess.run) -> None:
         return                          # the tone already said it
 
 
+def notify_guest(urgent: bool = False, run=subprocess.run) -> None:
+    """Someone on WhatsApp needs an answer. Fixed words: theirs stay off the screen."""
+    try:
+        run(["notify-send", "-a", "Elaria", "-h", "string:x-canonical-private-synchronous:elaria-guest",
+             "-u", "critical" if urgent else "normal",
+             "Someone says it's urgent" if urgent else "Someone texted Elaria", "Ask her: who texted me?"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
 def notify_reminder(run=subprocess.run) -> str:
     """Show that a reminder is due. '' when shown, else why not.
 

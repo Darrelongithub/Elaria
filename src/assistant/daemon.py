@@ -655,6 +655,7 @@ class Daemon:
                 mind.note = lambda model, how, took: log_event(
                     "helper.coach", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._translator = agent.Brain(agent.TRANSLATOR if self.helper.ready() else ())
+        self._receptionist = agent.Brain(agent.RECEPTION if self.helper.ready() else ())
         self._translator.note = lambda model, how, took: log_event(
             "tooluse.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._nus_pointer = Pointer(
@@ -3631,7 +3632,10 @@ class Daemon:
         try:
             line = PhoneLine(str(settings.get("url") or ""), self.config.config_path.parent / "whatsapp.env",
                              self.config.data_dir / "whatsapp-line", desk=self.desk, queue=self.cloud_queue,
-                             store=self.store, chat=partial(self._phone_chat_wait, asyncio.get_running_loop()))
+                             store=self.store, chat=partial(self._phone_chat_wait, asyncio.get_running_loop()),
+                             reception=self._reception_desk(asyncio.get_running_loop()),
+                             owner_texts=settings.get("owner_texts") is not False)
+            self._phone = line
         except Exception as exc:
             log_event("phone.line", level="error", verdict="off", detail=type(exc).__name__)
             return
@@ -3651,6 +3655,36 @@ class Daemon:
             # Quicker while they are texting back and forth.
             pace = min(2.0, every) if not failed and time.monotonic() - talked < 180 else every
             await asyncio.sleep(min(600.0, pace * 2 ** min(failed, 5)))
+
+    _phone = None
+
+    def _reception_desk(self, loop):
+        from .reception import Reception
+
+        def think(prompt: str) -> str:
+            return asyncio.run_coroutine_threadsafe(self._reception_words(prompt), loop).result(25)
+        return Reception(self.config.data_dir / "whatsapp-line" / "guests.json", self.desk._owner().split()[0], think)
+
+    async def _reception_words(self, prompt: str) -> str:
+        """The words for a guest. The prompt is all it gets: no memory, no chat, no tools."""
+        if self.config.gemini_mode == "live" and (got := await self._receptionist.at_once(prompt, 6.0)):
+            return got[0]
+        made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 12)
+        return str(made.text or "")
+
+    async def _for_guests(self, text: str) -> str | None:
+        """"Who texted me?" and "tell Brian I'm free at 6"; None for anything else."""
+        from .reception import for_owner
+
+        if self._phone is None or self._phone.reception is None or (asked := for_owner(text, self._phone.reception)) is None:
+            return None
+        do, people, words = asked
+        if do == "list":
+            return ("That's private. Ask me when we're alone." if self.disclosure.company()
+                    else self._phone.reception.summary())
+        if len(people) > 1:
+            return f"Which one: {' or '.join(p['name'] or 'the one with no name' for _, p in people[:4])}?"
+        return await asyncio.to_thread(self._phone.tell, people[0][0], words)
 
     def _phone_chat_wait(self, loop, said: str) -> str:
         """`_phone_chat`, for the thread that collects the messages."""
@@ -3675,6 +3709,11 @@ class Daemon:
 
     async def _phone_news(self, news: dict) -> None:
         """Shown, never spoken: it can come at any hour."""
+        if news["kind"] == "guest":
+            from .initiative import notify_guest
+
+            await asyncio.to_thread(notify_guest, bool(news.get("urgent")))
+            return
         if news["kind"] == "chat":
             self.sessions.append("user", news["said"], channel="phone", ts=iso_now())
             self.sessions.append("assistant", news["text"], channel="phone", via="gemini", ts=iso_now())
@@ -7366,6 +7405,7 @@ class Daemon:
             from .phone_line import held_request
 
             asked, answer = held_request(route_text, self.store)
+            answer = answer or await self._for_guests(route_text)
             if answer:
                 reply, via = answer, DESK_VIA
             route_text = asked or route_text

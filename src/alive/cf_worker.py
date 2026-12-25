@@ -165,6 +165,7 @@ def config_from_env(env) -> AliveConfig:
         wa_token=str(_env_get(env, "ALIVE_WA_TOKEN", "")),
         wa_app_secret=str(_env_get(env, "ALIVE_WA_APP_SECRET", "")),
         verify_token=str(_env_get(env, "ALIVE_VERIFY_TOKEN", "")),
+        owner_texts=_env_bool(env, "ALIVE_OWNER_TEXTS", True),
         paid_templates_enabled=_env_bool(env, "ALIVE_PAID_TEMPLATES_ENABLED", False),
         max_templates_per_day=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_DAY", 3),
         max_templates_per_month=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_MONTH", 30),
@@ -176,7 +177,7 @@ def config_from_env(env) -> AliveConfig:
         metadata_retention_days=_env_int(env, "ALIVE_METADATA_RETENTION_DAYS", 30),
         owner_messages_per_day=_env_int(env, "ALIVE_OWNER_MESSAGES_PER_DAY", 200),
         stranger_turns_per_day_per_sender=_env_int(
-            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 20),
+            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 40),
         stranger_messages_per_month=_env_int(
             env, "ALIVE_STRANGER_MESSAGES_PER_MONTH", 800),
         late_grace_seconds=_env_int(env, "ALIVE_LATE_GRACE_SECONDS", 30 * 60),
@@ -608,7 +609,8 @@ async def _handle_cf_message(message: dict, deps: CFDeps, now: datetime) -> dict
         envelope=envelope_field, envelope_gate=gate,
         reply=reply_field,
         reply_requires_envelope=commit.envelope is not None,
-        reply_fallback=fallback_field)
+        reply_fallback=fallback_field,
+        reply_due_iso=iso_z(now + timedelta(seconds=commit.reply_wait_s)) if commit.reply_wait_s else "")
 
     acceptance = await deps.store.accept_batch(plan)
     if acceptance.fingerprint != fingerprint:
@@ -800,9 +802,10 @@ async def handle_scheduled(deps: CFDeps, now: datetime | None = None) -> dict:
         ("reminder_logs", lambda: push_ready_logs(
             config=config, store=deps.store, backend=deps.backend,
             logger=deps.logger, now=now)),
-        ("reminders", lambda: reminders_tick(
+        # With no owner on the line, nothing of the owner's goes to that number.
+        *([("reminders", lambda: reminders_tick(
             backend=deps.backend, config=config, store=deps.store,
-            transport=deps.transport, logger=deps.logger, now=now)),
+            transport=deps.transport, logger=deps.logger, now=now))] if config.owner_texts else []),
         ("heartbeat", lambda: _heartbeat_if_due(deps, now)),
         ("purge", lambda: deps.store.purge(
             now, content_hours=config.content_retention_hours,
