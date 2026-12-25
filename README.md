@@ -278,8 +278,8 @@ No model call for any of these, and each reply reports what was checked afterwar
   kept in the job's folder under `~/Elaria Jobs`.
   A stronger model plans each job, helps when it is stuck and checks the result; what
   went wrong is kept as a short lesson in `lessons.jsonl` for the next job like it.
-  With `open_models` and an `OPENROUTER_API_KEY`, OpenRouter's big free models do that
-  for jobs that touch nothing of yours. The others go to Google.
+  Google's models do that. With `open_models` and an `OPENROUTER_API_KEY`, OpenRouter's
+  free models step in when those are used up, only for jobs that touch nothing of yours.
 - **Your old chats** (`scripts/learn_from_chats.py`): ordinary things she can use when she
   talks to you. Health, love, faith, family and money sit in a separate table no model
   is given: ask "what did I say about my health" and she opens them in a window here.

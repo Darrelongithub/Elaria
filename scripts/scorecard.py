@@ -199,7 +199,7 @@ async def main(names: list[str], plain: bool) -> None:
             minds = [her.brain, her.designer]
             if not plain:
                 her.coach = coach.Coach(Path(temp) / "lessons.jsonl", personal=lambda _t: False, share=share)
-                minds += filter(None, (her.coach.open, her.coach.own))
+                minds += filter(None, (her.coach.own, her.coach.open, her.coach.last))
             for mind in minds:
                 mind.note = lambda model, how, took: log.append((model, how, round(took, 1)))
             faults, began = [], time.monotonic()

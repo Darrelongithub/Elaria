@@ -108,18 +108,28 @@ class Brain:
     async def think(self, messages: list[dict], tools: list[dict], spare: Brain | None = None) -> dict:
         """The next step. `spare` is asked when the usual ones are used up for
         longer than is worth waiting, before Google's few requests are."""
-        if spare is not None and spare.brains:
-            first = [b for b in self.brains if b["url"] == self.brains[0]["url"]] if self.brains else []
-            soonest = min((self._rest.get(b["model"], 0) - time.monotonic() for b in first if fit(messages, b.get("room")) is not None),
-                          default=1e9)
-            if soonest > self.WORTH_WAITING_S:
-                for brain in spare.brains:
-                    if spare._rest.get(brain["model"], 0) > time.monotonic():
-                        continue
-                    message = await spare._ask(brain, messages, tools, self.START_S * 2)
-                    if message is not None and not cut_short(message):
-                        return message
-        return await self._think(messages, tools)
+        if spare is None or not spare.brains:
+            return await self._think(messages, tools)
+        first = [b for b in self.brains if b["url"] == self.brains[0]["url"]] if self.brains else []
+        soonest = min((self._rest.get(b["model"], 0) - time.monotonic() for b in first if fit(messages, b.get("room")) is not None),
+                      default=1e9)
+        if soonest > self.WORTH_WAITING_S and (message := await self._borrow(spare, messages, tools)):
+            return message
+        try:
+            return await self._think(messages, tools)
+        except NoBrain:                 # they ran out just now
+            if message := await self._borrow(spare, messages, tools):
+                return message
+            raise
+
+    async def _borrow(self, spare: Brain, messages: list[dict], tools: list[dict]) -> dict | None:
+        for brain in spare.brains:
+            if spare._rest.get(brain["model"], 0) > time.monotonic():
+                continue
+            message = await spare._ask(brain, messages, tools, self.START_S * 2)
+            if message is not None and not cut_short(message):
+                return message
+        return None
 
     async def _think(self, messages: list[dict], tools: list[dict]) -> dict:
         until = time.monotonic() + self.GIVE_UP_S
@@ -242,8 +252,10 @@ class Brain:
                 rest, self._slipped = 1.0, brain["model"]       # it fumbled one call; the next may be fine
             elif reply.status_code == 413:
                 rest = 20.0
-            elif "PerDay" in why:
+            elif "PerDay" in why or "free-models-per-day" in why:
                 rest = 1800.0
+            elif '"limit_source":"upstream' in why:     # everybody's free model is full, and asking again costs
+                rest = 600.0
             elif reply.status_code == 429 and (wait := _asked_to_wait(reply, why)) is not None:
                 rest = wait
             elif reply.status_code in (400, 401, 403, 404) or "limit: 0" in why:

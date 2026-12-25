@@ -2,7 +2,7 @@
 
 The worker (Groq) is quick but small. Three or four questions a job go to a
 bigger model instead: how to go about it, what to try when it is stuck, and
-whether the result is what was asked. What went wrong is kept as a short lesson
+whether the result is what was asked: Google first, then OpenRouter. What went wrong is kept as a short lesson
 for the next job like it.
 
 Who gets asked is decided here, by code. OpenRouter's free models are big, but
@@ -26,10 +26,11 @@ from .agent import DESIGNERS, WORKERS, Brain, Work, _words
 OPENROUTER = "https://openrouter.ai/api/v1"
 #: 50 requests a day between them on a free account, 1,000 once $10 was ever paid.
 OPEN = tuple({"model": m, "url": OPENROUTER, "key": "OPENROUTER_API_KEY", "effort": "medium"} for m in (
-    "z-ai/glm-5.3:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-super-vl:free"))
+    "z-ai/glm-5.3:free", "nvidia/nemotron-3.5-super-vl:free"))
 #: Google's good ones run out by midday; the worker's own model, made to think hard
 #: and shown only the result, still catches more than it does while working.
-OWN = tuple({**b, "effort": "medium"} for b in DESIGNERS[:-1]) + ({**WORKERS[0], "effort": "high"},)
+OWN = tuple({**b, "effort": "medium"} for b in DESIGNERS[:-1])
+LAST = ({**WORKERS[0], "effort": "high"},)
 
 _KINDS = frozenset("spreadsheet page website report chart quiz email presentation slides timetable table essay script game app "
                    "animation research tests expenses plan summary".split())
@@ -77,6 +78,7 @@ class Coach:
 
     def __init__(self, notes: Path, *, personal: Callable[[str], bool], share: bool = False,
                  open_brain: Brain | None = None, own_brain: Brain | None = None):
+        self.last = None if own_brain else Brain(LAST)
         self.notes, self.personal = notes, personal
         self.open = open_brain or (Brain(OPEN) if share else None)
         self.own = own_brain or Brain(OWN)
@@ -103,7 +105,8 @@ class Coach:
     async def _ask(self, prompt: str, share: bool, within: float) -> str:
         try:
             async with asyncio.timeout(self.WHOLE_S):
-                for brain in ([self.open] if share and self.open else []) + [self.own]:
+                # Google's did best on the scorecard; the free crowd is often too busy to answer.
+                for brain in filter(None, (self.own, self.open if share else None, self.last)):
                     if got := await brain.at_once(prompt, within):
                         return re.sub(r"<think>.*?</think>", "", got[0], flags=re.DOTALL).strip()
         except TimeoutError:

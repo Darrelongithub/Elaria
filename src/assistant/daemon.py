@@ -620,7 +620,7 @@ class Daemon:
             "helper.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self.helper.designer.note = self.helper.brain.note
         if self.helper.coach is not None:
-            for mind in filter(None, (self.helper.coach.open, self.helper.coach.own)):
+            for mind in filter(None, (self.helper.coach.own, self.helper.coach.open, self.helper.coach.last)):
                 mind.note = lambda model, how, took: log_event(
                     "helper.coach", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._translator = agent.Brain(agent.TRANSLATOR if self.helper.ready() else ())

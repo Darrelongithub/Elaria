@@ -57,12 +57,12 @@ async def test_an_ordinary_job_is_planned_and_checked_by_the_big_free_models(tmp
     assert await agent.work(worker, "p", job.asked, job) == "Your notes are ready."
     assert "Name three types" in worker.seen[0][-1]["content"]
     assert "1883" in worker.seen[2][-1]["content"]
-    assert len(big.sent) == 2 and "Krakatoa, 1983" in big.sent[1] and mind.own.sent == []
+    assert len(big.sent) == 2 and "Krakatoa, 1983" in big.sent[1]
 
 
 @pytest.mark.parametrize("why", ["touched", "their name", "private words"])
 async def test_nothing_of_theirs_goes_to_the_open_models(tmp_path, why):
-    big, own = Mind("x"), Mind("OK", "OK")
+    big, own = Mind("x"), Mind()
     asked = "write notes on what my doctor said" if why == "private words" else "write notes about volcanoes"
     job = work(tmp_path, asked, own=agent._words("Zorblat"), touched=why == "touched")
     (job.folder / "notes.md").write_text("By Zorblat" if why == "their name" else "Lava")
@@ -80,9 +80,14 @@ def test_using_anything_of_theirs_marks_the_job(tmp_path, tool):
     assert job.touched
 
 
-async def test_a_plan_for_their_own_files_is_not_asked_of_the_open_models(tmp_path):
+async def test_google_is_asked_first(tmp_path):
     big, own = Mind("x"), Mind("plan")
-    assert await coach_with(tmp_path, big, own).plan(work(tmp_path, library=object()), ["run"]) == "plan"
+    assert await coach_with(tmp_path, big, own).plan(work(tmp_path), ["run"]) == "plan" and big.sent == []
+
+
+async def test_a_plan_for_their_own_files_is_not_asked_of_the_open_models(tmp_path):
+    big, own = Mind("x"), Mind()
+    assert await coach_with(tmp_path, big, own).plan(work(tmp_path, library=object()), ["run"]) == ""
     assert big.sent == []
 
 
@@ -168,4 +173,17 @@ async def test_open_models_do_the_work_only_when_groq_is_out_and_the_job_is_clea
     assert bool(big.got) is (by == "open") and mind._lent[1] == (by == "open")
     mind._lent = (mind._lent[0] or agent.time.strftime("%j"), mind.LEND)
     assert mind.worker(job, messages) is None               # the rest of the day is for checking
+    await client.aclose()
+
+
+async def test_when_everyone_runs_out_at_once_the_open_models_are_still_tried(tmp_path, monkeypatch):
+    monkeypatch.setenv("K", "k")
+    out, big = Line(429), Line(200, "open")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: (big if r.url.host == "big" else out)(r)))
+    brain = agent.Brain([{"model": "g", "url": "http://groq", "key": "K"}, {"model": "o", "url": "http://own", "key": "K"}], client=client)
+    mind = coach_with(tmp_path, agent.Brain([{"model": "b", "url": "http://big", "key": "K"}], client=client))
+    job, messages = work(tmp_path), [{"role": "user", "content": "volcanoes"}]
+    assert (await brain.think(messages, [], mind.worker(job, messages)))["content"] == "open"
+    with pytest.raises(agent.NoBrain):
+        await brain.think(messages, [])
     await client.aclose()
