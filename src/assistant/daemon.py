@@ -325,6 +325,12 @@ def _int_param(params: dict, name: str) -> int:
             f"parameter {name!r} must be an integer, got {value!r}") from exc
 
 
+#: Asked for now; one with a time in it is kept by the desk.
+_BRIEF_NOW = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|elaria|please|so|good morning)[\s,.]+)*(?:(?:what(?:'s|\s+is)\s+(?:my|the)|(?:give me|read me|tell me|do)\s+(?:my|the|a))\s+(?:(?:morning|daily)\s+)?brief(?:ing)?|"
+    r"brief me|(?:my\s+)?(?:morning|daily)\s+brief(?:ing)?)(?:\s+(?:please|now|today))*[\s.?!]*$", re.IGNORECASE)
+
+
 class Daemon:
     def __init__(self, config: Config):
         self.config = config
@@ -609,12 +615,13 @@ class Daemon:
         self.mailbox = None
         if config.section("mail").get("enabled") is True:
             self.mailbox = mailbox.Mailbox(config.socket_path.parent / "mail.sock", config.section("mail").get("read") or [],
-                                           personal=self.knows.personal)
+                                           personal=self.knows.personal, wake=mailbox.wake_profiles)
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
         self.helper.about = lambda: self.knows._file("about.md")
         self.helper.rules = self.learned.rules
         if self.helper.ready():
+            self.desk.is_job = helper.is_job
             self.helper.coach = coach.Coach(config.data_dir / "lessons.jsonl", personal=self.knows.personal,
                                             share=config.section("helper").get("open_models") is True)
         if config.section("helper").get("your_files") is True:
@@ -3301,6 +3308,8 @@ class Daemon:
             return self.helper.progress(), DESK_VIA, None
         if self.helper.coach is not None and helper.UNHAPPY.match(text):
             await asyncio.to_thread(self.helper.coach.complaint, text)
+        if any(step.kind == "schedule" for step in self.desk.parse(text) or []):
+            return None                     # the desk keeps it for its time
         if not helper.is_job(text):
             return None
         if offline:
@@ -3589,9 +3598,75 @@ class Daemon:
         else:
             self.store.close_reminders([reminder["id"]], status)
 
+    async def _do_scheduled(self, reminder: dict) -> None:
+        """A job or brief whose time has come. If she can't now, ten minutes later."""
+        brief, late = reminder["kind"] == "brief", time.time() - reminder["due"]
+        if brief and late > 6 * 3600:           # a morning brief at night is no use
+            self._finish_reminder(reminder, "failed")
+            return
+        busy = (is_halted(self.config.socket_path.parent) or self.showoff.status().get("active")
+                or self.mode_manager.status(refresh=False).is_offline)
+        if not busy and not brief:
+            try:
+                job = self.helper.begin(reminder["text"])
+            except RuntimeError:
+                busy = True
+            else:
+                self._finish_reminder(reminder, "done")
+                self._track_task(asyncio.create_task(self._finish_job(job)))
+                log_event("helper.started", detail=f"job={job.number}; scheduled")
+                return
+        if busy:
+            if self.store.retry_reminder(reminder["id"], time.time() + 600) >= 36:
+                self._finish_reminder(reminder, "failed")
+                await self._tell("I couldn't get to something you scheduled. Ask me what's scheduled.")
+            return
+        self._finish_reminder(reminder, "done")
+        if self.disclosure.company():
+            await self._tell("Your brief is ready. Ask me for it when you're alone.")
+            return
+        self._track_task(asyncio.create_task(self._say_brief()))
+
+    async def _say_brief(self) -> None:
+        text = await self._brief()
+        self.sessions.append("assistant", text, channel="job", via="gemini-file", ts=iso_now())
+        await self._tell(text)
+
+    async def _brief(self, *, offline: bool = False) -> str:
+        """Today from her own notes, then what the unread mail means. Mail goes to Google only."""
+        now = datetime.now()
+        parts, ends = [f"It's {now:%A, %-d %B}."], now.replace(hour=23, minute=59, second=59).timestamp()
+        today = [r for r in self.store.reminders(due_by=ends) if r["kind"] != "brief"]
+        if today:
+            parts.append("Today: " + "; ".join(
+                f"{r['text']} at {datetime.fromtimestamp(r['due']):%-I:%M %p}" for r in today[:8]) + ".")
+        else:
+            parts.append("No reminders today.")
+        if self.mailbox is not None and self.mailbox.wanted and not offline:
+            letters, held, missing = await self.mailbox.unread(whole=True)
+            if letters:
+                try:
+                    result = await self._generate(mailbox.ask_about(
+                        letters, today=f"{now:%A %-d %B %Y}", owner=self.helper.owner), purpose="user_turn", is_user_turn=True)
+                    parts.append(str(result.text or "").strip() or "I couldn't sum up your mail.")
+                except Exception as exc:
+                    log_event("brief.failed", level="warn", detail=type(exc).__name__)
+                    parts.append(f"You have {len(letters)} unread emails, but I couldn't sum them up.")
+            elif not missing:
+                parts.append("No new mail.")
+            if held:
+                parts.append(f"{held} more {'looks' if held == 1 else 'look'} private, so I left {'it' if held == 1 else 'them'} to you.")
+            if missing:
+                parts.append(f"I couldn't reach {len(missing)} of your mail accounts. Chrome may be closed.")
+            log_event("brief.made", detail=f"letters={len(letters)}; held={held}; missing={len(missing)}")
+        return " ".join(parts)
+
     async def _deliver_reminder(self, reminder: dict) -> None:
         from .initiative import notify_reminder
 
+        if reminder.get("kind"):
+            await self._do_scheduled(reminder)
+            return
         late = time.time() - reminder["due"]
         text = ("You have a reminder." if self.disclosure.company()
                 else reminder["text"][:1].upper() + reminder["text"][1:] + ".")
@@ -7010,6 +7085,13 @@ class Daemon:
             job = await self._job_for(route_text, prior_turns, offline=connectivity.is_offline)
             if job is not None:
                 reply, via, model = job
+
+        if (reply is None and speaker == "owner" and self.desk.enabled and not params.get("errand")
+                and not unparsed_command and _BRIEF_NOW.match(route_text)):
+            if self.disclosure.company():
+                reply, via = "Your brief is private. Ask me when we're alone.", DESK_VIA
+            else:
+                reply, via = await self._brief(offline=connectivity.is_offline), "gemini-file"
 
         # Things nothing in this build can do are answered here, not improvised
         # by a model that would say "Done." (honesty.py). A question about the

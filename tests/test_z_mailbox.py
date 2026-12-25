@@ -34,6 +34,10 @@ async def profile(line, feeds, asked):
         asked.append(m["path"])
         n = int(re.search(r"/u/(\d)/", m["path"])[1])
         text = feeds[n] if n < len(feeds) else feeds[0]
+        if m["path"].endswith(f"/{n}/"):
+            text = 'GLOBALS=[1,2,3,4,5,6,7,8,9,"ab12cd34ef",1]'
+        elif "view=pt" in m["path"]:
+            text = "<title>x</title><style>p{}</style><p>Meet at <b>8:30</b></p><p>Your doctor wrote</p><div>Password: hunter2</div>"
         writer.write(json.dumps({"id": m["id"], "result": {"status": 200, "text": text}}).encode() + b"\n")
 
 
@@ -57,6 +61,20 @@ async def test_both_profiles_are_read_and_only_named_accounts_come_back(tmp_path
     assert held == 3 and missing == ["gone@gmail.com"]
     assert seen == ["me@school.example", "spare@gmail.com"]
     assert all(path.endswith("/feed/atom") for path in asked) and private
+
+
+async def test_a_whole_mail_loses_only_its_private_lines(tmp_path):
+    async with two(tmp_path) as (box, asked):
+        letters, held, _missing = await box.unread(whole=True)
+        assert [one.body for one in letters] == ["Meet at 8:30"] and held == 3
+        assert "8:30" in mailbox.ask_about(letters, today="Friday", owner="Sam")
+        assert asked[-1].endswith(f"permmsgid=msg-f:{int('19ab0', 16)}")
+
+
+async def test_a_sleeping_profile_is_woken_once(tmp_path):
+    woken = []
+    box = Mailbox(tmp_path / "m", ["me@school.example"], wake=lambda: woken.append(1) or False)
+    assert (await box.unread())[2] == ["me@school.example"] and woken == [1]
 
 
 async def test_no_chrome_is_said_not_guessed(tmp_path):

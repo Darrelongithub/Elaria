@@ -658,6 +658,14 @@ _REMINDERS = _p(r"(?:what|which|list|show(?:\s+me)?|check|do\s+i\s+have)\s+(?:ar
 _REMINDED = _p(r"what(?:'s|\s+is|\s+was|\s+were)\s+(?:my|the|that|this)\s+(?:last\s+)?(?:reminder|alarm)(?:\s+(?:for|about))?")
 _CANCEL = _p(r"(?:cancel|delete|remove|stop|clear|turn\s+off)\s+(all\s+)?(?:of\s+)?(?:my\s+|the\s+|that\s+)?"
              r"(.*?)\s*(reminders?|alarms?|timers?)(?:\s+(?:number\s+|#)?(\d+)|\s+(?:to|for|about)\s+(.+))?")
+_BRIEF = r"(?:(?:my|a|the)\s+)?(?:morning\s+|daily\s+)?(?:brief(?:ing)?)"
+_BRIEF_AT = re.compile(rf"^\W*(?:(?:give|send|read|tell)\s+me\s+{_BRIEF}|brief\s+me|(?:set\s+up\s+|start\s+|do\s+)?{_BRIEF})\W*$", _I)
+_SCHEDULED = _p(r"(?:what|which|list|show(?:\s+me)?|do\s+i\s+have)\s+(?:are\s+)?(?:any\s+|all\s+)?(?:my\s+|the\s+|your\s+)?"
+                r"(?:scheduled\s+(?:jobs|tasks|work)|(?:jobs|tasks)\s+(?:are\s+|have\s+you\s+|do\s+you\s+have\s+|do\s+i\s+have\s+)?scheduled)(?:\s+do\s+i\s+have|\s+are\s+there)?")
+_UNSCHEDULE = _p(r"(?:cancel|delete|remove|stop|clear|turn\s+off)\s+(?:(all)\s+)?(?:of\s+)?(?:my\s+|the\s+|that\s+|your\s+)?(?:"
+                 r"scheduled\s+(jobs?|tasks?)(?:\s+(?:about|to|for|on)\s+(.+))?|((?:morning\s+|daily\s+)brief(?:ing)?s?))")
+#: "an essay due by Friday", "a timetable from 8am": the time belongs to the work.
+_TIME_OF_IT = re.compile(r"\b(?:by|before|until|till|for|from|to|of|about|on|in|at|after|since|starting|starts|and|the|due|happened|happens|this|next)\W*$", _I)
 _SAVE_AS = _p(r"(?:save|remember|keep)\s+(?:that|this|it)\s+as\s+(?:a\s+playbook\s+called\s+)?(?:my\s+)?[\"']?([\w][\w \-]{1,38}?)[\"']?"
               r"(?:\s+playbook)?")
 _RUN = _p(r"(?:run|do|start|use)\s+(?:my\s+|the\s+)?(.+?)(?:\s+playbook)?")
@@ -733,6 +741,8 @@ class Desk:
         self._shown: list[dict] = []
         self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
+        #: Set by the daemon when she can do whole jobs.
+        self.is_job = lambda text: False
 
     # -- understanding ------------------------------------------------------
 
@@ -797,6 +807,12 @@ class Desk:
         name = _RUN.match(ask)
         if self.playbook(ask) or (name and self.playbook(name[1])):
             return Step("run", {"name": ask if self.playbook(ask) else name[1]})
+        if _SCHEDULED.match(ask):
+            return Step("scheduled")
+        if m := _UNSCHEDULE.match(ask):
+            return Step("unschedule", {"all": bool(m[1]) or (m[2] or "").endswith("s"), "about": m[3] or "", "brief": bool(m[4])})
+        if later := self._later(ask):
+            return Step("schedule", later)
         if _REMINDED.match(ask):
             return Step("reminded")
         if _REMINDERS.match(ask):
@@ -839,6 +855,30 @@ class Desk:
         if m := _FIND.match(ask):
             return Step("find", {"query": next(g for g in m.groups() if g)})
         return None
+
+    def _later(self, ask: str) -> dict | None:
+        """A whole job, or the brief, with a time of its own at either end."""
+        if re.search(r"\bremind(?:er)?\b|\balarm\b", ask, _I):
+            return None
+        flat = " ".join(ask.split())
+        series = parse_every(flat, self.now())
+        every, due, rest = series or (None, *parse_when(flat, self.now()))
+        rest = " ".join(rest.split()).strip(" ,.")
+        brief = bool(_BRIEF_AT.match(rest))
+        if brief and "even" not in flat.lower():     # "at 6:30" means the morning
+            series = parse_every(flat, self.now(), wake=True)
+            every, due, _ = series or (None, *parse_when(flat, self.now(), wake=True))
+        if rest == flat.strip(" ,.") or not (brief or self.is_job(rest)):
+            return None
+        # What is left must be one unbroken piece: a time from the middle is part of the work.
+        where = flat.find(rest)
+        if where < 0 or (_TIME_OF_IT.search(rest) and not brief):
+            return None
+        first = where > 0
+        if not every and not (due and (_CLOCK.search(flat) or _SPAN.search(flat))):
+            return None
+        return {"what": rest, "every": every, "due": due.timestamp() if due else None,
+                "brief": brief, "sure": first or bool(due) or brief}
 
     def _parse_open(self, target: str, *, explicit: bool) -> Step | None:
         target = target.strip().strip("\"'")
@@ -1510,6 +1550,48 @@ class Desk:
         return Result((f"{label} {when}." if alarm else f"{label}.") + note
                       if made else "That reminder didn't save.", bool(made))
 
+    def _do_schedule(self, what: str, every: str | None, due: float | None, brief: bool, sure: bool):
+        if every and every.startswith("+"):
+            return Result("Once a day is the most I'll do that by myself, my free models run out. Nothing is set.", False)
+        now = self.now()
+        at = datetime.fromtimestamp(due) if due else next_due(every, now.replace(
+            hour=7, minute=0, second=0, microsecond=0) - timedelta(days=1), now)
+        if brief and not every:
+            every = "0123456"
+        when = say_every(every, at) if every else say_when(at, now)
+
+        def keep():
+            made = self.store.add_reminder(at.astimezone().timestamp(), "morning brief" if brief else what,
+                                           every, "brief" if brief else "job")
+            self.on_reminder()
+            said = "I'll brief you" if brief else "I'll do that"
+            return Result(f"{said} {when}. The laptop has to be on, or I'll do it when it next is." if made
+                          else "That didn't save.", bool(made))
+
+        if not sure:
+            return self._confirm(f"Do you want that {when}? For just once, ask without the \"every\".", keep)
+        return keep()
+
+    def _do_scheduled(self):
+        waiting = [r for r in self.store.reminders() if r["kind"]]
+        if not waiting:
+            return "Nothing is scheduled. Try \"every Friday at 6, research new phones and make me a page\"."
+        lines = [f"{r['text']}, " + (say_every(r["every"], datetime.fromtimestamp(r["due"])) if r["every"]
+                                     else say_when(datetime.fromtimestamp(r["due"]), self.now())) for r in waiting[:6]]
+        more = f", and {len(waiting) - 6} more" if len(waiting) > 6 else ""
+        return f"{len(waiting)} scheduled: {'; '.join(lines)}{more}."
+
+    def _do_unschedule(self, all: bool, about: str, brief: bool):
+        chosen = [r for r in self.store.reminders() if r["kind"] == ("brief" if brief else "job")]
+        if wanted := set(_words(about)) - _FILLER:
+            chosen = [r for r in chosen if wanted <= set(_words(r["text"]))]
+        if not chosen:
+            return Result("Nothing like that is scheduled.", False)
+        if len(chosen) > 1 and not all and not brief:
+            return Result(f"Which one? {'; '.join(r['text'] for r in chosen[:4])}.", asked=True)
+        self.store.close_reminders([r["id"] for r in chosen], "cancelled")
+        return f"Cancelled: {_join([r['text'] for r in chosen[:4]])}."
+
     def _do_reminded(self):
         last = self.store.last_reminder()
         if last is None:
@@ -1517,7 +1599,7 @@ class Desk:
         return f"{last['text'][:1].upper()}{last['text'][1:]}, set for {datetime.fromtimestamp(last['due']):%-I:%M %p}."
 
     def _do_reminders(self):
-        waiting = self.store.reminders()
+        waiting = [r for r in self.store.reminders() if not r["kind"]]
         if not waiting:
             return "No reminders set."
         now = self.now()
@@ -1530,7 +1612,7 @@ class Desk:
         return f"{len(waiting)} set: {'; '.join(lines)}{more}."
 
     def _do_cancel(self, all: bool, id: int | None, about: str, word: str):
-        waiting = self.store.reminders()
+        waiting = [r for r in self.store.reminders() if not r["kind"]]
         if id is not None:
             chosen = [r for r in waiting if r["id"] == id]
         elif about and _words(about):

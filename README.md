@@ -285,7 +285,12 @@ No model call for any of these, and each reply reports what was checked afterwar
   is given: ask "what did I say about my health" and she opens them in a window here.
 - **Unread Gmail** (`[mail]`, `assist mail connect`): a small extension of its own, added to
   each Chrome profile with mail she should read. It can fetch Gmail and nothing else. Only
-  accounts named in `read` are looked into. Not used in a brief yet.
+  accounts named in `read` are looked into.
+- **Scheduled jobs and a brief**: "every Friday at 6pm, research new phones and make me a
+  page", "brief me every weekday at 7", "brief me" for one now. The brief is the day's
+  reminders plus what matters in unread mail; bank, login-code and private mail is only
+  counted. "What jobs are scheduled", "cancel my morning brief". What was missed while the
+  laptop was off is done when it is next on.
 - **She learns from you**: "from now on keep it short" is a rule she follows when she talks
   and works; "when I say study time, open Spotify and mute the laptop" is a phrase; "no, I
   meant Spotify" is done at once and learned the second time. Loose words she has twice

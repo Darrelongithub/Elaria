@@ -40,7 +40,7 @@ WHATSAPP_COMMANDS = (("whatsapp mum: i'm on my way", "a WhatsApp message"),)
 _AT_ONCE = frozenset({"level", "level?", "mute", "media", "screenshot", "app", "find", "latest",
                       "list", "projects", "worked", "remind", "reminders", "reminded", "path"})
 _SCREEN_AT_ONCE = frozenset({"windows", "look", "focus", "scroll"})
-_NEVER = frozenset({"unknown", "save", "drop", "run", "me", "access", "open_shown"})
+_NEVER = frozenset({"schedule", "unschedule", "unknown", "save", "drop", "run", "me", "access", "open_shown"})
 
 _SOUNDS_LIKE_A_JOB = re.compile(
     r"\b(?:loud(?:er)?|quiet(?:er)?|bright(?:er|ness)?|be up (?:by|at|before)|get me up|dim(?:mer)?|dark(?:er)?|volume|sound|mute|hear|"
