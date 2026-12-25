@@ -9,6 +9,7 @@ from assistant import tube
 from assistant.browser import Refused
 from assistant.calling import CallListener
 from assistant.daemon import Daemon
+from assistant.early_words import EarlyWords
 from assistant.honesty import honest_reply
 
 
@@ -152,3 +153,82 @@ def test_closing_waits_for_a_page_still_loading(her, monkeypatch):
     her.desk.screen = Windows()
     her.desk.opened("Your school mail", ["me@school.example"])
     assert her.desk.handle("close my school email").text == "Your school mail is closed."
+
+
+class Live:
+    """A transcriber that is sent `script`'s events after each pause."""
+
+    def __init__(self, *script):
+        self.script, self.queue = list(script), asyncio.Queue()
+
+    async def activity_start(self): ...
+    async def send_audio(self, pcm): ...
+
+    async def activity_end(self):
+        for kind, text in self.script.pop(0):
+            self.queue.put_nowait(SimpleNamespace(type=kind, text=text))
+
+    async def events(self):
+        while True:
+            yield await self.queue.get()
+
+
+async def early(monkeypatch, *script):
+    monkeypatch.setattr(EarlyWords, "SETTLE_S", 0.15)
+    monkeypatch.setattr(EarlyWords, "LAST_S", 0.6)
+
+    async def ready():
+        return Live(*script)
+
+    made = EarlyWords(asyncio.ensure_future(ready()))
+    for _ in script:
+        made.add([b"x" * 3200, None])
+        await asyncio.sleep(0.02)
+    return await made.words()
+
+
+async def test_a_cough_after_the_words_does_not_lose_them(monkeypatch):
+    assert await early(monkeypatch, [("final", "What time is it?")], []) == "What time is it?"
+
+
+async def test_words_half_heard_or_unfinished_are_waited_for(monkeypatch):
+    assert await early(monkeypatch, [("final", "Close Chrome.")], [("interim", "and op")]) == ""
+    assert await early(monkeypatch, [("final", "Remind me to")], []) == ""
+
+
+@pytest.mark.parametrize("lost", ["", "raises"])
+async def test_a_second_try_starts_before_the_first_gives_up(her, monkeypatch, lost):
+    monkeypatch.setattr(her, "SECOND_TRY_S", 0.05)
+
+    async def slow():
+        await asyncio.sleep(5)
+
+    async def again(session_id, pcm, line=None, *, last_resort=True):
+        return "Mute.", None
+
+    async def broken():
+        raise ConnectionError("no line")
+
+    monkeypatch.setattr(her, "_wake_words", again)
+    monkeypatch.setattr(her.speech.listener, "hear", lambda pcm, rate: "")
+    got = await asyncio.wait_for(her._first_words(SimpleNamespace(words=broken if lost else slow), "s", b"x"), 1)
+    assert got == ("Mute.", None)
+
+
+@pytest.mark.parametrize(("heard", "taken"), [
+    ("Volume 30.", "Volume 30."), ("Open YouTube and play me something.", "Open YouTube and play me something."),
+    ("Close my skill, Lee mail.", ""), ("Close Firefox.", ""), ("Tell mum I'm late.", ""), ("", "")])
+async def test_this_laptops_own_ears_are_only_for_simple_commands(her, monkeypatch, heard, taken):
+    monkeypatch.setattr(her.speech.listener, "hear", lambda pcm, rate: heard)
+    assert await her._heard_here(b"x") == taken
+
+
+async def test_a_dead_line_still_gets_a_simple_command_done(her, monkeypatch):
+    monkeypatch.setattr(her, "SECOND_TRY_S", 0.02)
+    monkeypatch.setattr(her.speech.listener, "hear", lambda pcm, rate: "Mute.")
+
+    async def never(*args, **more):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(her, "_wake_words", never)
+    assert await asyncio.wait_for(her._first_words(SimpleNamespace(words=never), "s", b"x"), 1) == ("Mute.", None)

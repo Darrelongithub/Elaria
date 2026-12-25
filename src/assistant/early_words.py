@@ -27,11 +27,15 @@ def sounds_finished(text: str) -> bool:
 class EarlyWords:
     #: How long to wait for the last piece once they have finished.
     LAST_S = 2.5
+    #: A cough or a door owes no words, and nothing ever says so. This long
+    #: after the last pause, with no word half heard, there are none to come.
+    SETTLE_S = 1.0
 
     def __init__(self, line):
         self._line, self._todo = line, asyncio.Queue()
         self._said: list[str] = []
         self._ended = self._after_end = 0
+        self._half_heard, self._ended_at = False, 0.0
         self._news = asyncio.Event()
         self._task = asyncio.create_task(self._run())
 
@@ -54,6 +58,7 @@ class EarlyWords:
                         self._after_end = 0
                         self._ended += 1
                         await live.activity_end()
+                        self._ended_at = asyncio.get_running_loop().time()
                         talking = False
                     continue
                 if not talking:
@@ -70,8 +75,11 @@ class EarlyWords:
             text = str(event.text or "").strip()
             if event.type == "final" and text:
                 self._said.append(text)
+                self._half_heard = False
                 self._after_end += 1
                 self._news.set()
+            elif event.type == "interim" and text:
+                self._half_heard = True
 
     def finished(self) -> bool:
         """Every word up to the last pause is here, and they sound complete."""
@@ -86,12 +94,19 @@ class EarlyWords:
         return bool(self._todo.empty() and self._ended
                     and len(self._said) >= self._ended and self._after_end)
 
+    def _settled(self) -> bool:
+        """The last sound was no speech: what came before it is the request."""
+        return bool(self._todo.empty() and self._ended and not self._half_heard
+                    and sounds_finished(self.so_far)
+                    and asyncio.get_running_loop().time() - self._ended_at >= self.SETTLE_S)
+
     async def words(self) -> str:
         """Everything said, or "" if any piece of it is missing."""
         async def all_in() -> None:
-            while not self._all_in():
+            while not (self._all_in() or self._settled()):
                 self._news.clear()
-                await self._news.wait()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._news.wait(), 0.1)
 
         waiting = asyncio.create_task(all_in())
         try:

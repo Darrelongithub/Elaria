@@ -4350,7 +4350,7 @@ class Daemon:
                 return
             confidence, known = None, True
             if early is not None:
-                text = await early.words()
+                text, confidence = await self._first_words(early, session_id, request)
                 if text:
                     self.dictation._ledger_live_session(
                         "gemini_live", len(request) / (WAKE_SAMPLE_RATE * 2), ok=True,
@@ -4359,11 +4359,8 @@ class Daemon:
                     self._wake_log("wake.early_failed", session_id=session_id)
             else:
                 self._track_task(asyncio.create_task(self._warm_voice()))
-            if not text:
-                # Two live tries heard nothing: a third, slower one won't either.
-                text, confidence = await self._wake_words(
-                    session_id, request, line if early is None else None,
-                    last_resort=early is None)
+            if not text and early is None:
+                text, confidence = await self._wake_words(session_id, request, line)
             self._wake_log("wake.words", session_id=session_id, early=early is not None,
                            ms=round((time.monotonic() - started) * 1000))
             text = self._strip_self_echo(text).strip()
@@ -4403,6 +4400,53 @@ class Daemon:
                 await self._drop_line(line)
             if not self.is_speaking():
                 await self._emit_live_capture_state(reason="answered")
+
+    #: How long the early words may lag before the whole recording is sent too.
+    SECOND_TRY_S = 1.2
+
+    async def _first_words(self, early, session_id: str,
+                           request: bytes) -> tuple[str, float | None]:
+        """The early words, or a second try's, whichever is there first."""
+        first = asyncio.create_task(early.words())
+        second = here = None
+        try:
+            done, _ = await asyncio.wait({first}, timeout=self.SECOND_TRY_S)
+            if done and first.exception() is None and first.result():
+                return first.result(), None
+            self._wake_log("wake.early_late", session_id=session_id)
+            second = asyncio.create_task(
+                self._wake_words(session_id, request, None, last_resort=False))
+            here = asyncio.create_task(self._heard_here(request))
+            left = {second, here} if done else {first, second, here}
+            while left:
+                done, left = await asyncio.wait(left, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task.exception() is not None:
+                        continue
+                    text, confidence = task.result() if task is second else (task.result(), None)
+                    if text:
+                        self._words_lost = False
+                        return text, confidence
+            return "", None
+        finally:
+            tries = [t for t in (first, second, here) if t is not None]
+            for task in tries:
+                task.cancel()
+            await asyncio.gather(*tries, return_exceptions=True)
+
+    #: Harmless if this laptop's small recogniser got a word wrong. Closing an app isn't.
+    _LOCAL_WORDS = frozenset({"level", "level?", "mute", "media", "inbox", "app", "screenshot",
+                              "reminders", "scheduled"})
+
+    async def _heard_here(self, request: bytes) -> str:
+        """The words by this laptop alone, for when the line is slow. "" unless
+        they are, word for word, a simple command: it mishears too much for more."""
+        text = (await asyncio.to_thread(self.speech.listener.hear, request, WAKE_SAMPLE_RATE) or "").strip()
+        steps = self.desk.parse(text) if text else None
+        if (steps and all(s.kind in self._LOCAL_WORDS for s in steps)) or tube.wanted(text) is not None:
+            self._wake_log("wake.heard_here")
+            return text
+        return ""
 
     async def _say_words_lost(self, offs: int) -> None:
         """It was the owner and the line failed: say so, and stay for another try."""
