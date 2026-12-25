@@ -116,6 +116,20 @@ def profiles_with_it(chrome: Path) -> list[str]:
     return found
 
 
+def doors(names: dict, chrome: Path | None = None) -> dict[str, list[str]]:
+    """{"school": the command that opens that inbox in the profile signed in to it}."""
+    chrome = chrome or Path.home() / ".config/google-chrome"
+    found: dict[str, list[str]] = {}
+    for file in sorted(chrome.glob("*/Preferences")):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            there = {str(a.get("email") or "").lower() for a in json.loads(file.read_text()).get("account_info") or []}
+            for name, address in names.items():
+                if str(address).lower() in there:
+                    found.setdefault(str(name).lower(), ["google-chrome", f"--profile-directory={file.parent.name}",
+                                                         f"https://mail.google.com/mail/?authuser={address}"])
+    return found
+
+
 def wake_profiles(chrome: Path | None = None) -> bool:
     """Load those profiles without a window: a closed profile's extensions sleep.
     Only when Chrome is already running; she doesn't start it behind their back."""

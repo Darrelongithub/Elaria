@@ -45,6 +45,7 @@ _WORK = re.compile(
     r"(?:project|code|codebase|repo|script|program|app|function|tests?|bugs?)\b|run\s+(?:my|the|all)\s+(?:\w+\s+){0,4}?tests\b|"
     r"(?:analy[sz]e|calculate|work out|add up|convert|chart|graph|plot|clean up|sort|merge)\s+.{0,80}?\b(?:spreadsheet|csv|xlsx?|data|numbers|excel|table|expenses|marks|grades)\b|"
     r"compare\s+.{3,60}?\s+(?:and|with|to|vs)\s+|from my (?:\w+ )?history|"
+    r"(?:play|put on)\s+(?:for\s+)?(?:me\s+)?(?:something|anything|a\s+(?:\w+\s+){0,2}?(?:video|movie|film|documentary|playlist|podcast))\b|"
     r"something (?:\w+ )?(?:interesting|good|fun|new)\b.{0,40}\b(?:watch|play|read|listen)|(?:play|find|show|pick)\b.{0,30}\bsomething\b.{0,40}\b(?:interesting|i(?:'d| would) like|i might like))\b", _I)
 _ASKING_ABOUT = re.compile(
     r"^\s*(?:how (?:do|does|did|can|would) (?:i|you|we|people)|remind me|(?:don't|do not) let me forget|why|what (?:is|are|was|does)|should i|did you|have you|when|who|i (?:made|wrote|built|finished|need to|have to|hate|love))\b", _I)
@@ -99,6 +100,8 @@ class Job:
     waiting: bool = False
     copies: dict[str, borrowed.Copy] = field(default_factory=dict)
     took: dict[str, str] = field(default_factory=dict)
+    #: Testing a stranger's program: only the locked box, nothing of the owner's.
+    sealed: bool = False
 
 
 @dataclass
@@ -126,6 +129,7 @@ Your final message: at most three short spoken sentences. If they asked for an a
 
 
 _BOX = """You can program: `run` executes code in a locked box holding only the job folder. Never do sums, dates or data by hand; write a small script and run it. Look for doubled rows, gaps and mixed formats in data before you trust it. Run any code you make until it works, fixing what fails.
+Try out every page or game you make before you finish: `node /opt/check/page.mjs file.html 'javascript' 'more javascript'` opens it in a real browser, runs each piece of JavaScript in turn, prints the values and any script errors (--phone for a phone's size).
 
 """
 _THEIRS = """For the user's own files use find_mine, then take_file; you get a copy, so save an improved version under a new name outside yours/. For their code use take_project: read the parts that matter, find the real cause, make the smallest change, run the tests or a small check, then put_back, which asks them. Match the style that is there.
@@ -229,7 +233,7 @@ class Helper:
         note = job.folder / agent.NOTES
         with contextlib.suppress(OSError, TypeError):
             note.with_suffix(".tmp").write_text(json.dumps({
-                "said": job.said, "ask": job.ask, "recent": job.recent, "messages": messages,
+                "said": job.said, "ask": job.ask, "recent": job.recent, "messages": messages, "sealed": job.sealed,
                 "copies": {name: vars(copy) for name, copy in job.copies.items()}, "took": job.took}))
             note.with_suffix(".tmp").chmod(0o600)
             note.with_suffix(".tmp").replace(note)
@@ -247,7 +251,7 @@ class Helper:
                 job = Job(self._last, str(kept["said"]), note.parent, ask=str(kept["ask"]),
                           recent=kept["recent"] is not False, messages=list(kept["messages"]),
                           copies={name: borrowed.Copy(**copy) for name, copy in kept.get("copies", {}).items()},
-                          took=dict(kept.get("took", {})))
+                          took=dict(kept.get("took", {})), sealed=kept.get("sealed") is True)
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
             self.jobs[job.number] = job
@@ -300,6 +304,8 @@ class Helper:
 
     async def _work(self, job: Job) -> str:
         async def laptop(command: str) -> tuple[str, bool]:
+            if job.sealed:
+                return "not in this job", False
             return await self.laptop(job, command)
 
         def step(name: str, given: dict) -> None:
@@ -312,9 +318,9 @@ class Helper:
             finally:
                 job.doing = was
 
-        library = self.library if self.library and await asyncio.to_thread(self.library.wanted, job.ask) else None
+        library = self.library if self.library and not job.sealed and await asyncio.to_thread(self.library.wanted, job.ask) else None
         # "Make me a page about volcanoes" says "me" but is about nobody.
-        about = self.about().strip()[:1200] if _PERSONAL.search(job.said) else ""
+        about = self.about().strip()[:1200] if _PERSONAL.search(job.said) and not job.sealed else ""
         plain = self.coach is not None and library is None and not about and not job.recent and not self.coach.personal(job.said)
         extra = (_BOX if self.boxed else "") + (_THEIRS if library else "") + (_ABOUT.format(about=about) if about else "")
         if rules := self.rules():
@@ -323,7 +329,7 @@ class Helper:
             extra += _LEARNED.format(learned="\n".join(f"- {one}" for one in learned))
         # One window: a second job does without it.
         # Work on their files rarely needs it, and its tools take room.
-        mine = (self.browser is not None and not self.browser.lock.locked()
+        mine = (self.browser is not None and not job.sealed and not self.browser.lock.locked()
                 and (library is None or bool(_BROWSES.search(job.said))))
         signed_in = mine and self.browser.signed_in
         async with self.browser.lock if mine else contextlib.nullcontext():
@@ -332,7 +338,7 @@ class Helper:
             work = agent.Work(
                 job.folder, job.said, self.fetch, laptop, self.find,
                 browser=self.browser if mine else None, ask=ask, designer=self.designer,
-                compose=self.compose and (lambda *mail: self.compose(job, *mail)),
+                compose=None if job.sealed else self.compose and (lambda *mail: self.compose(job, *mail)),
                 hidden=agent._words(f"{self.owner} {about}"), boxed=self.boxed, library=library, copies=job.copies, took=job.took,
                 private=job.recent or job.messages is not None or signed_in,
                 coach=self.coach, own=agent._words(f"{self.owner} {about}"),

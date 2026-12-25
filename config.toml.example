@@ -603,6 +603,8 @@ country_code = ""
 # login-code and private mail is held back by code, which can miss some.
 enabled = false
 read = []
+# What you call them, for "open my school email": { school = "me@school.example" }
+names = {}
 
 [helper]
 # Whole jobs ("research X and make me a page about it") done in the background by

@@ -741,6 +741,8 @@ class Desk:
         self._shown: list[dict] = []
         self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
+        #: "school" -> what opens that inbox, where it is signed in.
+        self.inboxes: dict[str, list[str]] = {}
         #: Set by the daemon when she can do whole jobs.
         self.is_job = lambda text: False
 
@@ -893,6 +895,8 @@ class Desk:
             return Step("url", {"url": url, "name": plain})
         if app := self.desktop.app(plain):
             return Step("app", {"id": app[0], "name": app[1]})
+        if (m := re.fullmatch(r"(\w+)\s+(?:e-?mails?|g?mail|inbox)", plain, _I)) and m[1].lower() in self.inboxes:
+            return Step("inbox", {"name": m[1].lower()})
         if plain.lower() in _SITES:
             return Step("url", {"url": _SITES[plain.lower()], "name": plain})
         if (m := _IN_BROWSER.fullmatch(plain)) and (
@@ -1365,6 +1369,9 @@ class Desk:
     def _do_url(self, url: str, name: str, app: str = ""):
         return self._opened(name, ["gtk-launch", app, url] if app else ["xdg-open", url])
 
+    def _do_inbox(self, name: str):
+        return self._opened(f"Your {name} mail", self.inboxes[name])
+
     def _do_path(self, path: str, name: str, others: int = 0):
         target = Path(path)
         if not target.exists():
@@ -1678,7 +1685,7 @@ class Desk:
 
 
 #: What may be combined in one request, or saved as a playbook.
-_TOGETHER = frozenset({"level", "mute", "media", "screenshot", "app", "url", "path",
+_TOGETHER = frozenset({"inbox", "level", "mute", "media", "screenshot", "app", "url", "path",
                        "close", "screen"})
 
 

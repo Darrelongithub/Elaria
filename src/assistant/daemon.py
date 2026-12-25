@@ -40,7 +40,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, coach, helper, mailbox, sight, tooluse, workings
+from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, mailbox, sight, tooluse, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -324,6 +324,11 @@ def _int_param(params: dict, name: str) -> int:
         raise ValueError(
             f"parameter {name!r} must be an integer, got {value!r}") from exc
 
+
+#: A call stays open for a moment, and people talk to each other in that moment.
+_FOR_WHOM = """WAS THAT FOR YOU? The microphone also hears them talking to other people, and noise that comes out as
+broken words in odd languages. If the words are plainly one of those, answer with exactly NOT FOR ME and nothing else.
+Never guess at a meaning for broken words. If it could be meant for you, in English or Swahili, answer it normally."""
 
 #: Asked for now; one with a time in it is kept by the desk.
 _BRIEF_NOW = re.compile(
@@ -616,14 +621,23 @@ class Daemon:
         if config.section("mail").get("enabled") is True:
             self.mailbox = mailbox.Mailbox(config.socket_path.parent / "mail.sock", config.section("mail").get("read") or [],
                                            personal=self.knows.personal, wake=mailbox.wake_profiles)
+            self.desk.inboxes = mailbox.doors(config.section("mail").get("names") or {})
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
         self.helper.about = lambda: self.knows._file("about.md")
         self.helper.rules = self.learned.rules
         if self.helper.ready():
-            self.desk.is_job = helper.is_job
             self.helper.coach = coach.Coach(config.data_dir / "lessons.jsonl", personal=self.knows.personal,
                                             share=config.section("helper").get("open_models") is True)
+        self.builder = None
+        if self.helper.ready():
+            self.desk.is_job = helper.is_job
+        if self.helper.ready() and self.helper.boxed:
+            self.builder = builder.Builder(
+                config.data_dir / "arena.json", think=self.helper.coach.think, private=self.knows.personal,
+                copy=lambda text: copy_text(text)["copied"], show=lambda url: self.desk._do_url(url, "Arena"),
+                downloads=Path.home() / "Downloads", home=self.helper.folder,
+                names=lambda: {w for w in agent._words(self.helper.owner) if len(w) > 2})
         if config.section("helper").get("your_files") is True:
             self.helper.library = borrowed.Library(
                 self.desk.index, config.section("privacy").get("never_send_to_cloud") or ())
@@ -3308,6 +3322,8 @@ class Daemon:
             return self.helper.progress(), DESK_VIA, None
         if self.helper.coach is not None and helper.UNHAPPY.match(text):
             await asyncio.to_thread(self.helper.coach.complaint, text)
+        if self.builder is not None and (built := await self._build_for(text, offline=offline)) is not None:
+            return built, DESK_VIA, None
         if any(step.kind == "schedule" for step in self.desk.parse(text) or []):
             return None                     # the desk keeps it for its time
         if not helper.is_job(text):
@@ -3331,6 +3347,60 @@ class Daemon:
             return ("On it, but your laptop is nearly out of memory, so it may be slow. "
                     "Closing something would help."), DESK_VIA, None
         return "On it. I'll tell you when it's done.", DESK_VIA, None
+
+    async def _build_for(self, text: str, *, offline: bool) -> str | None:
+        """Building with Arena: she writes the prompts and tests what comes back."""
+        wish, change = builder.wish_of(text), builder.CHANGE.match(text)
+        plan = await asyncio.to_thread(self.builder.plan)
+        back = plan is not None and builder.BACK.match(text)
+        if plan is not None and builder.AGAIN.match(text):
+            return await asyncio.to_thread(self.builder.again)
+        if not (wish or back or change and plan):
+            return None
+        if offline:
+            return "That needs the internet and I'm offline."
+        if wish or change:
+            going = (self.builder.start(wish) if wish
+                     else self.builder.change(change["what"]))
+            self._track_task(asyncio.create_task(self._say_later(going)))
+            return "On it, I'm writing Arena a proper prompt. Give me a minute."
+        found = await asyncio.to_thread(self.builder.brought, plan)
+        if found is None:
+            return "I don't see anything new in your Downloads. Download what Arena made, then tell me again."
+        try:
+            job = self.helper.begin("test the program Arena made")
+        except RuntimeError:
+            return "I'm already on two jobs. Ask me again when one is done."
+        try:
+            job.ask, known = await asyncio.to_thread(self.builder.test, plan, job.folder, found)
+        except ValueError as why:
+            self.helper.jobs.pop(job.number, None)
+            return f"I can't test it: {why}."
+        job.sealed = True
+        self._track_task(asyncio.create_task(self._finish_build(job)))
+        log_event("builder.testing", detail=f"job={job.number}; round={plan.round}; found={len(known)}")
+        return f"Testing {found.name} against the {len(plan.checks)} checks. I'll tell you how it does."
+
+    async def _say_later(self, going) -> None:
+        try:
+            text = await going
+        except Exception as exc:
+            log_event("builder.failed", level="error", detail=type(exc).__name__)
+            text = "Something went wrong while I was on the Arena build. Ask me again."
+        if text:
+            self.sessions.append("assistant", text, channel="job", via="own-job", ts=iso_now())
+            await self._tell(text)
+
+    async def _finish_build(self, job) -> None:
+        outcome = await self.helper.run(job)
+        plan = await asyncio.to_thread(self.builder.plan)
+        if job.stopped or plan is None:
+            return
+        if not outcome.ok and not (job.folder / builder.VERDICT).exists():
+            await self._say_later(asyncio.sleep(0, outcome.said))
+            return
+        known = await asyncio.to_thread(builder.read_faults, job.folder / builder.BUILD)
+        await self._say_later(self.builder.judge(plan, job.folder, known))
 
     async def _finish_job(self, job) -> None:
         """Run it, then say how it ended, when nobody is mid-sentence."""
@@ -3464,7 +3534,7 @@ class Daemon:
             return None, instead
         return None, self.learned.means(text)
 
-    async def _pick_for(self, text: str, recent: list[dict], *, offline: bool
+    async def _pick_for(self, text: str, recent: list[dict], *, offline: bool, surely: bool = False
                         ) -> tuple[str, str, str | None] | None:
         """Loose speech that sounds like a job: one model call to put it in her
         commands, checked by code. None means it was conversation after all."""
@@ -3476,7 +3546,7 @@ class Daemon:
             if done is not None and done.ok:
                 log_event("learned.known")
                 return done.text, DESK_VIA, None
-        if offline or not (asked or tooluse.sounds_like_a_job(text)):
+        if offline or not (asked or surely or tooluse.sounds_like_a_job(text)):
             return None
         turns = [(str(m.get("role")), str(m.get("text") or "")) for m in recent
                  if str(m.get("via") or "") not in (DESK_VIA, "gemini-file", "gemini-screen")
@@ -7097,6 +7167,15 @@ class Daemon:
         # by a model that would say "Done." (honesty.py). A question about the
         # calendar still goes on when a stored fact may hold the answer.
         if reply is None and not params.get("errand"):
+            # "Open YouTube and play me something" is no app of that name. Rules that
+            # recognise the verb but not the thing ask her to think before giving up.
+            steps = [] if self.desk.expecting() else await asyncio.to_thread(self.desk.parse, route_text) or []
+            if (any(step.kind == "unknown" for step in steps) and speaker == "owner" and not unparsed_command
+                    and (thought := await self._pick_for(
+                        route_text, prior_turns, offline=connectivity.is_offline, surely=True)) is not None):
+                reply, via, model = thought
+                log_event("tooluse.rescued", detail="unknown")
+        if reply is None and not params.get("errand"):
             done = await asyncio.to_thread(self.desk.handle, route_text)
             if done is not None:
                 reply, via = done.text, DESK_VIA
@@ -7231,7 +7310,7 @@ class Daemon:
                 rules = self.learned.rules()
                 character = "\n\n".join(filter(None, (character, known, rules and (
                     "WHAT THEY TOLD YOU ABOUT HOW THEY LIKE THINGS. This comes before any other note on style; "
-                    f"where two disagree, the later one counts:\n{rules}"))))
+                    f"where two disagree, the later one counts:\n{rules}"), _FOR_WHOM if channel == "voice" else "")))
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
@@ -7297,6 +7376,10 @@ class Daemon:
                     if self.desk.enabled:
                         reply += " Files, sound and reminders still work."
                     via = "local-rate-limited"
+                if channel == "voice" and re.fullmatch(r"\W*not for me\W*", str(reply or ""), re.IGNORECASE):
+                    log_event("reply.not_for_her")
+                    reply, via, model = "(That wasn't for me, so I kept quiet.)", "local-not-for-her", None
+                    params = {**params, "speak": False}
                 if unparsed_command and reply is not None:
                     via = "gemini-unparsed-command"
                 # Bug 8: a successful generation is delivered VERBATIM — but an
@@ -7936,7 +8019,7 @@ class Daemon:
                 log_event("mail.link", level="error", verdict="not listening", detail=type(exc).__name__)
         if self.helper.ready():
             for job in self.helper.left_over():
-                self._track_task(asyncio.create_task(self._finish_job(job)))
+                self._track_task(asyncio.create_task(self._finish_build(job) if job.sealed and self.builder else self._finish_job(job)))
                 log_event("helper.resumed", detail=f"job={job.number}")
         if self.desk.enabled:
             self._track_task(asyncio.create_task(

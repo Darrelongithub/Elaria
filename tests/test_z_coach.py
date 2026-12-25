@@ -200,3 +200,24 @@ async def test_a_plan_that_worked_is_used_again_until_it_fails(tmp_path):
     mind.complaint("that's wrong")
     assert await mind.plan(work(tmp_path, again.asked, library=object()), ["run"]) == "a new plan"
     assert mind._worked_before("make a page about lions", theirs=True) == ""
+
+
+async def test_writing_does_not_wait_for_a_mind_that_hangs(tmp_path):
+    from types import SimpleNamespace
+
+    from assistant.coach import Coach
+    asked = []
+
+    async def ask(one, *_):
+        asked.append(one["model"])
+        if one["model"] == "stuck":
+            await asyncio.sleep(30)
+        return None if one["model"] == "full" else {"content": "<think>hm</think>the prompt"}
+
+    own = SimpleNamespace(brains=[{"model": m} for m in ("tired", "full", "stuck", "good", "spare")], _rest={"tired": 1e12}, _ask=ask)
+    mind = Coach(tmp_path / "l.jsonl", personal=lambda t: False, own_brain=own)
+    mind.NEXT_S = 0.05
+    assert await mind.think("write it") == "the prompt" and asked == ["full", "stuck", "good"]
+    mind.WRITE_S = mind.AGAIN_S = 0.05
+    own.brains = [{"model": "good"}]
+    assert await mind.think("write it", lambda said: False) == ""

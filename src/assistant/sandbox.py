@@ -15,6 +15,7 @@ import stat
 from pathlib import Path
 
 LONGEST_S = 90.0
+PAGE_CHECK = Path(__file__).with_name("page_check.mjs")
 HEAD, TAIL = 2_000, 5_000
 _LIMITS = ("-p", "MemoryMax=1200M", "-p", "MemorySwapMax=256M", "-p", "TasksMax=200", "-p", "CPUWeight=20")
 
@@ -45,6 +46,8 @@ def _line(folder: Path, command: str, hide: tuple[str, ...], lend: dict[str, Pat
         line += ["--ro-bind-try", path, path]
     if node:
         line += ["--ro-bind", str(node), "/opt/node"]
+    # A browser for trying out pages: the program only, none of the owner's profile.
+    line += ["--ro-bind-try", "/opt/google/chrome", "/opt/google/chrome", "--ro-bind", str(PAGE_CHECK), "/opt/check/page.mjs"]
     line += ["--proc", "/proc", "--dev", "/dev", "--size", "300000000", "--tmpfs", "/tmp",
              "--bind", str(folder), "/work"]
     for inside, real in lend.items():

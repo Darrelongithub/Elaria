@@ -286,6 +286,11 @@ No model call for any of these, and each reply reports what was checked afterwar
 - **Unread Gmail** (`[mail]`, `assist mail connect`): a small extension of its own, added to
   each Chrome profile with mail she should read. It can fetch Gmail and nothing else. Only
   accounts named in `read` are looked into.
+- **Building with Arena**: "get Arena to build me a budget app". She writes the full prompt and
+  a list of checks, copies it and opens the site; you paste, send and download. "Arena is
+  done": she runs what it made in her locked box, clicks through it, and writes the next
+  prompt from what failed. She never drives the site herself, its terms forbid that, and
+  nothing private goes in a prompt because prompts there can be published.
 - **Scheduled jobs and a brief**: "every Friday at 6pm, research new phones and make me a
   page", "brief me every weekday at 7", "brief me" for one now. The brief is the day's
   reminders plus what matters in unread mail; bank, login-code and private mail is only

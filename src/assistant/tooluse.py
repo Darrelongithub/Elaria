@@ -37,7 +37,7 @@ SCREEN_COMMANDS = (
 WHATSAPP_COMMANDS = (("whatsapp mum: i'm on my way", "a WhatsApp message"),)
 
 #: Undone in a second, or only looks. Everything else is read back first.
-_AT_ONCE = frozenset({"level", "level?", "mute", "media", "screenshot", "app", "find", "latest",
+_AT_ONCE = frozenset({"inbox", "level", "level?", "mute", "media", "screenshot", "app", "find", "latest",
                       "list", "projects", "worked", "remind", "reminders", "reminded", "path"})
 _SCREEN_AT_ONCE = frozenset({"windows", "look", "focus", "scroll"})
 _NEVER = frozenset({"schedule", "unschedule", "unknown", "save", "drop", "run", "me", "access", "open_shown"})
@@ -128,7 +128,7 @@ def prompt(text: str, recent: list[tuple[str, str]], *, screen: bool, whatsapp: 
         "- If it is conversation, a general question, or a job that is not listed, "
         "leave both empty.\n"
         + ("- If it is real work for an assistant (researching, making a file, finding something in the "
-           "browser, several steps that depend on each other), leave both empty and set job to true.\n"
+           "browser, choosing something for them to watch or hear, several steps that depend on each other), leave both empty and set job to true.\n"
            if jobs else "")
         + "Answer with JSON only: {\"commands\": [\"...\"], \"ask\": \"\"" + (", \"job\": false" if jobs else "") + "}\n\n"
         f"Now: {now}\nJust before:\n{said}\n\nThey said: {json.dumps(text, ensure_ascii=False)}")

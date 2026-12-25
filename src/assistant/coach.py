@@ -74,6 +74,7 @@ class _Counted:
 
 class Coach:
     PLAN_S, STUCK_S, CHECK_S, WHOLE_S = 40.0, 45.0, 60.0, 100.0
+    NEXT_S, WRITE_S, AGAIN_S = 15.0, 240.0, 35.0
     LEND = 25
 
     def __init__(self, notes: Path, *, personal: Callable[[str], bool], share: bool = False,
@@ -111,6 +112,37 @@ class Coach:
                         return re.sub(r"<think>.*?</think>", "", got[0], flags=re.DOTALL).strip()
         except TimeoutError:
             pass
+        return ""
+
+    async def think(self, prompt: str, good: Callable[[str], bool] = bool) -> str:
+        """One hard piece of writing with nothing of theirs in it. `good` turns down a poor one."""
+        until = time.monotonic() + self.WRITE_S
+        while True:
+            if said := await self._first(prompt, good, until):
+                return said
+            if time.monotonic() + self.AGAIN_S > until:
+                return ""
+            await asyncio.sleep(self.AGAIN_S)       # "overloaded" seldom lasts a minute
+
+    async def _first(self, prompt: str, good: Callable[[str], bool], until: float) -> str:
+        minds = [(mind, one) for mind in filter(None, (self.own, self.last, self.open)) for one in mind.brains
+                 if mind._rest.get(one["model"], 0) <= time.monotonic()]
+        going: set[asyncio.Task] = set()
+        try:
+            while (minds or going) and time.monotonic() < until:
+                if minds:                       # one that hangs shouldn't hold up the next
+                    mind, one = minds.pop(0)
+                    going.add(asyncio.create_task(mind._ask(one, [{"role": "user", "content": prompt}], [], self.CHECK_S)))
+                done, going = await asyncio.wait(going, timeout=self.NEXT_S if minds else until - time.monotonic(),
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    said = "" if task.exception() else str((task.result() or {}).get("content") or "")
+                    if said := re.sub(r"<think>.*?</think>", "", said, flags=re.DOTALL).strip():
+                        if good(said):
+                            return said
+        finally:
+            for task in going:
+                task.cancel()
         return ""
 
     async def plan(self, job: Work, tools: list[str]) -> str:

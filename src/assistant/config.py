@@ -839,6 +839,7 @@ DEFAULTS: dict = {
     "mail": {
         "enabled": False,
         "read": [],
+        "names": {},
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {
