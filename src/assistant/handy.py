@@ -22,7 +22,7 @@ _ADD = _p(rf"(?:add|put)\s+(?P<what>(?!(?:this|that|it|them)\b).+?)\s+(?:to|on|o
 _OFF = _p(rf"(?:remove|take|cross|tick|delete)\s+(?P<what>.+?)\s+(?:from|off)\s+(?:of\s+)?(?:my|the)\s+{_LISTS}")
 _ASK = _p(rf"(?:what(?:'s|\s+is|\s+do\s+i\s+have)\s+(?:on|in)|read(?:\s+me)?|show(?:\s+me)?|check)\s+(?:my|the)\s+{_LISTS}|what\s+do\s+i\s+need\s+(?:to\s+buy|from\s+the\s+shops?)")
 _CLEAR = _p(rf"(?:clear|empty|wipe)\s+(?:my|the)\s+{_LISTS}")
-_NOTE = _p(r"(?:make\s+a\s+note|take\s+a\s+note|note(?:\s+down)?|write\s+down|jot\s+down)(?:\s+that|\s+to\s+self|\s*:|\s+saying)?\s+(?P<what>(?!that$|this$|it$|down$).{3,})")
+_NOTE = _p(r"(?:make\s+a\s+note|take\s+a\s+note|note(?:\s+down)?|(?:write|jot)\s+down(?=\s+that\b|\s*:))(?:\s+that|\s+to\s+self|\s*:|\s+saying)?\s+(?P<what>(?!that$|this$|it$|down$).{3,})")
 _NOTES = _p(r"(?:what(?:'s|\s+are|\s+is)\s+(?:in\s+)?|read(?:\s+me)?\s+|show(?:\s+me)?\s+|check\s+)my\s+(?:last\s+|latest\s+)?notes?")
 _COIN, _DICE = _p(r"(?:flip|toss)\s+(?:a|the)\s+coin|heads\s+or\s+tails"), _p(r"(?:roll|throw)\s+(?:a|the|(?P<two>two|2))\s+(?:dice|die)")
 _PICK = _p(r"(?:pick|choose|give\s+me|think\s+of)\s+a\s+(?:random\s+)?number\s+(?:between|from)\s+(?P<a>\d{1,9})\s+(?:and|to)\s+(?P<b>\d{1,9})")

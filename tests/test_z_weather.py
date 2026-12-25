@@ -8,6 +8,11 @@ DAYS = {"time": [f"2026-12-{d}" for d in range(26, 32)] + ["2027-01-01"], "weath
         "precipitation_probability_max": [97, 88, 10, 41, 43, 46, None]}
 
 
+@pytest.fixture(autouse=True)
+def nothing_kept():
+    weather._kept.clear()
+
+
 def service(asked=None, found=True):
     def get(url, **q):
         if asked is not None:
@@ -48,7 +53,16 @@ def test_only_a_town_is_sent_and_failure_is_said():
     weather.report("weather", "", "", get=service(asked))
     assert set(asked[0]) == {"name", "count", "language"} and asked[1]["latitude"] == -1.28
 
+    weather._kept.clear()
+
     def down(url, **q):
         raise OSError
     assert weather.report("weather", "", "Nairobi", get=down) == ("I couldn't get the weather just now.", False)
     assert "can't find" in weather.report("weather", "", "Xyzzy", get=service(found=False))[0]
+
+
+def test_asked_again_it_is_not_fetched_again():
+    asked = []
+    for _ in range(2):
+        weather.report("rain", "tomorrow", "Nairobi", get=service(asked))
+    assert len(asked) == 2

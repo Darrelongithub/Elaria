@@ -3351,8 +3351,8 @@ class Daemon:
                 self.desk.opened("YouTube", ["youtube"])
                 log_event("tube.playing")
                 return f"Playing {name}.", DESK_VIA, None
-        if any(step.kind == "schedule" for step in self.desk.parse(text) or []):
-            return None                     # the desk keeps it for its time
+        if any(step.kind in ("schedule", "handy", "weather", "remind") for step in self.desk.parse(text) or []):
+            return None                     # the desk does these itself
         if not helper.is_job(text):
             return None
         if offline:

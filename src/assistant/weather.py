@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.request
 from datetime import date, timedelta
 from urllib.parse import urlencode
@@ -57,19 +58,35 @@ def _day(when: str, today: date) -> date:
     return today + timedelta(days=(_WEEK.index(when) - today.weekday()) % 7) if when in _WEEK else today
 
 
+_kept: dict[str, tuple[float, str, dict]] = {}
+
+
+def _look(place: str, get) -> tuple[str, dict] | None:
+    """(the town's name, its forecast), kept ten minutes; None when there is no such place."""
+    held = _kept.get(place.casefold())
+    if held and time.monotonic() - held[0] < 600:
+        return held[1], held[2]
+    found = (get("https://geocoding-api.open-meteo.com/v1/search", name=place, count=1, language="en").get("results") or [None])[0]
+    if found is None:
+        return None
+    sky = get("https://api.open-meteo.com/v1/forecast", latitude=round(found["latitude"], 2), longitude=round(found["longitude"], 2),
+              current="temperature_2m,weather_code", timezone="auto", forecast_days=7,
+              daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+    _kept[place.casefold()] = time.monotonic(), str(found["name"]), sky
+    return str(found["name"]), sky
+
+
 def report(what: str, when: str, where: str, *, get=_get) -> tuple[str, bool]:
     """(what to say, whether it worked)"""
     place = where or home_town()
     if not place:
         return "Which town? Say: weather in Nairobi.", False
     try:
-        found = (get("https://geocoding-api.open-meteo.com/v1/search", name=place, count=1, language="en").get("results") or [None])[0]
+        found = _look(place, get)
         if found is None:
             return f"I can't find a place called {place}.", False
-        sky = get("https://api.open-meteo.com/v1/forecast", latitude=round(found["latitude"], 2), longitude=round(found["longitude"], 2),
-                  current="temperature_2m,weather_code", timezone="auto", forecast_days=7,
-                  daily="weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max")
-        days, now, town = sky["daily"], sky["current"], str(found["name"])
+        town, sky = found
+        days, now = sky["daily"], sky["current"]
         today = date.fromisoformat(days["time"][0])
         day = _day(when, today)
         n = days["time"].index(day.isoformat())

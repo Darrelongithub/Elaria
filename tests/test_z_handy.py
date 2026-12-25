@@ -54,9 +54,20 @@ def test_tab_keys_go_only_to_a_browser(desk, said, keys):  # noqa: F811
 
 @pytest.mark.parametrize("said", ["add this to my reading list", "make a note", "write that down", "note that", "put it on the list", "go back to sleep",
                                   "what's on my mind", "make a folder", "make a folder called ../x", "add 5 and 6", "back", "read my mind",
-                                  "pick a number", "what do i need to do"])
+                                  "pick a number", "what do i need to do", "write down three ideas for a song"])
 def test_what_only_sounds_like_it(said):
     assert handy.parse(said, True) is None
+
+
+async def test_a_list_is_never_a_background_job(config):
+    from assistant.daemon import Daemon
+
+    config.raw["desk"] = {"enabled": True}
+    d = Daemon(config)
+    d._start_job = lambda *a: pytest.fail("started a job")
+    for said in ("add milk to my test list", "add write an essay to my to do list", "remind me to research flights tomorrow at 5pm"):
+        assert await d._job_for(said, [], offline=False) is None
+    d.store.close()
 
 
 async def test_the_whole_way_through(config, monkeypatch):

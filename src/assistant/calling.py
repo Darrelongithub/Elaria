@@ -117,8 +117,9 @@ class CallListener:
 
     #: Cleaning can't make a sound louder, and her name must peak at CALL_PEAK
     #: to be looked at: with nothing over this, there is no call to miss.
-    #: The room is 0.002 to 0.008 with people about (2026-12-25).
-    STILL = 0.010
+    #: The room is 0.002 to 0.008 with people about, and 0.018 in heavy rain
+    #: (2026-12-26). At 0.020 recorded calls were heard exactly as at 0.010.
+    STILL = 0.020
     #: Go on cleaning this long after a sound (longer than the 1.5 s a call is
     #: judged by), and go back this far before one: the filter needs a moment
     #: to know the room, and a name can start softly.
