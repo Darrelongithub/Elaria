@@ -114,10 +114,22 @@ class Coach:
         return ""
 
     async def plan(self, job: Work, tools: list[str]) -> str:
+        if again := self._worked_before(job.asked, theirs=job.library is not None):
+            return again
         prompt = _PLAN.format(tools=", ".join(tools), asked=job.asked)
         # Only the request itself is in it, whatever else the job knows.
         share = job.library is None and not self.personal(job.asked) and not job.own & _words(job.asked)
-        return (await self._ask(prompt, share, self.PLAN_S))[:2000]
+        job.plan = (await self._ask(prompt, share, self.PLAN_S))[:2000]
+        return job.plan
+
+    def _worked_before(self, said: str, *, theirs: bool) -> str:
+        """The plan from a job asked almost the same way that nobody found fault with."""
+        words = _words(said) - _DULL
+        for entry in reversed(self._kept()):
+            old = _words(str(entry.get("said"))) - _DULL
+            if (len(words) >= 2 and len(words & old) >= 0.8 * len(words | old) and (theirs or not entry.get("theirs"))):
+                return str(entry.get("plan") or "")         # the last time decides
+        return ""
 
     async def unstick(self, job: Work, messages: list[dict]) -> str:
         shown = []
@@ -174,9 +186,10 @@ class Coach:
         if not ok:
             found.append("this one was never finished; keep it smaller")
         self._last = (time.time(), job.asked)
-        if found:
+        plan = job.plan if ok and not job.faults else ""
+        if found or plan:
             clean = [re.sub(r"https?://\S+", "[address]", " ".join(f.split())) for f in found]
-            self._write([*self._kept(), {"at": int(time.time()), "said": job.asked[:200], "theirs": job.touched, "notes": clean}])
+            self._write([*self._kept(), {"at": int(time.time()), "said": job.asked[:200], "theirs": job.touched, "notes": clean, "plan": plan}])
 
     def complaint(self, text: str) -> bool:
         """They said the last job was wrong: worth more than any check."""

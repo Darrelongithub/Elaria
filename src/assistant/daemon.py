@@ -63,6 +63,7 @@ from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
 from .journal_log import log_event
 from .knows import Knows
+from .learned import Learned
 from .modes import ModeManager
 from .offline_queue import CloudQueue
 from .organiser import OrganiserService
@@ -395,6 +396,8 @@ class Daemon:
         self.memory = Memory(self.store, make_embedder(config))
         self._reminder_wake = asyncio.Event()
         self.knows = Knows(config.data_dir / "knows")
+        self.learned = Learned(config.data_dir / "learned.json", personal=self.knows.personal)
+        self._said_last = (0.0, "")
         self.desk = Desk(config, self.store, on_reminder=self._wake_reminders)
         from .errand import ErrandRunner
         from .reach.service import ReachService
@@ -606,6 +609,7 @@ class Daemon:
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
         self.helper.about = lambda: self.knows._file("about.md")
+        self.helper.rules = self.learned.rules
         if self.helper.ready():
             self.helper.coach = coach.Coach(config.data_dir / "lessons.jsonl", personal=self.knows.personal,
                                             share=config.section("helper").get("open_models") is True)
@@ -3418,6 +3422,34 @@ class Daemon:
                     return done.text, DESK_VIA, None
         return None
 
+    def _can_do(self, text: str) -> bool:
+        """She would act on these words as they stand, without a model."""
+        from .intents import route
+
+        steps = self.desk.parse(text)
+        return bool(steps and all(s.kind != "unknown" for s in steps)) or helper.is_job(text) or route(text) is not None
+
+    def _harmless(self, commands: list[str]) -> bool:
+        """The same tomorrow as today, and undone in a second."""
+        steps = [step for command in commands for step in self.desk.parse(command) or [None]]
+        return all(s is not None and s.kind in ("level", "mute", "media", "app", "screenshot") for s in steps)
+
+    def _learn_from(self, text: str) -> tuple[str | None, str]:
+        """(her answer if they were teaching her, the request as they mean it)."""
+        at, before = self._said_last
+        self._said_last = (time.monotonic(), text)
+        if time.monotonic() - at > 90:
+            before = ""
+        if (taught := self.learned.taught(text, self._can_do)) is not None:
+            log_event("learned.taught")
+            return taught, text
+        if before and helper.UNHAPPY.match(text):
+            self.learned.wrong(before)
+        if before and (instead := self.learned.corrected(text, before, self._can_do)):
+            log_event("learned.corrected")
+            return None, instead
+        return None, self.learned.means(text)
+
     async def _pick_for(self, text: str, recent: list[dict], *, offline: bool
                         ) -> tuple[str, str, str | None] | None:
         """Loose speech that sounds like a job: one model call to put it in her
@@ -3425,6 +3457,11 @@ class Daemon:
         asked = self._tool_asked and time.monotonic() - self._tool_asked[0] < 90
         before = self._tool_asked[1] if asked else ""
         self._tool_asked = None
+        if not before and (known := self.learned.known(text)):
+            done = await asyncio.to_thread(self.desk.picked, known, text)
+            if done is not None and done.ok:
+                log_event("learned.known")
+                return done.text, DESK_VIA, None
         if offline or not (asked or tooluse.sounds_like_a_job(text)):
             return None
         turns = [(str(m.get("role")), str(m.get("text") or "")) for m in recent
@@ -3449,6 +3486,8 @@ class Daemon:
             done = await asyncio.to_thread(self.desk.picked, commands, f"{before} {text}")
             log_event("tooluse.picked", verdict="refused" if done is None else "done",
                       detail=f"commands={len(commands)}")
+            if done is not None and done.ok and not before and self._harmless(commands):
+                await asyncio.to_thread(self.learned.picked, text, commands)
             return (done.text, DESK_VIA, result.model) if done is not None else None
         if ask:
             self._tool_asked = (time.monotonic(), f"{before} {text}".strip()[-300:])
@@ -6877,6 +6916,11 @@ class Daemon:
                                         ts=iso_now()) or {}
 
         reply, via, model, fixture = None, None, None, None
+        if (company_command is None and not unparsed_command and self.desk.enabled
+                and not params.get("errand") and not self.desk.expecting()):
+            taught, route_text = await asyncio.to_thread(self._learn_from, route_text)
+            if taught is not None:
+                reply, via = taught, DESK_VIA
         receipt = None          # set only by a local intent that produces one
         queued_job_id = None
         connectivity = await self._connectivity_snapshot()
@@ -6888,7 +6932,7 @@ class Daemon:
                      "Noted — alone again. Secrets and private plans are back "
                      "on the table.")
             via = "local-awareness"
-        intent = (None if company_command is not None or unparsed_command
+        intent = (None if company_command is not None or unparsed_command or reply is not None
                   or bool(params.get("errand"))
                   else route(route_text))
         # J3: a MUTATING voice intent must clear the command floor (0.85) until
@@ -6910,7 +6954,7 @@ class Daemon:
                 intent = None
         # Words on the screen come before the older rules, which know only buttons
         # and gave up on "circle for me the text blueprint on this page".
-        if (company_command is None and speaker == "owner" and self.desk.enabled
+        if (company_command is None and reply is None and speaker == "owner" and self.desk.enabled
                 and not unparsed_command and not params.get("errand")
                 and (intent is None or intent.kind in ("point", "where", "search"))):
             shown = await self._show_for(route_text)
@@ -7088,7 +7132,10 @@ class Daemon:
             character = None if unparsed_command else character_note(self.governor.profile, decision, wit=wit)
             if character and speaker == "owner" and not restricted:
                 known = await asyncio.to_thread(self.knows.note, route_text, serious=bool(decision.serious_gate))
-                character = "\n\n".join(filter(None, (character, known)))
+                rules = self.learned.rules()
+                character = "\n\n".join(filter(None, (character, known, rules and (
+                    "WHAT THEY TOLD YOU ABOUT HOW THEY LIKE THINGS. This comes before any other note on style; "
+                    f"where two disagree, the later one counts:\n{rules}"))))
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,

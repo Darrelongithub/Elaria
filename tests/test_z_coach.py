@@ -187,3 +187,16 @@ async def test_when_everyone_runs_out_at_once_the_open_models_are_still_tried(tm
     with pytest.raises(agent.NoBrain):
         await brain.think(messages, [])
     await client.aclose()
+
+
+async def test_a_plan_that_worked_is_used_again_until_it_fails(tmp_path):
+    own = Mind("1. Read it. 2. Add it up.", "a new plan")
+    mind = coach_with(tmp_path, Mind(), own)
+    job = work(tmp_path, "add up my expenses spreadsheet by category", library=object(), touched=True)
+    plan = await mind.plan(job, ["run"])
+    mind.learn(job, ok=True)
+    again = work(tmp_path, "please add up my expenses spreadsheet by category", library=object())
+    assert await mind.plan(again, ["run"]) == plan and len(own.sent) == 1
+    mind.complaint("that's wrong")
+    assert await mind.plan(work(tmp_path, again.asked, library=object()), ["run"]) == "a new plan"
+    assert mind._worked_before("make a page about lions", theirs=True) == ""

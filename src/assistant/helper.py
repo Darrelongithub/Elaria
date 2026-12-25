@@ -131,6 +131,10 @@ _BOX = """You can program: `run` executes code in a locked box holding only the 
 _THEIRS = """For the user's own files use find_mine, then take_file; you get a copy, so save an improved version under a new name outside yours/. For their code use take_project: read the parts that matter, find the real cause, make the smallest change, run the tests or a small check, then put_back, which asks them. Match the style that is there.
 
 """
+_RULES = """How they told you they like things. Follow what applies here:
+{rules}
+
+"""
 _LEARNED = """What earlier jobs like this one taught you; use what fits:
 {learned}
 
@@ -190,6 +194,7 @@ class Helper:
         self.compose: Callable | None = None        # opens a written email; sending is theirs
         self.library: borrowed.Library | None = None
         self.about: Callable[[], str] = lambda: ""
+        self.rules: Callable[[], str] = lambda: ""      # how they told her to do things
         self.coach = None                           # plans, checks and remembers (coach.py)
         self.boxed = settings.get("run_code") is True and sandbox.available()
         self.brain = brain or agent.Brain(settings.get("brains") or agent.BRAINS)
@@ -312,6 +317,8 @@ class Helper:
         about = self.about().strip()[:1200] if _PERSONAL.search(job.said) else ""
         plain = self.coach is not None and library is None and not about and not job.recent and not self.coach.personal(job.said)
         extra = (_BOX if self.boxed else "") + (_THEIRS if library else "") + (_ABOUT.format(about=about) if about else "")
+        if rules := self.rules():
+            extra += _RULES.format(rules=rules)
         if self.coach and (learned := await asyncio.to_thread(self.coach.lessons, job.said, theirs=library is not None)):
             extra += _LEARNED.format(learned="\n".join(f"- {one}" for one in learned))
         # One window: a second job does without it.

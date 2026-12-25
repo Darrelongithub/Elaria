@@ -435,6 +435,7 @@ class Work:
     outputs: list[str] = field(default_factory=list)
     faults: list[str] = field(default_factory=list)
     planning: asyncio.Future | None = None
+    plan: str = ""
 
     KINDS = frozenset(
         ".html .css .js .json .md .txt .csv .svg .py .sh .ts .tsx .jsx .mjs .vue .java .kt .c .h .cpp .hpp .cs .go .rs .rb "

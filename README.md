@@ -283,6 +283,12 @@ No model call for any of these, and each reply reports what was checked afterwar
 - **Your old chats** (`scripts/learn_from_chats.py`): ordinary things she can use when she
   talks to you. Health, love, faith, family and money sit in a separate table no model
   is given: ask "what did I say about my health" and she opens them in a window here.
+- **She learns from you**: "from now on keep it short" is a rule she follows when she talks
+  and works; "when I say study time, open Spotify and mute the laptop" is a phrase; "no, I
+  meant Spotify" is done at once and learned the second time. Loose words she has twice
+  understood the same way need no model after that, and a job plan that worked is used
+  again. "What have you learned?" lists it, "forget that rule" drops the last one. It is all
+  in `learned.json`, yours to edit; rules go to her models, so private ones are refused.
 - **A scorecard** (`scripts/scorecard.py`): ten practice jobs with known answers, so a
   change to her can be measured. `--plain` leaves out the planning and checking.
 - WhatsApp (`[desk] whatsapp = true`): "Mum's number is 0712 345 678", then
