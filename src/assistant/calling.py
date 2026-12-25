@@ -23,6 +23,28 @@ from .wake_buffers import bytes_for
 FRAME_S = 0.03
 
 
+#: The microphone level (0 to 1, as `pactl` shows it) her ears were tuned at.
+TUNED_AT = 0.69
+
+
+def makeup(level: float | None) -> float:
+    """How much louder to make the sound when something turned the microphone down.
+
+    At 0.46 she heard 9 of 19 recorded calls, and all 19 with this. The level is
+    a cube, as sound servers count it. Never quieter, and never more than 6 times:
+    past that it is mostly noise.
+    """
+    return 1.0 if not level or level >= TUNED_AT else min(6.0, (TUNED_AT / level) ** 3)
+
+
+def louder(frame: bytes, gain: float) -> bytes:
+    if gain <= 1.01:
+        return frame
+    import numpy as np
+
+    return np.clip(np.frombuffer(frame, "<i2").astype(np.float32) * gain, -32768, 32767).astype("<i2").tobytes()
+
+
 class CallListener:
     #: Loudness of the cleaned sound that counts as a voice.
     VOICE_RMS = 0.004

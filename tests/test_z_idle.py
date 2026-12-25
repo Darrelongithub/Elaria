@@ -1,11 +1,13 @@
 """An all-day ear that costs next to nothing while nobody speaks."""
 import array
+import asyncio
 import random
 from types import SimpleNamespace
 
 import pytest
 
-from assistant.calling import CallListener
+from assistant.calling import CallListener, louder, makeup
+from assistant.daemon import Daemon
 from assistant.listener import is_swahili
 from assistant.tts import SpeechService
 
@@ -84,3 +86,40 @@ def test_a_swahili_reply_is_checked_by_ears_that_know_it(config, heard, fine):
     ears = SimpleNamespace(available=True, hear_swahili=lambda pcm, rate: heard, hear=lambda *a, **k: "sauer lemme fengua")
     speech = SpeechService(config, listener=ears)
     assert speech._render_verdict("Sawa, nimefungua.", {"pcm": b"x", "transcription": "", "sample_rate": 24000})[0] is fine
+
+
+def test_a_microphone_turned_down_is_made_up_for():
+    assert makeup(None) == makeup(0.69) == makeup(1.0) == 1.0
+    assert 3.3 < makeup(0.46) < 3.4 and makeup(0.05) == 6.0
+    loud = louder(b"\x00\x40\x10\x00", 3.0)
+    assert loud == b"\xff\x7f\x30\x00"              # clipped, never wrapped round
+    assert louder(b"\x01\x00", 1.0) == b"\x01\x00"
+
+
+async def test_her_ears_follow_the_microphone_level(config, monkeypatch):
+    d = Daemon(config)
+    monkeypatch.setattr("assistant.desk.run_command", lambda argv, *a: (0, "Volume: front-left: 30069 /  46% / -20.30 dB"))
+    task = asyncio.create_task(d._mic_level_loop("mic"))
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if d._mic_gain > 1:
+            break
+    task.cancel()
+    d.store.close()
+    assert 3.3 < d._mic_gain < 3.4
+
+
+def test_a_finished_press_gives_the_microphone_back(config):
+    """She ignored her name from the first push-to-talk until a restart."""
+    d = Daemon(config)
+    d._speaking_until = 0.0
+    d._ptt_session_id, d._ptt_released_at = "one", None
+    assert d._wake_capture_busy() == "ptt"          # just pressed
+    d._ptt_released_at = 5.0
+    d._ptt_finishing = {"one"}
+    assert d._wake_capture_busy() == "ptt"          # still being written down
+    d._ptt_finishing = set()
+    assert d._wake_capture_busy() is None
+    d._ptt_released_at, d._ptt_results = None, {"one": {}}
+    assert d._wake_capture_busy() is None           # ended by itself
+    d.store.close()

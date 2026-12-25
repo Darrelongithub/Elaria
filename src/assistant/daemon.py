@@ -36,6 +36,7 @@ import uuid
 import wave
 from contextvars import ContextVar
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
@@ -58,6 +59,7 @@ from .disclosure import (
     is_instruction,
 )
 from .gemini_client import GeminiClient, RateLimitError
+from .calling import louder, makeup
 from .honesty import denies, honest_reply, limits_note, no_path_request
 from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
@@ -3619,26 +3621,52 @@ class Daemon:
         try:
             line = PhoneLine(str(settings.get("url") or ""), self.config.config_path.parent / "whatsapp.env",
                              self.config.data_dir / "whatsapp-line", desk=self.desk, queue=self.cloud_queue,
-                             store=self.store)
+                             store=self.store, chat=partial(self._phone_chat_wait, asyncio.get_running_loop()))
         except Exception as exc:
             log_event("phone.line", level="error", verdict="off", detail=type(exc).__name__)
             return
-        every, failed = max(15.0, float(settings.get("every_s") or 30)), 0
+        every, failed, talked = max(15.0, float(settings.get("every_s") or 30)), 0, -1e9
         while True:
             if not (self.mode_manager.status(refresh=False).is_offline
                     or is_halted(self.config.socket_path.parent) or self.showoff.status().get("active")):
                 try:
                     for news in await asyncio.to_thread(line.tick):
                         await self._phone_news(news)
+                        talked = time.monotonic()
                     failed = 0
                 except Exception as exc:
                     failed += 1
                     if failed in (1, 20):
                         log_event("phone.line", level="warn", verdict="unreachable", detail=type(exc).__name__)
-            await asyncio.sleep(min(600.0, every * 2 ** min(failed, 5)))
+            # Mid-conversation, half a minute between answers is a long time.
+            pace = 5.0 if not failed and time.monotonic() - talked < 300 else every
+            await asyncio.sleep(min(600.0, pace * 2 ** min(failed, 5)))
+
+    def _phone_chat_wait(self, loop, said: str) -> str:
+        """`_phone_chat`, for the thread that collects the messages."""
+        return asyncio.run_coroutine_threadsafe(self._phone_chat(said), loop).result(60)
+
+    async def _phone_chat(self, said: str) -> str:
+        """Conversation over WhatsApp. A phone can be lost or borrowed, so she is
+        given only what was said on WhatsApp: no memory, files, mail or home chats."""
+        decision = self.governor.decide(TurnContext(user_text=said))
+        turns = [m for m in self.store.recent_messages(60) if m["channel"] == "phone" and str(m["via"] or "") != DESK_VIA][-8:]
+        body = "".join(f"{m['role']}: {m['text']}\n" for m in turns)
+        prompt, settings = build_chat_prompt(
+            (f"Recent messages on WhatsApp:\n{body}\nUser: " if body else "") + said, decision=decision,
+            limits_note=limits_note(frozenset()), character=character_note(self.governor.profile, decision),
+            daemon_facts=(f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}.",
+                          "They are texting you on WhatsApp from their phone. Here you can chat, set and list reminders, and say how "
+                          "the laptop is doing. You can't open, send, find or look up anything from here, and you have done nothing."))
+        made = await self._generate(prompt, gen_config=settings, purpose="user_turn", is_user_turn=True)
+        return honest_reply(str(made.text or ""), said, context=body)["text"].strip()
 
     async def _phone_news(self, news: dict) -> None:
         """Shown, never spoken: it can come at any hour."""
+        if news["kind"] == "chat":
+            self.sessions.append("user", news["said"], channel="phone", ts=iso_now())
+            self.sessions.append("assistant", news["text"], channel="phone", via="gemini", ts=iso_now())
+            return
         if news["kind"] == "plan":
             # A stranger's words go in a file, not in her conversation.
             file = Path.home() / "Elaria Jobs" / "WhatsApp messages.md"
@@ -3866,9 +3894,12 @@ class Daemon:
         # A PTT press that is still transcribing holds the mic even after
         # `_ptt_session_id` is cleared (it outlives the release), so BOTH
         # signals are read — neither alone is the whole answer.
-        if (self._dictation_task is not None
-                or self._ptt_session_id is not None
-                or self._ptt_finishing):
+        # The id itself stays after the press is over, so results can be fetched:
+        # taking it for a live press left her deaf from the first Win+N
+        # until she was restarted (2026-12-26).
+        starting = (self._ptt_session_id is not None and self._ptt_released_at is None
+                    and self._ptt_session_id not in self._ptt_results)
+        if self._dictation_task is not None or starting or self._ptt_finishing:
             return "ptt"
         return None
 
@@ -4664,6 +4695,22 @@ class Daemon:
         except Exception:
             return
 
+    _mic_gain = 1.0
+
+    async def _mic_level_loop(self, target: str) -> None:
+        """Other apps turn the microphone down (0.87 to 0.46 in a day). Rather than
+        fight them over it, she makes up for it in what she hears."""
+        from .desk import run_command
+
+        while target:
+            code, out = await asyncio.to_thread(run_command, ["pactl", "get-source-volume", target])
+            found = re.search(r"(\d+)%", out) if code == 0 else None
+            gain = makeup(int(found[1]) / 100 if found else None)
+            if abs(gain - self._mic_gain) > 0.05:
+                log_event("mic.level", verdict="made up" if gain > 1 else "fine", detail=f"gain={gain:.2f}")
+            self._mic_gain = gain
+            await asyncio.sleep(20)
+
     async def _hotword_loop(self) -> None:
         """Feed always-on frames through the guard + watchdog.
 
@@ -4691,13 +4738,16 @@ class Daemon:
                                            reason=f"hotword capture unavailable: {exc}"[:256])
             return
         self._caller = caller = await asyncio.to_thread(self._call_listener)
+        self._mic_gain = 1.0
+        level = (self._track_task(asyncio.create_task(self._mic_level_loop(str(getattr(source, "target", "") or ""))))
+                 if caller is not None else None)
         try:
             async for frame in source.frames():
                 if not guard.armed:
                     break
                 if caller is not None:
                     guard.note_frame(frame)
-                    await self._call_feed(caller, frame)
+                    await self._call_feed(caller, louder(frame, self._mic_gain))
                 elif self._wake_listen_source is not None:
                     # A verified session owns the mic: its frames go there and
                     # the always-on guard stays out of the way until it closes.
@@ -4760,6 +4810,8 @@ class Daemon:
                                   "state": "stalled", "error": str(exc)[:200]})
             await self._emit_capture_state("stalled", reason="error")
         finally:
+            if level is not None:
+                level.cancel()
             # Round Z: the stream ending underneath a wake session is the
             # same stall, one level up — the session must not sit on a queue
             # nothing is filling. Its own closer emits the state.
@@ -5502,6 +5554,7 @@ class Daemon:
         if self.mode == "listening":
             self.mode = "idle"
             await self.broadcast({"event": "status.changed", "mode": self.mode})
+        self._ptt_released_at = time.monotonic()
         log_event("cancel.release", session_id=str(session_id or ""),
                   verdict="released" if released else "release_unproven",
                   detail=(f"zeroized={zeroized}; task_killed={cancelled_task}; "
