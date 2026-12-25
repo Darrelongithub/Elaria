@@ -33,8 +33,9 @@ TAVILY = "https://api.tavily.com/search"
 GROQ = "https://api.groq.com/openai/v1"
 #: The work is Groq's: quick, but free accounts get 8,000 tokens a minute for
 #: each model, so a request must stay small ("room" is its size in characters).
-WORKERS = tuple({"model": m, "url": GROQ, "key": "ELARIA_GROQ_API_KEY", "room": 14_000} for m in (
-    "openai/gpt-oss-120b", "qwen/qwen3.8-27b"))
+#: Unasked, Groq cuts Qwen's answers to what is left of a small allowance ("most").
+WORKERS = ({"model": "openai/gpt-oss-120b", "url": GROQ, "key": "ELARIA_GROQ_API_KEY", "room": 14_000},
+           {"model": "qwen/qwen3.8-27b", "url": GROQ, "key": "ELARIA_GROQ_API_KEY", "room": 14_000, "most": 3500})
 #: Putting loose speech into her commands: as good as Gemini at it in a third
 #: of the time, and kept out of WORKERS so jobs can't use up its day.
 TRANSLATOR = ({"model": "openai/gpt-oss-20b", "url": GROQ, "key": "ELARIA_GROQ_API_KEY"},)
@@ -104,7 +105,23 @@ class Brain:
                 return made["content"], brain["model"]
         return None
 
-    async def think(self, messages: list[dict], tools: list[dict]) -> dict:
+    async def think(self, messages: list[dict], tools: list[dict], spare: Brain | None = None) -> dict:
+        """The next step. `spare` is asked when the usual ones are used up for
+        longer than is worth waiting, before Google's few requests are."""
+        if spare is not None and spare.brains:
+            first = [b for b in self.brains if b["url"] == self.brains[0]["url"]] if self.brains else []
+            soonest = min((self._rest.get(b["model"], 0) - time.monotonic() for b in first if fit(messages, b.get("room")) is not None),
+                          default=1e9)
+            if soonest > self.WORTH_WAITING_S:
+                for brain in spare.brains:
+                    if spare._rest.get(brain["model"], 0) > time.monotonic():
+                        continue
+                    message = await spare._ask(brain, messages, tools, self.START_S * 2)
+                    if message is not None and not cut_short(message):
+                        return message
+        return await self._think(messages, tools)
+
+    async def _think(self, messages: list[dict], tools: list[dict]) -> dict:
         until = time.monotonic() + self.GIVE_UP_S
         again, spare = False, None
         while self.brains and time.monotonic() < until:
@@ -200,9 +217,11 @@ class Brain:
     async def _ask(self, brain: dict, messages: list[dict], tools: list[dict], patience: float) -> dict | None:
         key = os.environ.get(str(brain.get("key") or ""), "")
         body = {"model": brain["model"], "messages": self._for(brain, messages), "stream": True,
-                **({"tools": tools} if tools else {})}
+                **({"tools": tools} if tools else {}), **({"max_completion_tokens": brain["most"]} if brain.get("most") else {})}
         if brain["url"] == GOOGLE or "gpt-oss" in brain["model"]:
-            body["reasoning_effort"] = "low"
+            body["reasoning_effort"] = brain.get("effort", "low")
+        elif brain.get("effort"):
+            body["reasoning"] = {"effort": brain["effort"]}
         rest, began, how, self._slipped = 30.0, time.monotonic(), "empty", ""
         try:
             async with asyncio.timeout(self.WHOLE_S), self._line(brain, key, body, patience) as reply:
@@ -397,6 +416,13 @@ class Work:
     reviewed: set[str] = field(default_factory=set)
     borrowing: bool = False             # it has seen something of theirs
     untested: bool = False
+    coach: object | None = None         # a stronger model that plans and checks (coach.py)
+    own: set[str] = field(default_factory=set)          # their name, and what she knows of them
+    touched: bool = False               # their files, chats or signed-in pages are in it
+    trail: list[tuple[str, str, str]] = field(default_factory=list)     # tool, how, what went wrong
+    outputs: list[str] = field(default_factory=list)
+    faults: list[str] = field(default_factory=list)
+    planning: asyncio.Future | None = None
 
     KINDS = frozenset(
         ".html .css .js .json .md .txt .csv .svg .py .sh .ts .tsx .jsx .mjs .vue .java .kt .c .h .cpp .hpp .cs .go .rs .rb "
@@ -420,6 +446,7 @@ class Work:
 
     def remember(self, name: str, text: str) -> None:
         """Keep what is theirs apart from what anyone could read."""
+        self.touched |= name in self._THEIRS or name.startswith("browser_") or name == "laptop"
         if name in ("search", "read_page"):
             self.public |= _words(text)
         elif name in self._THEIRS:
@@ -700,9 +727,13 @@ def own_work(inside: Path) -> bool:
     return top not in (borrowed.YOURS, NOTES, "__pycache__") and not re.fullmatch(r"before \d{6}", top)
 
 
+#: How long the work waits for a plan before starting without it.
+PLAN_WAIT_S = 15.0
 #: Asking for an email to be written, not talking about one.
 EMAIL = (r"(?:draft|write|send|compose)\s+(?:\w+\s+){0,5}?e-?mails?(?!\s+(?:address|app|client))|(?:^|(?:please|you|and|then|elaria|ok|okay)[\s,]+)e-?mail\s+"
          r"(?!(?:is|was|address|app|from|me|and|or|inbox|client|account|about|marketing)\b)\w+")
+#: Quick things, where a plan only costs time.
+_NO_PLAN = re.compile(rf"\b(?:{EMAIL}|play|watch|listen|open)\b", re.I)
 _LOOK_IT_UP = re.compile(r"\b(?:research|find out|look up)\b", re.I)
 _RESEARCH = re.compile(r"\b(?:research|sources?|references?|report|facts?|find out|look up|study)\b", re.I)
 #: A sources list is a heading and what follows it, not any use of the word.
@@ -802,6 +833,9 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
                messages: list[dict] | None = None, keep: Callable[[list[dict]], None] = lambda m: None) -> str:
     """Run one job to its end and return its last words. `messages` carries on
     one that was interrupted; `keep` is given the history after every step."""
+    if messages is None and job.coach is not None and not _NO_PLAN.search(job.asked):
+        job.planning = asyncio.ensure_future(job.coach.plan(job, [t["function"]["name"] for t in job.tools()]))
+        await asyncio.wait({job.planning}, timeout=PLAN_WAIT_S)
     messages = messages or [{"role": "system", "content": prompt}, {"role": "user", "content": ask}]
     job.remember("", ask)
     if re.search(r"\b(?:that|this|it|those|these|them)\b", job.asked, re.I):
@@ -816,10 +850,21 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
     searches, nudged, owned_up, checked, reminded, answered = 0, False, False, False, False, False
     worked: dict[str, bool] = {}
     errors: dict[str, str] = {}
+    failing, helped, inspected = 0, 0, False
     for turn in range(most):
+        if job.planning is not None and job.planning.done():
+            plan, job.planning = "" if job.planning.cancelled() or job.planning.exception() else job.planning.result(), None
+            if plan:
+                messages.append({"role": "user", "content": "Advice from a more experienced colleague. Follow it where it fits, "
+                                 f"and get on with the job:\n{plan}"})
+        if failing >= 3 and helped < 2 and job.coach is not None:
+            failing, helped = 0, helped + 1
+            if advice := await job.coach.unstick(job, messages):
+                messages.append({"role": "user", "content": f"A more experienced colleague looked at why this keeps failing:\n{advice}"})
         if turn == most - 4:
             messages.append({"role": "user", "content": "Time is nearly up. Save what you have and finish."})
-        message = await brain.think(_shorter(messages), tools)
+        lent = job.coach.worker(job, messages) if job.coach is not None else None
+        message = await (brain.think(_shorter(messages), tools, lent) if lent else brain.think(_shorter(messages), tools))
         messages.append(message)
         calls = message.get("tool_calls") or []
         if not calls:
@@ -853,6 +898,15 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
                                  "call put_back now, which asks the user. Then give your final message."})
                 continue
             job.rescue(last=True)
+            # Emails wait for the user, and a project was tested and shown to them already.
+            if job.coach is not None and not inspected and not job.drafts and not job.copies and turn < most - 6:
+                inspected = True
+                job.faults = await job.coach.check(job, str(message.get("content") or ""))
+                if job.faults:
+                    messages.append({"role": "user", "content": "A careful colleague checked your work and says:\n" + "\n".join(job.faults)
+                                     + "\nFix what they are right about; they can be wrong, so test before you change figures. Then give "
+                                     "your final message to the user, without mentioning the check."})
+                    continue
             job.seal()
             said = str(message.get("content") or "")
             if loose:               # said by code: a copy is easily taken for the real thing
@@ -900,6 +954,10 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
         for call, result in zip(calls, results, strict=True):
             name, fine = str(call.get("function", {}).get("name") or ""), not result.startswith("Error")
             worked[name] = worked.get(name, False) or fine
+            failing = 0 if fine else failing + 1
+            job.trail.append((name, str(call.get("function", {}).get("arguments") or "")[:200], "" if fine else result[7:160]))
+            if name == "run" and fine:
+                job.outputs.append(result)
             if not fine:
                 errors[name] = result[7:160]
             job.remember(name or "?", result)

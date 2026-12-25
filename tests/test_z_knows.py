@@ -109,3 +109,58 @@ async def test_stop_is_answered_truthfully(config, monkeypatch):
     monkeypatch.setattr(d.helper, "stop", stop)
     assert (await d._job_for("stop", [], offline=False))[0] == "Stopped it."
     d.store.close()
+
+
+def _with_private(tmp_path):
+    (tmp_path / "private-words.txt").write_text("Zorblat\n")
+    build(tmp_path, [*FILLER, talk("Zebra", "the doctor said my results are back tomorrow"),
+                     talk("Zoo", "Zorblat and i were at the park all day long"), talk("Keys", "my doctor portal password is hunter2")])
+    return Knows(tmp_path)
+
+
+@pytest.mark.parametrize("asked, holds", [("what did i say about my health", "results are back"), ("do you remember what i wrote about Zorblat", "at the park"),
+                                          ("what do you know about my health", "results are back")])
+def test_private_things_are_found_for_the_owner(tmp_path, asked, holds):
+    count, page = _with_private(tmp_path).private_answer(asked)
+    assert count == 1 and holds in page.read_text() and "hunter2" not in page.read_text()
+    assert page.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("asked", ["how is my health", "what did i just say about my health", "what did i ask you to do about my health",
+                                   "remind me about the doctor", "what did i write about elephants"])
+def test_but_only_when_they_ask_what_they_once_said(tmp_path, asked):
+    assert _with_private(tmp_path).private_answer(asked) is None
+
+
+async def test_what_is_private_reaches_no_model_and_no_history(config, monkeypatch):
+    folder = config.data_dir / "knows"
+    folder.mkdir(parents=True)
+    known, d, opened = _with_private(folder), Daemon(config), []
+    monkeypatch.setattr(d.desk.desktop, "launch", lambda argv: opened.append(argv))
+
+    async def never(*a, **k):
+        raise AssertionError("a model was asked")
+
+    monkeypatch.setattr(d, "_generate", never)
+    got = await d._ask({"text": "what did i say about my health", "speak": False})
+    assert [argv[1:] for argv in opened] == [[str(folder / "found.txt")]] and "on your screen" in got["reply"]
+    assert "results" not in str(d.sessions.history(limit=9)) + str(got)
+    monkeypatch.setattr(d.disclosure, "company", lambda: True)
+    assert "alone" in (await d._ask({"text": "what did i say about my health", "speak": False}))["reply"]
+    assert len(opened) == 1
+    # The one door to a model never holds it either.
+    assert "results" not in known.note("what did i say about my health and the doctor")
+    d.store.close()
+
+
+def test_old_chats_are_never_lent_to_a_job(tmp_path):
+    import zipfile
+
+    from assistant.borrowed import Library
+    with zipfile.ZipFile(tmp_path / "export.zip", "w") as zipped:
+        zipped.writestr("conversations.json", "[]")
+    with zipfile.ZipFile(tmp_path / "homework.zip", "w") as zipped:
+        zipped.writestr("essay.txt", "x")
+    library = Library(None)
+    assert library._private(str(tmp_path / "export.zip")) and library._private("/x/conversations-000.json")
+    assert not library._private(str(tmp_path / "homework.zip"))

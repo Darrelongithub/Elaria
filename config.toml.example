@@ -616,6 +616,10 @@ run_code = false
 # back into a real project only after a spoken yes. What it reads goes to her model;
 # secrets and [privacy] never_send_to_cloud are left out.
 your_files = false
+# Let OpenRouter's big free models (OPENROUTER_API_KEY) plan and check jobs. They may keep
+# what they are sent, so they only get jobs that touch none of your files, chats,
+# signed-in pages or name; Google does those.
+open_models = false
 # Models to think with, best first; empty uses Groq's
 # with ELARIA_GROQ_API_KEY and Google's with GEMINI_API_KEY for pages and backup.
 # TAVILY_API_KEY lets her search the whole web; without it she uses Wikipedia.

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,20 @@ _LENT = (".venv", "venv", "node_modules")
 
 def _mark(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _is_chats(path: str) -> bool:
+    """Their conversations with other assistants, zipped or not: never for a job."""
+    name = Path(path).name.lower()
+    if re.fullmatch(r"conversations(?:-\d+)?\.(?:json|zip)|chat\.html|found\.txt", name):
+        return True
+    if not name.endswith(".zip"):
+        return False
+    try:
+        with zipfile.ZipFile(path) as zipped:
+            return any(re.search(r"(?:^|/)conversations(?:-\d+)?\.json$", n) for n in zipped.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def tidy(text: str) -> str:
@@ -82,7 +97,7 @@ class Library:
         self.index, self.never = index, [str(expand(p)) for p in never_send or ()]
 
     def _private(self, path: str) -> bool:
-        return bool(desk._SECRET.search(Path(path).name) or (self.never and is_protected(Path(path), self.never)))
+        return _is_chats(path) or bool(desk._SECRET.search(Path(path).name) or (self.never and is_protected(Path(path), self.never)))
 
     def wanted(self, said: str) -> bool:
         """The request is about something of theirs."""

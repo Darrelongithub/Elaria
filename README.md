@@ -276,6 +276,15 @@ No model call for any of these, and each reply reports what was checked afterwar
   With `your_files` she works on copies of files you name and of your code projects;
   code goes back into the real project only after your yes, and the old versions are
   kept in the job's folder under `~/Elaria Jobs`.
+  A stronger model plans each job, helps when it is stuck and checks the result; what
+  went wrong is kept as a short lesson in `lessons.jsonl` for the next job like it.
+  With `open_models` and an `OPENROUTER_API_KEY`, OpenRouter's big free models do that
+  for jobs that touch nothing of yours. The others go to Google.
+- **Your old chats** (`scripts/learn_from_chats.py`): ordinary things she can use when she
+  talks to you. Health, love, faith, family and money sit in a separate table no model
+  is given: ask "what did I say about my health" and she opens them in a window here.
+- **A scorecard** (`scripts/scorecard.py`): ten practice jobs with known answers, so a
+  change to her can be measured. `--plain` leaves out the planning and checking.
 - WhatsApp (`[desk] whatsapp = true`): "Mum's number is 0712 345 678", then
   "WhatsApp Mum: on my way". She reads it back and sends only after a yes, from her
   own browser window, which needs linking to your phone once. Tested against a

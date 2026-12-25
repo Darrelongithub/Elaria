@@ -832,6 +832,7 @@ DEFAULTS: dict = {
         "your_chrome": False,
         "run_code": False,
         "your_files": False,
+        "open_models": False,
         "brains": [],
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

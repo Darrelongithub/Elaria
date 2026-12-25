@@ -49,4 +49,4 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     made = build(load_config().data_dir / "knows", chats([Path(f).expanduser() for f in sys.argv[1:]]))
     print(f"Read {made['chats']} chats. She can search {made['kept']} of your {made['messages']} messages; "
-          f"{made['private']} chats were too private to keep.")
+          f"{made['held']} more are private: she only ever shows you those, here.")

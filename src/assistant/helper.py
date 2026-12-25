@@ -68,6 +68,12 @@ TELLING = re.compile(
     r"(?!.{0,40}\b(?:you to|so (?:please )?(?:find|make|write|do|get|open|look))\b)", _I)
 
 
+#: Said about the job that just ended.
+UNHAPPY = re.compile(
+    r"^\s*(?:(?:no|nah|bro|elaria|but|and|hey|ok|okay)[\s,.]+)*(?:that(?:'s|s| is| was)?|it(?:'s|s| is| was)?|this(?: is| was)?|you)\s+(?:\w+\s+){0,3}?"
+    r"(?:wrong|incorrect|not what i (?:asked|wanted|meant)|not right|missed|forgot|didn'?t (?:do|work|finish)|doesn'?t work|bad|trash|ugly|broken)\b", _I)
+
+
 def is_job(text: str) -> bool:
     """Work for a while, not one action or a chat."""
     said = " ".join(str(text or "").replace("’", "'").split())
@@ -125,6 +131,10 @@ _BOX = """You can program: `run` executes code in a locked box holding only the 
 _THEIRS = """For the user's own files use find_mine, then take_file; you get a copy, so save an improved version under a new name outside yours/. For their code use take_project: read the parts that matter, find the real cause, make the smallest change, run the tests or a small check, then put_back, which asks them. Match the style that is there.
 
 """
+_LEARNED = """What earlier jobs like this one taught you; use what fits:
+{learned}
+
+"""
 _ABOUT = """What you know about them, to judge what fits; never repeat it in searches or pages unless the job needs it:
 {about}
 
@@ -180,6 +190,7 @@ class Helper:
         self.compose: Callable | None = None        # opens a written email; sending is theirs
         self.library: borrowed.Library | None = None
         self.about: Callable[[], str] = lambda: ""
+        self.coach = None                           # plans, checks and remembers (coach.py)
         self.boxed = settings.get("run_code") is True and sandbox.available()
         self.brain = brain or agent.Brain(settings.get("brains") or agent.BRAINS)
         self.designer = agent.Brain(agent.DESIGNERS) if brain is None else brain
@@ -297,8 +308,12 @@ class Helper:
                 job.doing = was
 
         library = self.library if self.library and await asyncio.to_thread(self.library.wanted, job.ask) else None
+        # "Make me a page about volcanoes" says "me" but is about nobody.
         about = self.about().strip()[:1200] if _PERSONAL.search(job.said) else ""
+        plain = self.coach is not None and library is None and not about and not job.recent and not self.coach.personal(job.said)
         extra = (_BOX if self.boxed else "") + (_THEIRS if library else "") + (_ABOUT.format(about=about) if about else "")
+        if self.coach and (learned := await asyncio.to_thread(self.coach.lessons, job.said, theirs=library is not None)):
+            extra += _LEARNED.format(learned="\n".join(f"- {one}" for one in learned))
         # One window: a second job does without it.
         # Work on their files rarely needs it, and its tools take room.
         mine = (self.browser is not None and not self.browser.lock.locked()
@@ -307,15 +322,29 @@ class Helper:
         async with self.browser.lock if mine else contextlib.nullcontext():
             if signed_in:
                 self.browser.taken = False
+            work = agent.Work(
+                job.folder, job.said, self.fetch, laptop, self.find,
+                browser=self.browser if mine else None, ask=ask, designer=self.designer,
+                compose=self.compose and (lambda *mail: self.compose(job, *mail)),
+                hidden=agent._words(f"{self.owner} {about}"), boxed=self.boxed, library=library, copies=job.copies, took=job.took,
+                private=job.recent or job.messages is not None or signed_in,
+                coach=self.coach, own=agent._words(f"{self.owner} {about}"),
+                # What was said before, or read before a restart, may be private.
+                touched=job.recent or job.messages is not None or library is not None)
+            ended = False
             try:
-                return await agent.work(
-                    self.brain, _PROMPT.format(owner=self.owner, extra=extra, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
-                    agent.Work(job.folder, job.said, self.fetch, laptop, self.find,
-                               browser=self.browser if mine else None, ask=ask, designer=self.designer, compose=self.compose and (lambda *mail: self.compose(job, *mail)),
-                               hidden=agent._words(f"{self.owner} {about}"), boxed=self.boxed, library=library, copies=job.copies, took=job.took,
-                               private=job.recent or job.messages is not None or signed_in),
-                    step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job), keep=lambda m: self._keep(job, m))
+                said = await agent.work(
+                    self.brain, _PROMPT.format(owner="the user" if plain else self.owner, extra=extra, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
+                    work, step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job),
+                    keep=lambda m: self._keep(job, m))
+                ended = True
+                return said
             finally:
+                if work.planning is not None:
+                    work.planning.cancel()
+                if self.coach and ended:
+                    with contextlib.suppress(OSError):
+                        self.coach.learn(work, ok=not said.startswith("I ran out of steps"))
                 # What they asked to see or hear is the point of the job; leave it be.
                 if mine and self.browser.running:
                     if self.browser.playing or _SHOW.search(job.said):

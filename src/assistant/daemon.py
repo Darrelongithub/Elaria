@@ -40,7 +40,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, helper, sight, tooluse, workings
+from . import __version__, agent, borrowed, browser, chrome_link, coach, helper, sight, tooluse, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -606,6 +606,9 @@ class Daemon:
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
         self.helper.about = lambda: self.knows._file("about.md")
+        if self.helper.ready():
+            self.helper.coach = coach.Coach(config.data_dir / "lessons.jsonl", personal=self.knows.personal,
+                                            share=config.section("helper").get("open_models") is True)
         if config.section("helper").get("your_files") is True:
             self.helper.library = borrowed.Library(
                 self.desk.index, config.section("privacy").get("never_send_to_cloud") or ())
@@ -616,6 +619,10 @@ class Daemon:
         self.helper.brain.note = lambda model, how, took: log_event(
             "helper.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
         self.helper.designer.note = self.helper.brain.note
+        if self.helper.coach is not None:
+            for mind in filter(None, (self.helper.coach.open, self.helper.coach.own)):
+                mind.note = lambda model, how, took: log_event(
+                    "helper.coach", verdict=how, detail=f"model={model}; s={took:.1f}")
         self._translator = agent.Brain(agent.TRANSLATOR if self.helper.ready() else ())
         self._translator.note = lambda model, how, took: log_event(
             "tooluse.thought", verdict=how, detail=f"model={model}; s={took:.1f}")
@@ -3252,6 +3259,23 @@ class Daemon:
             reply = "I tried to look at your screen and couldn't. Nothing was circled."
         return reply, DESK_VIA, None
 
+    async def _private_for(self, text: str) -> str | None:
+        """What they once wrote about something private: shown here, given to no model.
+        The reply, which is spoken by a cloud voice and kept as history, holds none of it."""
+        if not self.knows.looks_back(text):
+            return None
+        if self.disclosure.company():
+            return "Ask me that when we're alone."
+        found = await asyncio.to_thread(self.knows.private_answer, text)
+        if found is None:
+            return None
+        count, page = found
+        problem = await asyncio.to_thread(self.desk.desktop.launch,
+                                          ["kwrite" if shutil.which("kwrite") else "xdg-open", str(page)])
+        many = "one thing" if count == 1 else f"{count} things"
+        return (f"I found {many} you wrote about that. It's private, so it's on your screen and I haven't sent it anywhere."
+                if problem in ("", None, "quiet") else f"I found {many} you wrote about that, but I couldn't open the window.")
+
     async def _job_for(self, text: str, recent: list[dict], *, offline: bool
                        ) -> tuple[str, str, str | None] | None:
         """Work that takes a while goes to the background; so do questions about it."""
@@ -3266,6 +3290,8 @@ class Daemon:
             return ("Stopped it." if count == 1 else f"Stopped {count} jobs."), DESK_VIA, None
         if helper.HOW_GOES.match(text) and self.helper.jobs:
             return self.helper.progress(), DESK_VIA, None
+        if self.helper.coach is not None and helper.UNHAPPY.match(text):
+            await asyncio.to_thread(self.helper.coach.complaint, text)
         if not helper.is_job(text):
             return None
         if offline:
@@ -6905,6 +6931,9 @@ class Daemon:
             via = "local-clock"
         elif intent is not None:
             reply, via, receipt = await self._run_intent(intent)
+        if reply is None and intent is None and not unparsed_command and not params.get("errand"):
+            reply = await self._private_for(route_text)
+            via = DESK_VIA if reply is not None else via
         if (reply is None and wake is not None and wake.is_checkin
                 and not unparsed_command):
             # "Elaria" / "hey Elaria" alone: a check-in. The settled terse line
