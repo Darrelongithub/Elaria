@@ -602,8 +602,8 @@ class Result:
 
 
 _LEAD = re.compile(
-    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|just|elaria|quickly)[\s,]+)*"
-    r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:(?:please|also|just)\s+)*|"
+    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|just|elaria|quickly|yeah|yes|um+|uh+|er+|like)(?:[\s,.!?]+|$))*"
+    r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:(?:please|also|just|like|maybe)\s+)*|"
     r"i\s+(?:need|want)\s+you\s+to\s+)?(?:please\s+)?", _I)
 _TAIL = re.compile(r"(?:[\s,]+(?:please|for me|now|right now|thanks|thank you))*\s*[.!?]*\s*$", _I)
 _PCT = r"(\d{1,3})\s*(?:%|percent)?"
@@ -651,6 +651,10 @@ _ACCESS = _p(r"(?:do you have access to|have you got access to|(?:access|see|rea
              r"my\s+(?:files|documents|folders|laptop)")
 _ME = _p(r"(?:what(?:'s| is)\s+my\s+name|who\s+am\s+i|do\s+you\s+know\s+(?:my\s+name|who\s+i\s+am))")
 _WHO = _p(r"who(?:'s| is)\s+(\w+)")
+#: "Remind me what we said" asks for an answer, not an alarm.
+_RECALL = _p(r"remind\s+me\s+(?:again\b.*|of\b.*|(?:what|who|whose|how|why|which|where|if|whether)\b(?!.*\b(?:at|in)\s+\d).*)")
+_CAN_REMIND = _p(r"(?:(?:can|could|do|will)\s+you\s+(?:even\s+|also\s+|still\s+)?|are\s+you\s+able\s+to\s+)(?:set|make|do|create)\s+(?:any\s+|me\s+)?"
+                 r"(?:reminders|alarms|timers)")
 _REMIND = _p(r"remind\s+me\s+(.+)|(?:set|create|add|make|start|put|give me)\s+(?:me\s+)?(?:up\s+)?(?:an?\s+|another\s+|the\s+)?"
              rf"((?:.{{1,20}}?\s+)?(?:reminder|alarm|timer|countdown)\b.*)|(wake\s+me(?:\s+up)?\b.*)"
              rf"|({_NUM}[\s-]*(?:second|minute|min|hour)s?\s+timer)|(timer\s+for\s+.+)")
@@ -679,6 +683,9 @@ _READ = _p(r"(?P<verb>read(?:\s+me)?|summari[sz]e|proofread|explain|review|check
            r"(?P<a>.+?)(?:\s*(?:,|and|then)\s+(?:tell|summari[sz]e|explain|give|say|let|what|how|find|list|check)\b.*)?"
            r"|(?P<b_verb>what\s+does)\s+(?P<b>.+?)\s+say(?:\s+about\s+.+)?")
 _ORDINAL = _p(r"open\s+(?:it|that|(?:the\s+)?(first|second|third|1st|2nd|3rd)(?:\s+one)?|that\s+one)")
+#: Between sentences, but not inside "Dr. Smith", "5 p.m." or "report.pdf".
+_SENTENCES = re.compile(r"(?<!\bDr[.])(?<!\bMr[.])(?<!\bMrs[.])(?<!\bMs[.])(?<!\bSt[.])(?<!\bProf[.])"
+                        r"(?:(?<=\w\w[.!?;])|(?<=\d[.!?;])|(?<=[ap][.]m[.])(?=\s+[A-Z]))(?:\s+(?=[^\W\d_])|(?=[A-Z][a-z]))|\n+")
 _SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+)\s*", _I)
 
 
@@ -703,6 +710,9 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
     (r"(?:shut|kill)\s+(?:down\s+)?(?P<q>(?!up\b|down\b).+)", r"close {q}"),
     (r"(?:play|go\s+to)\s+(?:the\s+)?next\s+(?P<q>video|song|track|one)", r"next {q}"),
     (r"paste(?:\s+(?:it|that|this))?(?:\s+here)?", "press ctrl+v"),
+    (r"(?:i\s+(?:need|want)|give\s+me|i'd\s+like)\s+an?\s+(?P<w>reminder|alarm|timer)\b(?P<q>.*)", r"set a {w}{q}"),
+    (r"(?P<w>reminder|alarm)\s+(?P<q>(?:for|at|to|in|tomorrow|tonight|on)\b.*\d.*)", r"set a {w} {q}"),
+    (r"remind\s+me", "remind me later"),
     (r"timer\s+(?:of\s+)?(?P<q>\d.*)", r"set a timer for {q}"),
     (r"(?:set|turn|put)\s+(?:the\s+|my\s+)?(?P<w>volume|brightness)\s+(?:up\s+|down\s+)?(?:to\s+)?half(?:way)?", r"{w} 50"),
     (r"(?:set|turn|put)\s+(?:the\s+|my\s+)?(?P<w>volume|brightness)\s+(?:up\s+)?(?:to\s+)?(?:full|max(?:imum)?)", r"{w} 100"),
@@ -766,6 +776,8 @@ class Desk:
             if steps and all(s and s.kind in _TOGETHER for s in steps) \
                     and any(s.kind == "screen" for s in steps):
                 return steps
+        if found := self._reminders_among(text):
+            return found
         whole = self._parse_one(text)
         if whole is not None and whole.kind != "unknown":
             return [whole]
@@ -776,6 +788,19 @@ class Desk:
         if any(s is None or s.kind not in _TOGETHER for s in steps):
             return [whole] if whole else None
         return steps
+
+    def _reminders_among(self, text: str) -> list[Step]:
+        """The reminders, each with its time, in a run of sentences.
+
+        "Circle the word. Elaria. Remind me at 2:20." is one breath to a
+        microphone. Only reminders are picked out like this: they are said back,
+        and easily undone.
+        """
+        said = [p for p in _SENTENCES.split(text) if p.strip()]
+        if not 2 <= len(said) <= 12:
+            return []
+        return [s for p in said if (s := self._parse_one(p)) and s.kind == "remind"
+                and (parse_every(s.args["text"], self.now()) or parse_when(s.args["text"], self.now())[0])][:6]
 
     def _parse_one(self, text: str) -> Step | None:
         ask = _TAIL.sub("", text[_LEAD.match(text).end():]).replace("’", "'").strip()
@@ -825,6 +850,8 @@ class Desk:
             return Step("unschedule", {"all": bool(m[1]) or (m[2] or "").endswith("s"), "about": m[3] or "", "brief": bool(m[4])})
         if later := self._later(ask):
             return Step("schedule", later)
+        if _CAN_REMIND.match(_TAIL.sub("", text).strip()) or _CAN_REMIND.match(ask):
+            return Step("can_remind")
         if _REMINDED.match(ask):
             return Step("reminded")
         if _REMINDERS.match(ask):
@@ -835,7 +862,7 @@ class Desk:
                                    "word": m[3].lower()})
         if m := _EVERY_FIRST.match(ask):
             ask = f"remind me {m[1]} {m[2]}"
-        if m := _REMIND.match(ask):
+        if (m := _REMIND.match(ask)) and not _RECALL.match(ask):
             return Step("remind", {"text": next(g for g in m.groups() if g)})
         if _PROJECTS.match(ask):
             return Step("projects")
@@ -1644,6 +1671,9 @@ class Desk:
 
     # reminders
 
+    def _do_can_remind(self):
+        return "Yep. Say something like: remind me to eat at 6."
+
     def _do_remind(self, text: str):
         wake = bool(re.match(r"wake\b", text, _I))
         alarm = wake or bool(re.search(r"\balarm\b", text, _I))
@@ -1660,7 +1690,7 @@ class Desk:
         what = re.sub(r"^\W*(?:wake\s+me(?:\s+up)?|(?:an?\s+)?(?:reminder|alarm|timer|countdown))\b", "",
                       rest.strip(), flags=_I)
         what = re.sub(r"\b(?:reminder|alarm|timer|countdown)\b", "", what, flags=_I)
-        what = re.sub(r"^\W*(?:(?:to|that|about|for|at|in|on|by)\b\s*)+|"
+        what = re.sub(r"^\W*(?:(?:to|that(?:\s+says)?|saying|about|for|at|in|on|by)\b\s*)+|"
                       r"(?:\s+(?:at|in|on|by|for))+\W*$", "", what.strip(), flags=_I)
         what = re.sub(r"\s+", " ", what).strip(" ,.")
         what = what or ("wake up" if alarm else "timer done" if timer else "")

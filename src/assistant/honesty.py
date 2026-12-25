@@ -333,9 +333,13 @@ def limits_note(able=frozenset()) -> str:
         "The program around you, not you, finds, lists and opens files, folders, "
         "projects and apps, changes sound and brightness, plays or pauses media, takes "
         "screenshots and sets reminders. It did not recognise this message as one of "
-        "those. Never say you lack access to files. If the user wants one of those, "
+        "those. Never say you lack access to files or can't set reminders. If the user wants one of those, "
         "say how to ask, for example \"find my essay\" or \"open Firefox\". "
-        if able else "")
+        if "files" in able else "")
+    if "files" in able:
+        limits = limits.replace("change laptop settings, power the laptop off, ", "")
+        handled += ("It also reads the battery, storage, memory and heat, switches Wi-Fi and Bluetooth, and locks, "
+                    "restarts or shuts down the laptop when asked. ")
     if "screen" in able:
         handled += ("It also presses buttons, types, scrolls and moves windows when asked, "
                     "for example \"click Save\" or \"in the calculator, work out 12 times 9\". "
@@ -566,6 +570,23 @@ def honest_reply(reply: str, user_text: str = "", *, context: str = "",
     else:
         text = " ".join([*kept, denial])
     return {"text": text, "changed": True, "rules": rules}
+
+
+#: Real abilities a model has said she lacks -> how to ask for each.
+_UNDERSOLD = tuple((re.compile(rf"\b(?:can(?:'t|not)|unable to|not able to|don't have (?:a|any) way to|no way to)\s+(?:\w+\s+){{0,2}}?{what}", _I), area, how)
+                   for what, area, how in (
+    (r"(?:set|make|create|add|do|schedule)\s+(?:up\s+)?(?:you\s+)?(?:a\s+|an\s+|any\s+)?(?:\w+\s+)?(?:reminders?|alarms?|timers?)\b",
+     "reminders", "remind me to eat at 6"),
+    (r"remind\s+you\b", "reminders", "remind me to eat at 6"),
+    (r"(?:see|read|look\s+at|view)\s+(?:what's\s+on\s+)?(?:your|the)\s+screen\b", "screen", "circle the word total"),
+))
+
+
+def undersold(reply: str, able=frozenset()) -> str | None:
+    """What to say instead of "I can't set reminders" when she can, else None."""
+    said = str(reply or "").replace("’", "'")
+    how = [h for rule, area, h in _UNDERSOLD if area in able and rule.search(said)]
+    return f"I can do that, I just didn't catch it properly. Say it on its own, like: {how[0]}." if how else None
 
 
 def denies(reply: str, area: str) -> bool:

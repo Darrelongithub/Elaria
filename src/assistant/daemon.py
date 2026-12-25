@@ -60,7 +60,7 @@ from .disclosure import (
 )
 from .gemini_client import GeminiClient, RateLimitError
 from .calling import louder, makeup
-from .honesty import denies, honest_reply, limits_note, no_path_request
+from .honesty import denies, honest_reply, limits_note, no_path_request, undersold
 from .initiative import InitiativeError, InitiativeService, KnockSignal
 from .ipc import IpcPrincipal, ipc_peer_principal, serve
 from .journal_log import log_event
@@ -3664,12 +3664,14 @@ class Daemon:
         body = "".join(f"{m['role']}: {m['text']}\n" for m in turns)
         prompt, settings = build_chat_prompt(
             (f"Recent messages on WhatsApp:\n{body}\nUser: " if body else "") + said, decision=decision,
-            limits_note=limits_note(frozenset()), character=character_note(self.governor.profile, decision),
+            limits_note=limits_note(frozenset({"reminders"})), character=character_note(self.governor.profile, decision),
             daemon_facts=(f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A}.",
                           "They are texting you on WhatsApp from their phone. Here you can chat, set and list reminders, and say how "
-                          "the laptop is doing. You can't open, send, find or look up anything from here, and you have done nothing."))
+                          "the laptop is doing: code around you does those, and it didn't take this message for one, so if they want "
+                          "one, say how to ask, like \"remind me to eat at 6\". You can't open, send, find or look up anything from here, and you have done nothing."))
         made = await self._generate(prompt, gen_config=settings, purpose="user_turn", is_user_turn=True)
-        return honest_reply(str(made.text or ""), said, context=body)["text"].strip()
+        reply = str(made.text or "")
+        return undersold(reply, {"reminders"}) or honest_reply(reply, said, context=body)["text"].strip()
 
     async def _phone_news(self, news: dict) -> None:
         """Shown, never spoken: it can come at any hour."""
@@ -7613,6 +7615,11 @@ class Daemon:
                     if rescued is not None:
                         reply, via, _ = rescued
                         model = None        # what is said now is her own receipt
+                if (model is not None and speaker == "owner"
+                        and (better := undersold(reply, self._desk_areas())) is not None):
+                    self._log_reply_substitution(reason="honesty:undersold", rule="honesty", original_len=len(reply),
+                                                 replacement=better, turn=route_text)
+                    reply, via, model = better, "gemini-corrected", None
                 if model is not None and via != "local-timeout-fallback":
                     checked = honest_reply(
                         reply, route_text, context=f"{context}\n{history_lines}",
