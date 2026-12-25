@@ -50,7 +50,7 @@ from .console import ConsoleService, SessionService
 from .containment import configured_discovery_roots, narrow_roots, require_within_roots
 from .cost import day_start_iso, iso_now, month_start_iso
 from .desk import AREAS as DESK_AREAS
-from . import agent, browser, chrome_link, helper, sight, tooluse, workings
+from . import agent, borrowed, browser, chrome_link, helper, sight, tooluse, workings
 from .desk import SAID_OFTEN
 from .desk import VIA as DESK_VIA
 from .knows import Knows
@@ -593,6 +593,8 @@ class Daemon:
                 mode=str(getattr(config, "gemini_mode", "mock")),
             )
         self._eye = sight.Eye()
+        if self.desk.screen and config.section("desk").get("mouse") is True:
+            self.desk.screen.eye = self._eye
         self.helper = helper.Helper(
             config.section("helper"), fetch=self._job_reads,
             owner=str(config.section("disclosure").get("owner_name") or "").strip() or helper.account_name(),
@@ -603,6 +605,10 @@ class Daemon:
                      browser.Browser(config.data_dir / "browser")))
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
+        self.helper.about = lambda: self.knows._file("about.md")
+        if config.section("helper").get("your_files") is True:
+            self.helper.library = borrowed.Library(
+                self.desk.index, config.section("privacy").get("never_send_to_cloud") or ())
         self.helper.on_step = lambda job, name, error: log_event(
             "helper.step", verdict="refused" if error else "ok",
             detail=f"job={job.number}; {name[:30]}; {error[:70]}")

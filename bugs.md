@@ -125,3 +125,7 @@ alive receipt bookkeeping gap · S-C5 backup purge target when
 suspects, zero found in: WhatsApp 24h-window gate, atomic template
 cap, phone verb allowlist, rclone command surface. Hunters: A core,
 B embodied, C edges — all read-only, no fixes in-hunt.
+
+## Seen once, not explained
+
+- `test_z_judge_wiring.py::test_arm_duplicate_and_stop_lifecycle` failed twice on 2026-12-25 while the laptop was busy (load about 9), then passed 3 times running and in the full suite. Probably timing; not investigated.

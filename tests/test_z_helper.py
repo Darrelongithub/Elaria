@@ -26,6 +26,10 @@ create a simple website for my cousin's bakery
 find me something interesting to watch on YouTube
 I have a job for you, plan my week
 draft me an email to my landlord
+fix the bug in my todo app
+add a dark mode button to my portfolio project
+analyse the sales csv in my downloads
+add up my expenses in the spreadsheet
 put together a study guide on photosynthesis
 """
 NOT_JOBS = """
@@ -40,6 +44,11 @@ tell me a joke
 what do you think about World War II
 should I create a website for my shop
 find my report
+add a reminder for the test
+change to the chrome app
+check my reminders
+open the todo app
+add milk to my list
 play some music
 """
 
@@ -369,7 +378,7 @@ async def test_it_always_ends(tmp_path):
     assert "ran out of steps" in await agent.work(b, "p", "x", job(tmp_path), most=8)
 
 
-@pytest.mark.parametrize("name", ["../out.md", "/etc/x.md", "run.sh", "a.py", ""])
+@pytest.mark.parametrize("name", ["../out.md", "/etc/x.md", "../a.py", "a.exe", "x.desktop", ""])
 async def test_files_stay_in_the_folder(tmp_path, name):
     with pytest.raises(ValueError):
         await job(tmp_path).use("write_file", {"name": name, "content": "x"})

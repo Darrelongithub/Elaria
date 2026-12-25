@@ -1045,8 +1045,25 @@ class Desk:
             if not window:
                 raise
             target, name = self.screen.window(), f"{name} in {window}"
-        control = self.screen.find(target, name)
+        try:
+            control = self.screen.find(target, name)
+        except hands.NotYet:
+            if not self.screen.can_see():
+                raise
+            return self._click_by_sight(target, name)
         return self._press(target, control)
+
+    def _click_by_sight(self, target: dict, name: str):
+        spot = self.screen.spot(target, name)
+        if not hands.RISKY.search(f"{name} {spot['line']}"):
+            return self.screen.click(spot)
+
+        def click():
+            again = self.screen.spot(target, name)      # it may have moved while they thought
+            if again["line"] != spot["line"]:
+                raise hands.Refused("That part of the window is different now, so I clicked nothing.")
+            return self.screen.click(again)
+        return self._confirm(f"Click \"{spot['line'][:60]}\" in {self.screen.title(target)}? Say yes and I will.", click)
 
     def _press(self, target: dict, control: dict):
         if hands.RISKY.search(control["name"]):

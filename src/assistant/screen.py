@@ -22,6 +22,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import mouse, sight
+
 _I = re.IGNORECASE
 HELPER = Path(__file__).with_name("_screen_linux.py")
 #: Never read, typed into or pressed.
@@ -156,6 +158,8 @@ class Screen:
         self.run = run or _run
         self.sleep = sleep
         self.reader = reader or Reader()
+        self.eye = None                 # reads words in a picture; set where the mouse is allowed
+        self.mouse, self.photo = mouse.Mouse, mouse.photo
 
     # -- windows ------------------------------------------------------------
 
@@ -265,6 +269,61 @@ class Screen:
         if answer.get("checked") is not None and answer["checked"] != answer.get("was"):
             return f"{control['name']} is now {'on' if answer['checked'] else 'off'}."
         return f"Pressed {control['name']} in {self.title(window)}."
+
+    # -- by sight -----------------------------------------------------------
+
+    def can_see(self) -> bool:
+        return self.eye is not None and self.eye.ready() and mouse.available()
+
+    def spot(self, window: dict, name: str) -> dict:
+        """Where in that window the words are written, once and only once."""
+        self._unlocked()
+        if not self.focus(window):
+            raise Refused(f"I couldn't bring {self.title(window)} to the front, so I clicked nothing.")
+        self.sleep(0.25)
+        window = next((w for w in self.windows() if w["address"] == window["address"]), None)
+        if window is None:
+            raise Refused("That window is gone, so I clicked nothing.")
+        picture = self.photo(window)
+        lines = self.eye.read(picture)
+        found = sight.matches(lines, name)
+        where = self.title(window)
+        if not found:
+            near = sight.closest(lines, name)
+            raise NotYet(f"I can't see \"{name}\" in {where}." + (f" The closest is \"{near}\"." if near else ""))
+        if len(found) > 1:
+            raise Refused(f"\"{name}\" is written {len(found)} times in {where}, so I clicked nothing. Say the words next to it too.")
+        x, y, w, h = found[0]
+        text = next((t for (_, top, _, high), t in lines if top - 4 <= y + h / 2 <= top + high + 4 and sight.matches([((0, 0, 9, 9), t)], name)), name)
+        scale = int.from_bytes(picture[16:20], "big") / window["size"][0]
+        return {"name": name, "line": text, "window": window, "picture": picture,
+                "x": window["at"][0] + (x + w / 2) / scale, "y": window["at"][1] + (y + h / 2) / scale}
+
+    def click(self, spot: dict) -> str:
+        """One click there, checked before and looked at after."""
+        window, name, where = spot["window"], spot["name"], self.title(spot["window"])
+        screens = self._json("monitors")
+        wide = max(m["x"] + m["width"] / m["scale"] for m in screens)
+        high = max(m["y"] + m["height"] / m["scale"] for m in screens)
+        before = self._json("cursorpos")
+        self._unlocked()
+        with self.mouse() as pointer:
+            pointer.go(spot["x"] / wide, spot["y"] / high)
+            at = self._json("cursorpos")
+            if abs(at["x"] - spot["x"]) > 4 or abs(at["y"] - spot["y"]) > 4:
+                raise Refused("The pointer didn't go where I sent it, so I clicked nothing.")
+            if self._json("activewindow").get("address") != window["address"]:
+                raise Refused(f"Something is in front of {where}, so I clicked nothing.")
+            pointer.click()
+            self.sleep(0.6)
+            pointer.go(before["x"] / wide, before["y"] / high)
+        now = next((w for w in self.windows() if w["address"] == window["address"]), None)
+        if now is None:
+            return f"Clicked {name}, and {where} closed."
+        if self._json("activewindow").get("address") != window["address"]:
+            return f"Clicked {name} in {where}."
+        return (f"Clicked {name} in {where}." if self.photo(now) != spot["picture"] else
+                f"I clicked {name} in {where}, but nothing on it changed.")
 
     def key(self, window: dict, mods: list[str], key: str, times: int = 1) -> None:
         self._unlocked()

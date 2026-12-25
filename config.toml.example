@@ -589,6 +589,9 @@ enabled = false
 # A job given to a window ("in the calculator, work out 12 times 9") sends that
 # window's button names and box contents to the chat model; single steps don't.
 screen = false
+# When an app doesn't name its buttons, read the window (on this laptop) and click the
+# words asked for with a mouse of her own. Needs desk.screen and write access to /dev/uinput.
+mouse = false
 # WhatsApp messages from Elaria's own browser window (needs desk.screen). Every
 # message is read back and waits for a yes. country_code turns 07... into +2547...
 whatsapp = false
@@ -597,7 +600,7 @@ country_code = ""
 [helper]
 # Whole jobs ("research X and make me a page about it") done in the background by
 # her own loop. A job gets web reading (needs reach.enabled), its own folder under
-# ~/Elaria Jobs and her easily undone commands: no shell, no mail.
+# ~/Elaria Jobs and her easily undone commands; emails are only drafted.
 # The request and what it reads go to whichever model is thinking.
 enabled = false
 # Her own Chrome window (separate profile). Links and search boxes are free; any
@@ -606,6 +609,13 @@ browser = false
 # Use your normal, signed-in Chrome instead, in tabs she opens herself. Run
 # `assist chrome` once to connect it. What she reads there goes to her model.
 your_chrome = false
+# Let a job write and run code in a locked box: no internet, no home folder, only the
+# job's own folder. Needs bubblewrap (bwrap) and systemd.
+run_code = false
+# Let a job look for your files and code projects by name and work on copies. Code goes
+# back into a real project only after a spoken yes. What it reads goes to her model;
+# secrets and [privacy] never_send_to_cloud are left out.
+your_files = false
 # Models to think with, best first; empty uses Groq's
 # with ELARIA_GROQ_API_KEY and Google's with GEMINI_API_KEY for pages and backup.
 # TAVILY_API_KEY lets her search the whole web; without it she uses Wikipedia.

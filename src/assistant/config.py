@@ -820,6 +820,7 @@ DEFAULTS: dict = {
     "desk": {
         "enabled": False,
         "screen": False,
+        "mouse": False,
         "whatsapp": False,
         "country_code": "",
     },
@@ -829,6 +830,8 @@ DEFAULTS: dict = {
         "enabled": False,
         "browser": False,
         "your_chrome": False,
+        "run_code": False,
+        "your_files": False,
         "brains": [],
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

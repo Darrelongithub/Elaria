@@ -268,6 +268,14 @@ No model call for any of these, and each reply reports what was checked afterwar
   names and box contents to Gemini, except in chat, mail and bank windows. An
   ordinary Chrome window hides its controls unless started with
   `--force-renderer-accessibility`.
+- **Clicking by sight** (`[desk] mouse`): when an app doesn't name its buttons, she
+  reads the window on this laptop and clicks the words asked for. Words written
+  twice, or a covered window, get no click; risky words wait for a yes.
+- **Whole jobs** (`[helper]`): "research X and make me a page about it". With
+  `run_code` she writes and runs code in a locked box (no internet, no home folder).
+  With `your_files` she works on copies of files you name and of your code projects;
+  code goes back into the real project only after your yes, and the old versions are
+  kept in the job's folder under `~/Elaria Jobs`.
 - WhatsApp (`[desk] whatsapp = true`): "Mum's number is 0712 345 678", then
   "WhatsApp Mum: on my way". She reads it back and sends only after a yes, from her
   own browser window, which needs linking to your phone once. Tested against a
