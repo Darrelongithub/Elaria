@@ -94,15 +94,15 @@ def test_one_guest_never_sees_another(tmp_path):
     assert "surgery" not in made[-1] and "Brian" not in made[-1]
 
 
-def test_it_is_kept_private_and_forgotten_after_a_week(tmp_path):
+def test_it_is_kept_private_and_never_forgotten(tmp_path):
     clock = [1_800_000_000.0]
     desk = Reception(tmp_path / "g.json", "Sam", lambda p: json.dumps({"reply": SAFE, "ask": "x"}), now=lambda: clock[0])
     desk.hear("a", ["hi"])
     assert (tmp_path / "g.json").stat().st_mode & 0o777 == 0o600
     assert list(Reception(tmp_path / "g.json", "Sam", None).people) == ["a"]
-    clock[0] += 8 * 86400
+    clock[0] += 400 * 86400
     desk.hear("b", ["hi"])
-    assert list(desk.people) == ["b"]
+    assert sorted(desk.people) == ["a", "b"]
 
 
 def test_names_are_only_names():
@@ -358,3 +358,39 @@ async def test_swahili_guests_are_answered_by_the_model_that_speaks_it(config, m
         await d._reception_words("THE CHAT SO FAR:\nThem: sam ako wapi\n\nAnswer with JSON")
     assert "groq" not in used
     d.store.close()
+
+
+def test_a_laptop_seen_a_moment_later_is_awake():
+    from datetime import UTC, datetime
+
+    from alive.cf_link import AWAKE_S, awake
+    now = datetime(2026, 12, 26, 14, 0, tzinfo=UTC)
+    assert awake(now.timestamp() + 0.4, now) and awake(now.timestamp() - 5, now)
+    assert not awake(now.timestamp() - AWAKE_S - 1, now) and not awake(None, now) and not awake(now.timestamp() + 3600, now)
+
+
+def test_what_the_service_said_for_her_is_remembered(tmp_path):
+    desk, made = desk_at(tmp_path, "sorry, that was my answering machine", ask="")
+    assert desk.hear("a", ["oh"], "Brian", answered="Got it, I'll pass that on too.") == (None, False)     # "oh" is no question for him
+    assert not desk.waiting()
+    desk.hear("a", ["pass on what"], "Brian")
+    assert "Tiema: Got it, I'll pass that on too." in made[-1] and "Right now it's" in made[-1]
+
+
+@pytest.mark.parametrize(("said", "lost"), [("what do you mean", True), ("pass on what", True), ("who is she 🤓", True), ("so r u tiema or elaria", True), ("this is so weird", True), ("what", True),
+    ("bro ur tweaking", True), ("what music do you like", False), ("my boss is weird about lunch", False), ("tell me what happened", False), ("ok cool", False)])
+def test_a_confused_guest_gets_a_straight_answer(said, lost):
+    from assistant.reception import friend_prompt, prompt
+    for made in (prompt, friend_prompt):
+        assert ("THEY'RE CONFUSED" in made("Sam", "", [{"who": "Them", "text": said}], [])) is lost
+
+
+def test_the_owner_keeps_the_whole_chat_and_she_thinks_with_the_end_of_it(tmp_path):
+    from assistant import board
+    desk, made = desk_at(tmp_path, "mm", ask="")
+    for n in range(60):
+        desk.hear("a", [f"line number {n}."], "Brian")
+    assert len(desk.people["a"]["turns"]) == 120
+    assert "line number 0." not in made[-1] and "line number 59." in made[-1]
+    shown = board.build(owner="Sam", company=False, now={}, focus=None, reception=desk, view="messages", person=board.tag("a"))["people"][0]
+    assert shown["turns"][0]["text"] == "line number 0." and len(shown["turns"]) == 120

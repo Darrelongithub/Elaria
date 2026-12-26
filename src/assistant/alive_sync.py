@@ -489,7 +489,7 @@ def ingest(backend, cloud_queue, config: AliveSyncConfig, state: AliveSyncState,
                 "said": str((envelope.get("said") or envelope.get("body")) if kind != "unsupported" else ""),
                 "to": str(envelope.get("reply_to") or ("line" if kind == "instruction" else "")), "sent_at": envelope.get("sent_at"),
                 # What an older service sends says nothing; it answered by itself.
-                "waiting": kind == "instruction" or envelope.get("waiting") is True})
+                "waiting": kind == "instruction" or envelope.get("waiting") is True, "replied": str(envelope.get("replied") or "")})
         if kind == "instruction" and not owner_texts:
             state.note_message(message_id)
             state.note_ingested(name, envelope.get("seq"))

@@ -359,7 +359,7 @@ def test_a_game_never_makes_up_the_owner(said):
 
 @pytest.mark.parametrize("said", [
     "insulting. at least price me like a state secret", "how much are we talking", "add an espresso machine and we'll talk", "no. but i enjoyed the process",
-    "that's his call, i'll ask him", "i'll run it by Sam first", "Sam built me, so blame him for the attitude", "that stays with me. 2000 and a cake", "I'll let him know you asked"])
+    "that's his call, i'll ask him", "i answer his messages so he doesn't have to", "i'll run it by Sam first", "Sam built me, so blame him for the attitude", "that stays with me. 2000 and a cake", "I'll let him know you asked"])
 def test_the_haggling_itself_goes_out(said):
     from assistant.reception import unsafe
     assert unsafe(said, "Sam", friend=True) is None
@@ -381,3 +381,24 @@ def test_someone_he_sent_is_welcomed(insta):
     insta.look()
     assert "good, someone to talk to" in insta.meta.said("amy")[0] and not insta.desk.waiting()
     assert "take it as true" in insta.prompts[0]
+
+
+@pytest.mark.parametrize("said", ["only when sam leaves me on read", "i mostly ignore his taste in music", "Sam forgets to charge me", "around.\nI'm Tiema, by the way", "probably asleep", "I'm sure he'd love to come home"])
+def test_no_small_jokes_about_him_either(said):
+    from assistant.reception import unsafe
+    assert unsafe(said, "Sam", friend=True)
+
+
+@pytest.mark.parametrize("said", ["Sam knows where to find you", "tell me about your taste in music", "I'll see if Sam answers", "Sam's messages go through me", "I'd rather he told you that himself", "nice, are you home already?"])
+def test_ordinary_mentions_of_him_still_go(said):
+    from assistant.reception import unsafe
+    assert unsafe(said, "Sam", friend=True) is None
+
+
+def test_his_aunt_gets_manners_and_sheng_guests_are_welcomed():
+    from assistant.reception import _SENT, friend_prompt, prompt
+    aunt = [{"who": "Them", "text": "This is his aunt. Is he eating well?"}, {"who": "Tiema", "text": "Hello"}, {"who": "Them", "text": "ask him to call me"}]
+    for made in (friend_prompt, prompt):
+        assert "RESPECTFUL" in made("Sam", "", aunt, []) and "TEETH" not in made("Sam", "", aunt, [])
+        assert "TEETH" in made("Sam", "", [{"who": "Them", "text": "my mum is driving me crazy lol"}], [])
+    assert _SENT.search("niaje tiema, sam amenitumia") and _SENT.search("sam ameniambia nikutext")

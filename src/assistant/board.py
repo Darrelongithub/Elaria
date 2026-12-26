@@ -22,6 +22,10 @@ def tag(who: str) -> str:
     return hashlib.sha256(who.encode()).hexdigest()[:16]
 
 
+#: Two threads that belong to no guest: the owner and her, and everything sent in the owner's name.
+MINE, SAYS = "0", "1"
+
+
 def _cut(text, most: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= most else text[: most - 1] + "…"
@@ -42,8 +46,29 @@ def people(reception, chosen: str = "") -> list[dict]:
             if turns:
                 row["last"] = {**turns[-1], "text": _cut(turns[-1]["text"], 90)}
             if row["id"] == chosen:
-                row["turns"], row["notes"] = turns[-24:], [_cut(n, 120) for n in person.get("notes", [])]
+                row["turns"], row["notes"] = turns[-600:], [_cut(n, 120) for n in person.get("notes", [])]
             rows.append(row)
+    return rows
+
+
+def his_answers(reception, most: int = 40) -> list[dict]:
+    """What went out as "Sam says: ...", to whom, oldest first."""
+    if reception is None:
+        return []
+    with reception._lock:
+        rows = [{"id": tag(who), "name": _cut(person.get("name"), 60), "place": person.get("place") or "WhatsApp", "text": _cut(t["text"], 600), "at": t.get("at", 0)}
+                for who, person in reception.people.items() for t in person["turns"] if t["who"] not in ("Them", "Tiema")]
+    return sorted(rows, key=lambda row: row["at"])[-most:]
+
+
+def between_us(chat) -> list[dict]:
+    """Only the owner and her, whichever way it was said."""
+    rows = []
+    for m in chat:
+        with contextlib.suppress(ValueError, TypeError):
+            if m["role"] in ("user", "assistant"):
+                rows.append({"who": "you" if m["role"] == "user" else "her", "text": _cut(m["text"], 900), "at": datetime.fromisoformat(str(m["ts"])).timestamp(),
+                             "where": str(m.get("channel") or "")})
     return rows
 
 
@@ -90,7 +115,7 @@ def happened(reception, chat, done: list[dict], reminded, most: int = 80) -> lis
             for who, person in reception.people.items():
                 name, place = _cut(person.get("name"), 40) or "someone", str(person.get("place") or "WhatsApp").lower()
                 rows += [{"at": t["at"], "where": place, "who": {"Them": name, "Tiema": f"tiema to {name}"}.get(t["who"], f"you to {name}"),
-                          "text": _cut(t["text"], 240), "id": tag(who)} for t in person["turns"] if t.get("at")]
+                          "text": _cut(t["text"], 240), "id": tag(who)} for t in person["turns"][-most:] if t.get("at")]
     for m in chat:
         with contextlib.suppress(ValueError, TypeError):
             rows.append({"at": datetime.fromisoformat(str(m["ts"])).timestamp(), "where": str(m.get("channel") or "voice"),
@@ -122,6 +147,9 @@ def build(*, owner: str, company: bool, now: dict, settings: dict | None = None,
     if view == "chat" and chat is not None:
         board["chat"] = [{"id": m["id"], "who": "you" if m["role"] == "user" else "her", "text": str(m["text"])[:1200], "at": m["ts"],
                           "channel": str(m.get("channel") or "")} for m in chat(30) if m["role"] in ("user", "assistant")]
+    if view == "messages":
+        ours, sent = between_us(chat(40) if chat else []), his_answers(reception)
+        board["own"] = {"mine": ours if person == MINE else ours[-1:], "says": sent if person == SAYS else sent[-1:]}
     if view == "activity":
         board["happened"] = happened(reception, chat(60) if chat else [], board.pop("done", []), reminded() if reminded else [])
     # Too much for one line on the wire: the least looked-at goes first.
@@ -133,8 +161,10 @@ def build(*, owner: str, company: bool, now: dict, settings: dict | None = None,
             board["happened"] = board["happened"][len(board["happened"]) // 4:]
         elif len(board.get("chat", ())) > 6:
             board["chat"] = board["chat"][len(board["chat"]) // 3:]
+        elif max(map(len, board.get("own", {}).values()), default=0) > 6:
+            board["own"] = {name: rows[len(rows) // 3:] if len(rows) > 6 else rows for name, rows in board["own"].items()}
         elif thread:
-            thread["turns"] = thread["turns"][len(thread["turns"]) // 3 or 1:]
+            thread["turns"], thread["earlier"] = thread["turns"][len(thread["turns"]) // 6 or 1:], True
         elif len(board["people"]) > 4:
             board["people"].pop()
         else:

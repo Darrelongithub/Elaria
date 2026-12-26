@@ -603,6 +603,8 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
     extra = {"tier": tier, "waiting": here, "said": text_body[:2000] if text_body else "",
              "name": str(message.get("_profile_name", ""))[:60],
              "reply_to": envelope_mod.seal(sender, message_id, config.mac_key)}
+    if outcome is not None and not here:
+        extra["replied"] = outcome.reply[:300]      # what they were told, so she knows it when the laptop is back
     if outcome is not None:
         extra["never_list_category"] = outcome.never_list_category
         extra["memory_probe"] = outcome.memory_probe

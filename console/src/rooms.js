@@ -125,6 +125,46 @@
       h('span', 'last', via(p), p.last ? ' ' + ({ her: 'tiema: ', you: 'you: ' }[p.last.who] || '') + p.last.text : ''));
     return b;
   }
+  /* Two threads that belong to no guest: you and her, and what went out in your name. */
+  const MINE = '0', SAYS = '1';
+  let sendTo = '', fresh = null;                // fresh: just sent, not on the board yet
+  function ownRow(id, name, mark, last) {
+    const b = button('', 'person own', () => { person = id; go('messages'); });
+    if (id === person) b.setAttribute('aria-current', 'true');
+    b.append(h('span', 'top', h('b', '', name), last ? live(brief, last.at) : null), h('span', 'last', h('span', 'via', mark), last ? ' ' + last.text : ' nothing yet'));
+    return b;
+  }
+  function talkOf(rows, draw1, none) {
+    const talk = h('div', 'talk'); let last = '';
+    rows.forEach((t) => { const d = t.at ? day(t.at) : ''; if (d && d !== last) { talk.append(h('p', 'when', '— ' + d.toLowerCase() + ' —')); last = d; } talk.append(draw1(t)); });
+    if (!rows.length) talk.append(quiet(none));
+    return talk;
+  }
+  function mine(rows) {
+    const box = h('div', 'thread', h('header', 'who-is', h('b', '', 'you and tiema'), h('span', 'quiet', 'only the two of you, by voice, here or on your phone')));
+    if (fresh && (rows.some((t) => t.who === 'you' && t.at >= fresh.at - 2 && t.text === fresh.text.replace(/\s+/g, ' ').slice(0, t.text.length)) || secs() - fresh.at > 120)) fresh = null;
+    const shown = fresh ? [...rows, fresh] : rows, open = shown.length && shown[shown.length - 1].who === 'you' && secs() - shown[shown.length - 1].at < 60;
+    box.append(talkOf(open ? [...shown, { who: 'her', text: '…', at: secs(), where: '' }] : shown, (t) => h('div', 'say ' + t.who, h('p', 'top', h('b', '', t.who === 'her' ? 'tiema' : 'you'), h('time', '', clock(t.at)), t.where ? h('span', 'via ' + t.where, t.where) : null), h('p', 'words', t.text)), 'Nothing yet. Say something.'));
+    box.append(h('footer', 'reply', field('mine', 'message tiema…', (v) => {
+      const at = secs();
+      if (!S.tell(v)) return;                    // still on the last one: the words stay in the box
+      fresh = { who: 'you', text: v, at, where: 'console' }; drafts.delete('mine'); draw(true);
+    })));
+    return box;
+  }
+  function says(rows) {
+    const box = h('div', 'thread', h('header', 'who-is', h('b', '', board.owner.toLowerCase() + ' says'), h('span', 'quiet', 'everything she passed on in your name')));
+    box.append(talkOf(rows, (t) => { const to = button('to ' + nameOf(t), 'tiny', () => { person = t.id; go('messages'); });
+      return h('div', 'say you', h('p', 'top', h('b', '', board.owner.toLowerCase() + ' says'), h('time', '', clock(t.at)), via(t), to), h('p', 'words', t.text)); }, 'Nothing yet. Answer someone and it shows up here.'));
+    const folk = people(), foot = h('footer', 'reply');
+    if (folk.length) {
+      if (!folk.some((p) => p.id === sendTo)) sendTo = (asking()[0] || folk[0]).id;
+      foot.append(h('div', 'ideas', h('span', 'quiet', 'to'), folk.slice(0, 8).map((p) => { const b = button(nameOf(p), 'idea', () => { sendTo = p.id; draw(true); }); b.setAttribute('aria-pressed', String(p.id === sendTo)); return b; })));
+      foot.append(answer(folk.find((p) => p.id === sendTo)), h('p', 'fine', 'sent as “' + board.owner + ' says: …”'));
+    } else foot.append(h('p', 'fine', 'nobody has written yet, so there is nobody to answer'));
+    box.append(foot);
+    return box;
+  }
   const QUICK = ['Yes, that works', 'I can’t make it, another day?', 'I’ll text you myself later'];
   function thread(p) {
     const box = h('div', 'thread');
@@ -137,6 +177,7 @@
       talk.append(h('div', 'say ' + t.who, h('p', 'top', h('b', '', t.who === 'them' ? nameOf(p) : t.who === 'her' ? 'tiema' : 'you'), t.at ? h('time', '', clock(t.at)) : null), h('p', 'words', t.text)));
     });
     if (!p.turns) talk.append(quiet('reading…'));
+    else if (p.earlier) talk.prepend(quiet('older messages are kept, but too many to show at once'));
     box.append(talk);
     const foot = h('footer', 'reply');
     if (p.asks.length) {
@@ -150,14 +191,14 @@
   }
   function messages(box) {
     const rows = people();
-    if (!rows.length) { box.append(empty('nobody has written yet', 'When someone texts Tiema on WhatsApp or Instagram, the whole conversation shows up here.')); return; }
-    if (!rows.some((p) => p.id === person)) { person = (asking()[0] || rows[0]).id; look(); }
+    const own = board.own || { mine: [], says: [] };
+    if (person !== MINE && person !== SAYS && !rows.some((p) => p.id === person)) { person = asking().length ? asking()[0].id : MINE; look(); }
     const p = rows.find((x) => x.id === person);
-    if (p.at > (seen[p.id] || 0) && document.hasFocus()) {
+    if (p && p.at > (seen[p.id] || 0) && document.hasFocus()) {
       seen[p.id] = p.at;
       try { localStorage.setItem('tiema.seen', JSON.stringify(seen)); } catch (e) { /* storage blocked */ }
     }
-    box.append(h('div', 'inbox', h('div', 'folk', [...asking(), ...rows.filter((x) => !x.asks.length)].map(personRow)), thread(p)));
+    box.append(h('div', 'inbox', h('div', 'folk', ownRow(MINE, 'you and tiema', 'private', own.mine[own.mine.length - 1]), ownRow(SAYS, board.owner.toLowerCase() + ' says', 'sent', own.says[own.says.length - 1]), h('p', 'when', '— people —'), rows.length ? null : quiet('nobody has written yet'), [...asking(), ...rows.filter((x) => !x.asks.length)].map(personRow)), person === MINE ? mine(own.mine) : person === SAYS ? says(own.says) : thread(p)));
   }
   const empty = (name, words) => h('div', 'empty', h('b', '', name), h('p', '', words));
 

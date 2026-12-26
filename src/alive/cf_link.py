@@ -39,7 +39,8 @@ def signature(body: bytes, mac_key: str) -> str:
 
 def awake(seen, now: datetime) -> bool:
     try:
-        return 0 <= now.timestamp() - float(seen) < AWAKE_S
+        # The laptop calls all the time, so it is often seen a moment after `now` was read.
+        return abs(now.timestamp() - float(seen)) < AWAKE_S
     except (TypeError, ValueError):
         return False
 

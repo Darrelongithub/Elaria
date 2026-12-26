@@ -1514,6 +1514,9 @@
     look(view, person) { looking = [view, person]; if (daemon && daemon.look) daemon.look(view, person); },
     act(what, on, text) { return daemon && daemon.act ? daemon.act(what, on, text) : Promise.reject(new Error('She isn\u2019t connected right now.')); },
     ask(text) { if (busy) return notify({ text: 'One thing at a time. I\u2019m still on the last one.', log: false }); return run(text); },
+    busy() { return busy; },
+    // the same turn as the prompt's, without leaving the tab it was typed in
+    tell(text) { if (busy) { notify({ text: 'One thing at a time. I\u2019m still on the last one.', log: false }); return false; } if (text[0] === '/') run(text); else send(text); return true; },
     history(rows) { history(rows); },
     attachSocket(url, hooks) { return attachSocket(url, hooks); },
     configureTransport(o) {

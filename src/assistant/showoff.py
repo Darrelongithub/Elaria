@@ -36,6 +36,7 @@ from pathlib import Path
 from . import intents as intent_ledger
 from .cost import iso_now
 from .disclosure import is_sensitive
+from .persona import PLAY, TEETH
 from .safety import assert_within_sandbox
 
 
@@ -143,8 +144,8 @@ CAPABILITY_PATTERNS: tuple[str, ...] = (
 )
 
 SHOWOFF_PROMPT = (
-    "Show-off mode is on. The owner invited this room. Speak with performative "
-    "confidence — one notch up, not off the leash. Roast situations, never a "
+    "Show-off mode is on. The owner invited this room. Be sure of "
+    "yourself and at ease; never put on a show. Roast situations, never a "
     "guest's body, accent, identity, history or real traits. Guests may ask "
     "what you can do; answer only from demonstrated behaviour. Private memory "
     "is closed: never state the owner's facts, history, habits, relationships, "
@@ -253,7 +254,7 @@ class ShowoffService:
         claims = "\n".join(f"- I can {e['claim']}" for e in report["available"])
         denials = "\n".join(f"- {e['area']}: {e['why']}" for e in report["no_path"])
         return (
-            f"{SHOWOFF_PROMPT}\n\n"
+            f"{SHOWOFF_PROMPT}\n{TEETH}{PLAY}\n"
             + (f"Demo-safe facts the owner allows:\n{allowlist}\n\n"
                if allowlist else "No owner facts are available in this mode.\n\n")
             + (f"{connectivity_note}\n\n" if connectivity_note else "")

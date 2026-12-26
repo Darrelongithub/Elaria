@@ -151,3 +151,20 @@ def test_the_bridge_takes_only_known_screens_and_buttons():
     assert bridge.valid_act(good) and bridge.valid_look({"t": "look", "view": "plans", "person": ""})
     assert not bridge.valid_act({**good, "do": "undo"}) and not bridge.valid_act({**good, "extra": 1})
     assert not bridge.valid_look({"t": "look", "view": "plans", "person": "../x"})
+
+
+def test_the_owners_own_two_threads():
+    import threading
+    from types import SimpleNamespace
+
+    from assistant import board
+    desk = SimpleNamespace(_lock=threading.Lock(), waiting=lambda: [], people={"ig:amy": {"name": "Amy", "place": "Instagram", "at": 5, "asks": [], "turns": [
+        {"who": "Them", "text": "saturday?", "at": 1}, {"who": "Tiema", "text": "lemme ask", "at": 2}, {"who": "Sam", "text": "yes, 3pm", "at": 3}]}})
+    chat = lambda n: [{"id": 1, "role": "user", "text": "hey", "ts": "2026-12-26T10:00:00+00:00", "channel": "voice"},  # noqa: E731
+                      {"id": 2, "role": "assistant", "text": "what", "ts": "2026-12-26T10:00:02+00:00", "channel": "voice"}]
+    made = lambda person, company=False: board.build(owner="Sam", company=company, now={}, focus=None, reception=desk, chat=chat, view="messages", person=person)  # noqa: E731
+    assert [t["text"] for t in made(board.MINE)["own"]["mine"]] == ["hey", "what"]
+    said = made(board.SAYS)["own"]["says"]
+    assert [(t["name"], t["text"]) for t in said] == [("Amy", "yes, 3pm")] and "ig:" not in str(said)
+    assert len(made("")["own"]["mine"]) == 1                    # only the last line, for the list
+    assert "own" not in made(board.MINE, company=True)

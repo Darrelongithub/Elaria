@@ -66,6 +66,19 @@ const board = (more) => ({ owner: 'Sam', private: false, focus: null, now: { mic
     assert(c.$('logpad').textContent.includes('open the calculator'));
     feed({ t: 'board', board: board({ chat: [{ id: 6, who: 'you', text: 'typed here', at: '', channel: 'console' }, { id: 7, who: 'her', text: 'said aloud', at: '', channel: 'voice' }] }) });
     assert(c.$('logpad').textContent.includes('said aloud') && !c.$('logpad').textContent.includes('typed here'));
+    feed({ t: 'board', board: board() }); await c.click(c.$('go-messages')); feed({ t: 'board', board: board() });
+    // the two threads that belong to no guest: him and her, and what went out in his name
+    const own = { mine: [{ who: 'you', text: 'third chapati', at: now - 50, where: 'voice' }, { who: 'her', text: 'third?', at: now - 49, where: 'voice' }], says: [{ id: 'ab12', name: 'Amy', place: 'Instagram', text: '3pm works', at: now - 40 }] };
+    feed({ t: 'board', board: board({ own }) });
+    await c.click(room().querySelectorAll('.person.own')[0]); assert.deepEqual(last('look'), { t: 'look', view: 'messages', person: '0' });
+    assert.equal(room().querySelectorAll('.say').length, 2); assert(!room().querySelector('.thread').textContent.includes('hey'), 'no guest in his own thread');
+    let mine = room().querySelector('[data-key="mine"]'); mine.value = 'hello you'; mine.dispatchEvent(new c.window.Event('input'));
+    mine.form.dispatchEvent(new c.window.Event('submit', { cancelable: true, bubbles: true })); await c.tick(20);
+    assert.equal(last('send').text, 'hello you'); assert.equal(room().querySelector('[data-key="mine"]').value, '');
+    assert([...room().querySelectorAll('.say.you .words')].pop().textContent === 'hello you', 'his words show at once');
+    assert.equal(c.window.TiemaRooms.room, 'messages', 'sending keeps him where he was');
+    await c.click(room().querySelectorAll('.person.own')[1]); assert.equal(last('look').person, '1');
+    assert.equal(room().querySelector('.say .words').textContent, '3pm works'); assert(room().querySelector('[data-key="tell:ab12"]'));
     sock.onclose(); await c.click(c.$('go-plans')); assert(!room().textContent.includes('Amy'));
     assert.deepEqual(c.errors, []);
     console.log('PASS: rooms draw the board, keep half-written words, send each press once, stay quiet in company');

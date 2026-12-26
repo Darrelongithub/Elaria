@@ -127,7 +127,7 @@ class PhoneLine:
             texts = [i["said"].strip()[:2000] or "(sent something that isn't text, which you can't open)" for i in wrote]
             waiting = [i for i in wrote if i["waiting"]]
             try:
-                reply, new = self.reception.hear(who, texts, last["name"], answered=not waiting, to=(last["to"], last["id"]))
+                reply, new = self.reception.hear(who, texts, last["name"], answered=not waiting and (last.get("replied") or "I'll pass that on to him."), to=(last["to"], last["id"]))
                 sent = self._write_to(last["to"], last["id"], reply, ids=[i["id"] for i in waiting]) if reply else None
                 log_event("phone.guest", verdict="noted" if sent is None else "answered" if sent else "not sent",
                           detail=f"messages={len(wrote)} new_question={new}")
