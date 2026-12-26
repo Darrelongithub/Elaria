@@ -323,7 +323,8 @@ async def test_a_page_is_checked_at_once_and_fits_when_one_page_was_asked(tmp_pa
     assert f"it takes {sheets} page" in told and "finished" in told and j.page_ready
     assert ("zoom" in (tmp_path / "g.html").read_text()) is (sheets == 1)
     assert "works in here" in await j.use("run", {"command": "google-chrome --headless --print-to-pdf=x.pdf g.html"})
-    told = await j.use("run", {"command": "node /opt/check/page.mjs g.html --pdf g.pdf"})
+    told = await j.use("run", {"command": "node /opt/check/page.mjs g.html --pdf g.pdf \"(async () => 6 * 7)()\""})
+    assert "\n42\n" in told
     assert "End the job now" in told and (tmp_path / "g.pdf").read_bytes().startswith(b"%PDF")
 
 

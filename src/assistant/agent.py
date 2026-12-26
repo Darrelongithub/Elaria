@@ -672,7 +672,16 @@ class Work:
         if (_FROM_DATA.search(brief) or self.borrowing and _CHART.search(brief)) and not data and len(_figures(brief)) < 3:
             return ("Error: the designer can't open files. Put every figure in the brief, or save them with run as a .csv in the "
                     "job folder and name that file in the brief.")
-        brief = brief[:12_000] + "".join(f"\n\nExact contents of {file}, the only figures to use:\n{text}" for file, text in data)
+        # Notes she wrote for this page, which a short brief leaves out: a report
+        # once lost every figure that was in them (2026-12-26).
+        notes = [(p.name, p.read_text(errors="replace")[:12_000]) for p in self.made()
+                 if p.suffix.lower() == ".md" and p.name not in dict(data)] if _RESEARCH.search(self.asked) else []
+        if self.read and not notes and not data and len(brief) < 1200 and _RESEARCH.search(self.asked) and not self.thin:
+            self.thin = True
+            return ("Error: that brief is too thin; the designer sees only what you put in it. Send it again with every fact, figure and "
+                    "name worth keeping from the pages you read.")
+        brief = brief[:12_000] + "".join(f"\n\nNotes in {file}, researched for this page. Keep all their facts and figures:\n{text}"
+                                         for file, text in notes) + "".join(f"\n\nExact contents of {file}, the only figures to use:\n{text}" for file, text in data)
         asked = _DESIGN.format(asked=self.asked, brief=brief, read=", ".join(self.read) or "none")
         try:
             made = await self.designer.think([{"role": "user", "content": asked}], [])
@@ -693,6 +702,8 @@ class Work:
         return saved if saved.startswith("Error") or "Warning" in saved else (
             saved + await self._checked(name) + " Open it if they should see it, then end the job; don't read it back.")
 
+    #: Told once that a brief held too little.
+    thin = False
     #: Pages thrown away for having nothing in them.
     hollow = 0
     #: A designed page that opened without a fault: nothing more to prove about it.

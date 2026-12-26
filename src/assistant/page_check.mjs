@@ -56,6 +56,7 @@ const [width, height] = phone ? [390, 844] : [1280, 800];
 await ask('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: phone});
 await ask('Page.navigate', {url});
 const run = async (code) => {
+  if (/^\s*(?:\(\s*async\b|new Promise\b|Promise\.)/.test(code)) code = 'await ' + code;     // else its answer is an empty {}
   const got = await ask('Runtime.evaluate', {expression: code, awaitPromise: true, returnByValue: true, userGesture: true, replMode: true});
   if (got.exceptionDetails) return 'FAILED: ' + (got.exceptionDetails.exception?.description ?? got.exceptionDetails.text).split('\n')[0];
   return got.result?.value === undefined ? '(nothing)' : JSON.stringify(got.result.value).slice(0, 1500);

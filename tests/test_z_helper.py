@@ -326,7 +326,7 @@ async def test_research_comes_before_the_page(tmp_path):
     assert "research first" in await j.use("design_page", {"name": "t.html", "brief": "x"}) and not sent
     assert "research first" in await j.use("write_file", {"name": "t.md", "content": "x"})
     j.read += ["https://a.example", "https://b.example"]
-    assert (await j.use("design_page", {"name": "t.html", "brief": "x"})).startswith("Saved")
+    assert (await j.use("design_page", {"name": "t.html", "brief": "Bees dance to show the way. " * 50})).startswith("Saved")
 
 
 async def test_a_search_never_carries_their_private_words(tmp_path):
@@ -700,3 +700,20 @@ async def test_a_page_of_blanks_is_not_a_result(tmp_path):
 async def test_comparing_things_out_there_means_reading_about_them(tmp_path, asked, needs):
     j = job(tmp_path, asked, designer=brain(says("<!DOCTYPE html><html>x</html>")))
     assert ("research first" in await j.use("design_page", {"name": "t.html", "brief": "x"})) is needs
+
+
+async def test_the_designer_gets_the_notes_of_the_research(tmp_path):
+    sent = []
+    j = job(tmp_path, "research solar panels and write a report", designer=brain(says("<!DOCTYPE html><html>x</html>"), sent=sent))
+    j.read += ["https://a.example", "https://b.example"]
+    assert "too thin" in await j.use("design_page", {"name": "t.html", "brief": "solar panels"}) and not sent
+    (tmp_path / "notes.md").write_text("Glass is 70% of the mass")
+    assert (await j.use("design_page", {"name": "t.html", "brief": "solar panels"})).startswith("Saved")
+    assert "Glass is 70% of the mass" in json.dumps(sent[0])
+
+
+def test_research_for_a_short_note_is_still_work():
+    from assistant import helper
+
+    assert helper.is_job("research why octopuses have three hearts and write me a short note")
+    assert not helper.is_job("write me a short note about octopuses")
