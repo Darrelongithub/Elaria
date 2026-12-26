@@ -21,6 +21,8 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
+from .workings import in_figures
+
 _I = re.IGNORECASE
 _LEAD = r"^\s*(?:(?:hey|ok|okay|elaria|please|and|so|also|but|bro|yo)[\s,]+)*"
 _HOW = (r"(?:call|say|ask|tell|use|give|make|answer|reply|talk|speak|add|keep|read|check|start|end|repeat|mention|be|write|save|"
@@ -52,6 +54,10 @@ def plain(text: str) -> str:
     """How two sayings are compared: words only, without her name or a please."""
     words = re.findall(r"[\w']+", text.lower().replace("’", "'"))
     return " ".join(w for w in words if w not in ("elaria", "please", "hey", "ok", "okay", "yo", "bro"))
+
+
+#: Asks for a change from wherever it is now.
+_RELATIVE = re.compile(r"\b(?:louder|quieter|softer|brighter|dimmer|darker|higher|lower|more|less|up|down|another|back|again|(?:a|little)\s+bit)\b", re.IGNORECASE)
 
 
 class Learned:
@@ -192,7 +198,9 @@ class Learned:
     def picked(self, text: str, commands: list[str]) -> None:
         """A model turned these words into these harmless commands, and it worked."""
         key = plain(text)
-        if key and 1 < len(key.split()) <= 12 and not _POINTS.search(text):
+        # "A bit louder" came back as "volume 30": right that once, wrong ever after.
+        unsaid = _RELATIVE.search(text) and set(re.findall(r"\d+", " ".join(commands))) - set(re.findall(r"\d+", in_figures(text)))
+        if key and not unsaid and 1 < len(key.split()) <= 12 and not _POINTS.search(text):
             self._count("commands", key, list(commands))
 
     def known(self, text: str) -> list[str] | None:

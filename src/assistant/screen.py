@@ -84,7 +84,7 @@ NO = _p(r"(?:no|nope|nah|don'?t(?:\s+(?:do\s+it|send(?:\s+it)?))?|cancel(?:\s+(?
 
 
 #: "In the calculator, work out 12 times 9": a job for one window.
-_GOAL = _p(r"(?:in|on|using|use|take\s+control\s+of)\s+(?:the\s+|my\s+)?(?P<win>[\w][\w.+-]*(?:\s+[\w.+-]+){0,2}?)"
+_GOAL = _p(r"(?:in|on|using|use|take\s+control\s+of)\s+(?:the\s+|my\s+)?(?P<win>(?!(?:it|that|this|them|one|a|an|your|me|him|her)\b)[\w][\w.+-]*(?:\s+[\w.+-]+){0,2}?)"
            r"(?:\s+(?:window|app))?(?:\s*,\s*|\s+(?:and|to)\s+|\s+)"
            r"(?P<goal>(?!what|how|why|who|when|where|is\b|are\b|do\s+(?:you|i)|does|did|was|there|the\b|a\b|my\b)\w+\s+.+)")
 #: Where a chain may be cut: only before another thing to do on the screen.

@@ -229,3 +229,48 @@ async def test_the_first_thing_asked_comes_from_the_history(config):
     assert "play music" in d._first_asked("What was the last thing I said?")
     assert d._first_asked("what was the first thing") is None
     d.store.close()
+
+
+@pytest.mark.parametrize(("said", "job"), [("remind me what i said about the chapters", False), ("can you remind me who won", False), ("remind me when to leave in 20 minutes", True)])
+def test_remind_me_what_is_a_question(said, job):
+    from assistant import tooluse
+    assert tooluse.sounds_like_a_job(said) is job
+
+
+@pytest.mark.parametrize(("said", "goal"), [("use it in a sentence", False), ("use that and explain", False), ("in the calculator, work out 12 times 9", True)])
+def test_it_is_not_a_window(said, goal):
+    from assistant import screen
+    assert bool(screen._GOAL.match(said)) is goal
+
+
+def test_a_number_nobody_said_is_not_learned(tmp_path):
+    from assistant.learned import Learned
+    from assistant.workings import in_figures
+    made = Learned(tmp_path / "learned.json")
+    for _ in range(3):
+        made.picked("bump it up some", ["volume 30"])
+        made.picked("sound at thirty", ["volume 30"])
+    assert made.known("bump it up some") is None
+    assert "30" in in_figures("sound at thirty") and made.known("sound at thirty") == ["volume 30"]
+
+
+async def test_a_lookup_is_leaned_on_only_by_the_next_turn(config):
+    from assistant.daemon import Daemon
+    d = Daemon(config)
+    d._looked_up = (time.monotonic(), "who is the president: X.")
+    await d._ask({"text": "what time is it", "speak": False})
+    assert d._looked_up[1] == ""
+    d.store.close()
+
+
+def test_writing_a_message_is_not_sending_one():
+    from assistant.honesty import limits_note
+    assert "reply with the message itself" in limits_note(frozenset({"files"}))
+
+
+@pytest.mark.parametrize(("said", "words"), [
+    ("write him a message for me", True), ("make it nicer", True), ("make it a bit more formal", True), ("draft an apology to my teacher for being late", True), ("can you write a caption for a sunset photo", True),
+    ("write him a message and send it", False), ("whatsapp mum I'm late", False), ("make it louder", False), ("make it 3 hours", False), ("write an essay on whales", False), ("make a website", False)])
+def test_asked_for_words(said, words):
+    from assistant import tooluse
+    assert tooluse.words_only(said) is words

@@ -361,7 +361,8 @@ def limits_note(able=frozenset()) -> str:
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "
         "check or follow up on anything later. Never say or imply that you did, "
         "are doing or will do any of these, and never invent a live fact. If "
-        "asked, say plainly that you can't do it yet. If you don't know "
+        "asked, say plainly that you can't do it yet. Words you can always give: asked to "
+        "write or draft a message, reply with the message itself, ready to send, and nothing about sending. If you don't know "
         "something about the user, say you don't know."
     )
 

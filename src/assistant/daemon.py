@@ -3627,6 +3627,9 @@ class Daemon:
                         ) -> tuple[str, str, str | None] | None:
         """Loose speech that sounds like a job: one model call to put it in her
         commands, checked by code. None means it was conversation after all."""
+        if tooluse.words_only(text):
+            self._tool_asked = None
+            return None
         asked = self._tool_asked and time.monotonic() - self._tool_asked[0] < 90
         before = self._tool_asked[1] if asked else ""
         self._tool_asked = None
@@ -7839,6 +7842,8 @@ class Daemon:
         if params.get("reaction"):
             self.governor.note_user_reaction(str(params["reaction"]))
             self._save_relationship_state()
+        if via != "web-lookup":         # "who scored?" leans only on the turn before it
+            self._looked_up = (-1e9, "")
         return {
             "reply": reply,
             "channel": channel,
