@@ -77,6 +77,7 @@ from .persona import (
     build_chat_prompt,
     character_note,
     chat_reply_violation,
+    in_game,
     checkin_reply,
     daemon_now_stamp,
     manner,
@@ -4064,7 +4065,8 @@ class Daemon:
         turns = [m for m in self.store.recent_messages(60) if m["channel"] == "phone" and str(m["via"] or "") != DESK_VIA][-8:]
         wit = not decision.serious_gate and wit_allowed(said, self._plain_replies)
         self._plain_replies = 0 if wit else self._plain_replies + 1
-        character = character_note(self.governor.profile, decision, wit=wit)
+        character = character_note(self.governor.profile, decision, wit=wit,
+                                   game=in_game(said, *(m["text"] for m in turns)))
         if character and not decision.serious_gate and (set_to := manner(self.governor.candour, self.governor.verbosity)):
             character += "\n\n" + set_to
         body = "".join(f"{m['role']}: {m['text']}\n" for m in turns)
@@ -7998,7 +8000,8 @@ class Daemon:
             wit = (not decision.serious_gate and not unparsed_command
                    and wit_allowed(route_text, self._plain_replies))
             self._plain_replies = 0 if wit else self._plain_replies + 1
-            character = None if unparsed_command else character_note(self.governor.profile, decision, wit=wit)
+            character = None if unparsed_command else character_note(self.governor.profile, decision, wit=wit,
+                                           game=in_game(route_text, history_lines))
             if character and not decision.serious_gate and (set_to := manner(self.governor.candour, self.governor.verbosity)):
                 character += "\n\n" + set_to
             if character and speaker == "owner" and not restricted:

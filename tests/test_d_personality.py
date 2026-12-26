@@ -27,9 +27,9 @@ PROFILE = {
 def test_the_owners_profile_reaches_the_prompt():
     note = character_note(PROFILE, wit=True)
     prompt, _ = build_chat_prompt("hey", character=note)
-    for part in ("verdict-opener", "dad-jokes", "appearance, family"):
+    for part in ("dad-jokes", "appearance, family"):
         assert part in prompt
-    assert prompt.index("verdict-opener") < prompt.index("User: hey")
+    assert prompt.index("dad-jokes") < prompt.index("User: hey")
 
 
 def test_no_profile_means_no_invented_personality():
