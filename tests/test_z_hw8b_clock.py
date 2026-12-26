@@ -126,3 +126,30 @@ async def test_every_model_bound_daemon_harness_prompt_has_trusted_now_stamp(
         assert result["speaker"] == ("guest" if showoff else "owner")
     finally:
         daemon.store.close()
+
+
+async def test_a_dead_connection_does_not_hold_up_a_local_answer(config, monkeypatch):
+    import threading
+    import time
+
+    daemon = Daemon(config)
+    stuck, looks = threading.Event(), []
+
+    def status(refresh=True, _real=daemon.mode_manager.status):
+        if refresh:
+            looks.append(1)
+            stuck.wait(10)
+        return _real(refresh=False)
+    try:
+        monkeypatch.setattr(daemon.mode_manager, "status", status)
+        began = time.monotonic()
+        for _ in range(2):
+            answer = await daemon._ask({"text": "what time is it?"})
+            assert answer["reply"].startswith("It's")
+        assert time.monotonic() - began < 3 and len(looks) == 1      # one check at a time
+        stuck.set()
+        await daemon._connectivity_snapshot()
+        assert daemon._probing.done()
+    finally:
+        stuck.set()
+        await daemon.aclose()

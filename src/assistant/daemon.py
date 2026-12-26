@@ -1227,13 +1227,22 @@ class Daemon:
                 and self.config.section("connectivity").get("drain_on_reconnect", True)):
             self._track_task(asyncio.create_task(self._drain_queue_and_announce()))
 
+    #: How long a turn waits for the internet check; then the last answer stands.
+    PROBE_WAIT_S = 0.3
+    _probing: asyncio.Task | None = None
+
     async def _connectivity_snapshot(self, *, refresh: bool = True):
         """Connectivity status without letting a TCP health probe block the
         event loop (and therefore the ack/PTT latency path)."""
+        look = self._probing
         if refresh:
-            status = await asyncio.to_thread(self.mode_manager.status)
-        else:
-            status = self.mode_manager.status(refresh=False)
+            # Finding an address has no time limit: with the Wi-Fi gone "delete
+            # everything" waited 13 s for this, and needs no internet (2026-12-26).
+            if look is None or look.done() or look.get_loop() is not asyncio.get_running_loop():
+                look = self._probing = self._track_task(asyncio.create_task(
+                    asyncio.to_thread(self.mode_manager.status)))
+            await asyncio.wait({look}, timeout=self.PROBE_WAIT_S)
+        status = look.result() if refresh and look.done() else self.mode_manager.status(refresh=False)
         await self._note_connectivity_transition(status)
         return status
 
