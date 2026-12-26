@@ -364,7 +364,7 @@
     t.addEventListener('mouseenter', () => clearTimeout(timer));
     t.addEventListener('mouseleave', () => { timer = setTimeout(() => closeToast(t), 2000); });
     x.addEventListener('click', () => closeToast(t));
-    t.addEventListener('click', (e) => { if (e.target !== x) { closeToast(t); el.ta.focus(); } });
+    t.addEventListener('click', (e) => { if (e.target !== x) { closeToast(t); if (o.go) o.go(); else el.ta.focus(); } });
     if (o.log !== false) { push('ai', text); if (!busy) log('ai', text); }
     if (o.speak) pulseVoice(Math.min(ms - 600, 900 + text.length * 45));
   }
@@ -1284,6 +1284,7 @@
     } finally { busy = false; settle(); }
   }
   async function run(v) {
+    if (window.TiemaRooms) window.TiemaRooms.go('chat');       // her answer is there, wherever it was asked
     if (wipeArmed && !/^\/wipe\s+yes$/i.test(v)) wipeArmed = false;
     if (v[0] !== '/') return send(v);
     pinned = true; el.pad.append(msgEl('me', v)); push('me', v); pin();
@@ -1382,7 +1383,7 @@
       if (m.t === 'hello-ok') {
         if (m.v !== WIRE_V) { dead = true; ws.close(); window.ElariaShell.disconnect(); return; }
         tries = 0;  // reset only AFTER a real handshake, not every failed TCP reconnect
-        return window.ElariaShell.connect({ name: m.name || 'daemon', send: sendOver, decideUndo, handsControl,
+        return window.ElariaShell.connect({ name: m.name || 'daemon', send: sendOver, decideUndo, handsControl, look: lookOver, act: actOver,
           ...(hooks.sendDraft ? { sendDraftCommand } : {}) });
       }
       if (m.t === 'undo-privacy') { undoPrivate = m.allowed === true; if (undoCard) { undoCard.allowed = m.allowed === true; if (!undoCard.allowed) hideUndo(); } return; }
@@ -1391,6 +1392,8 @@
         if (BASE_STATE[m.name]) return;                 // the draft feed itself drives these two
         return window.ElariaShell.setState(m.name === 'error' ? 'idle' : m.name);   // unknown names THROW inside
       }
+      if (m.t === 'board') { boardNow = m.board; boardHeard.forEach((f) => f(boardNow)); return; }
+      if (m.t === 'acted') { const p = pend.get(m.id); pend.delete(m.id); if (p) p(m); return; }
       if (m.t === 'levels') return window.ElariaShell.levels(m.role, m.level);
       if (m.t === 'capture-state') return window.ElariaShell.captureState(m.name, m.reason);
       if (m.t === 'notify') return window.ElariaShell.notify({ text: m.text || '', speak: !!m.speak });
@@ -1430,6 +1433,18 @@
       if (!ws || ws.readyState !== 1) throw new Error('wire not open');
       hooks.sendDraft(m.command, m.draft_id, (line) => ws.send(line));
     }
+    function lookOver(view, person) {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: 'look', view, person }));
+    }
+    function actOver(what, on, text) {
+      return new Promise((res, rej) => {
+        if (!ws || ws.readyState !== 1) return rej(new Error('She isn\u2019t connected right now.'));
+        const id = ++n;
+        pend.set(id, (m) => m.error ? rej(new Error('I lost track of that one. Check before you try again.')) : res({ done: m.done === true, say: m.say || '' }));
+        ws.send(JSON.stringify({ t: 'act', id, do: what, on, text }));
+        setTimeout(() => { if (pend.delete(id)) rej(new Error('No answer. Check before you try again.')); }, 45000);
+      });
+    }
     function handsControl(control) {
       return new Promise((res,rej)=>{
         if(!ws||ws.readyState!==1)return rej(new Error('hands wire unavailable'));
@@ -1455,6 +1470,22 @@
     };
   }
 
+  let boardNow = null, looking = null;
+  const boardHeard = [];
+  /* What was really said, from her own record: this window keeps nothing between openings. The
+     first look fills an unused chat; after that only what was said aloud or by phone is added. */
+  let heardTo = 0;
+  function history(rows) {
+    const first = !heardTo, s = data.sessions[0], news = rows.filter((r) => r.id > heardTo);
+    if (!news.length || busy) return;
+    heardTo = news[news.length - 1].id;
+    const add = first ? (s.msgs.some((m) => m.r === 'me') ? [] : news) : news.filter((r) => r.channel !== 'console');
+    if (!add.length) return;
+    const made = add.map((r) => ({ r: r.who === 'you' ? 'me' : 'ai', t: r.text, ts: Date.parse(r.at) || Date.now() }));
+    if (first) s.msgs = made; else s.msgs.push(...made);
+    save(); renderSess(); if (s === cur()) renderLog();
+  }
+
   /* public integration surface */
   window.ElariaShell = {
     connect(adapter) {
@@ -1465,19 +1496,25 @@
       captureState = null; captureReason = null;
       syncOrb();
       lamps(); settle();
-      notify({ text: 'Daemon connected' + (adapter.name ? ': ' + adapter.name : '') + '.', log: false });
-      out('[OK] Connected to her.');
+      if (looking && daemon.look) daemon.look(...looking);
     },
     disconnect() {
       clearHandsAsk();
       undoPrivate = false; clearUndo('Disconnected; old card invalidated.');
       if (!daemon) return;
+      boardNow = null; boardHeard.forEach((f) => f(null));
       daemon = null; forcedOffline = true;
       captureState = null; captureReason = null;
       renderMic(); setMicNote('no capture signal from this window'); lamps(); setState('offline'); syncOrb();
-      notify({ text: 'Lost the daemon wire. Marked offline until it returns.', log: false });
+      notify({ text: 'I dropped off for a moment. I\u2019ll be back.', log: false });
     },
     notify(o) { notify(o || {}); },
+    /* the rooms (rooms.js): one frame in, one action out */
+    onBoard(f) { boardHeard.push(f); f(boardNow); },
+    look(view, person) { looking = [view, person]; if (daemon && daemon.look) daemon.look(view, person); },
+    act(what, on, text) { return daemon && daemon.act ? daemon.act(what, on, text) : Promise.reject(new Error('She isn\u2019t connected right now.')); },
+    ask(text) { if (busy) return notify({ text: 'One thing at a time. I\u2019m still on the last one.', log: false }); return run(text); },
+    history(rows) { history(rows); },
     attachSocket(url, hooks) { return attachSocket(url, hooks); },
     configureTransport(o) {
       if (!o || o.simulate !== false) return false;
@@ -1515,8 +1552,8 @@
   /* boot */
   function seed() {
     const s = newSession('boot');
-    s.msgs.push({ r: 'sys', t: 'Tell her what you want done, in your own words. /help lists the console\u2019s own commands.', ts: Date.now() });
-    s.msgs.push({ r: 'note', t: 'colour key — green her · white you · orange names and numbers · blue system · violet aside · amber not-yet · red broken · ice paths · acid commands', ts: Date.now() });
+    s.msgs.push({ r: 'sys', t: 'Tell her what you want done, in your own words.', ts: Date.now() });
+    s.msgs.push({ r: 'note', t: '/help lists the console\u2019s own commands.', ts: Date.now() });
     save();
   }
   function boot(fresh) {

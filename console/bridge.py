@@ -97,7 +97,7 @@ def valid_draft_command(message):
 async def daemon_call(path: Path, method: str, params: dict, timeout: float) -> dict:
     """Bounded call. A lost response after send is uncertain, never retried."""
     if method not in {'status', 'console.say', 'undo.prepare', 'undo.apply',
-                      'hands.request', 'console.command'}:
+                      'hands.request', 'console.command', 'console.board', 'console.act'}:
         raise ValueError('bridge IPC method not allowed')
     if method == 'console.command' and not valid_draft_command(params):
         raise ValueError('invalid gated command')
@@ -122,7 +122,7 @@ async def daemon_call(path: Path, method: str, params: dict, timeout: float) -> 
                 return rpc_result(frame)
             raise EOFError()
     except (OSError, ValueError, TypeError, RecursionError, EOFError, TimeoutError, IPCFailure) as exc:
-        raise IPCFailure(uncertain=sent and (method in {'console.say', 'undo.apply', 'console.command'}
+        raise IPCFailure(uncertain=sent and (method in {'console.say', 'undo.apply', 'console.command', 'console.act'}
                          or method == 'hands.request' and params.get('action') != 'status')) from exc
     finally:
         await close_daemon(writer)
@@ -500,6 +500,22 @@ def attribution(result, reply, text, observation):
     return rows
 
 
+VIEWS = ('chat', 'messages', 'activity', 'plans', 'work', 'knows', 'settings')
+ACTS = ('tell', 'settle', 'drop_reminder', 'tick', 'add', 'forget', 'stop_job', 'open_job', 'set', 'hear')
+BOARD_SECONDS = 2
+
+
+def valid_look(message):
+    return (set(message) == {'t', 'view', 'person'} and message['view'] in VIEWS
+            and isinstance(message['person'], str) and re.fullmatch('[0-9a-f]{0,16}', message['person']) is not None)
+
+
+def valid_act(message):
+    return (set(message) == {'t', 'id', 'do', 'on', 'text'} and message['do'] in ACTS
+            and type(message['id']) is int and 0 < message['id'] <= 2**53 - 1
+            and bounded_text(message['on'], 160) and bounded_text(message['text'], 4000, empty=True))
+
+
 def validate_send(message: dict) -> str | None:
     if set(message) - {'t', 'id', 'text', 'session', 'history'}:
         return 'Unsupported send fields; no turn sent.'
@@ -630,6 +646,8 @@ class Bridge:
         self.undo_asks = {}  # connection-bound, memory only; daemon tokens never enter the browser
         self.review_private = False
         self.draft_ready = set()
+        self.looking = {}  # connection -> the screen it shows; screens hold no authority
+        self.board_due = {}  # connection -> set when its screen changed or a button was pressed
         self.hands_asks = {}  # connection-bound ephemeral tokens; never browser storage
         # Load only exact assets, never route a caller-controlled filesystem path.
         engine = (assets / 'elaria-visualizer.js').read_bytes()
@@ -791,6 +809,34 @@ background:#110d1c;color:#e3bd80;z-index:1}
                 await self.emit(ws, t='state', name='offline', reason=problem)
                 await ws.close(code=1013, reason='Daemon not live-ready; reconnect later')
                 return
+
+    async def boards(self, ws):
+        """What the open screen shows, sent when it changes. Apart from the chat: she may be busy there."""
+        due, sent = self.board_due[ws], None
+        while True:
+            due.clear()
+            with suppress(IPCFailure):
+                board = await self.rpc(self.socket_path, 'console.board', dict(self.looking[ws]), PROBE_SECONDS)
+                if board != sent:
+                    await self.emit(ws, t='board', board=board)
+                    sent = board
+            with suppress(TimeoutError):
+                await asyncio.wait_for(due.wait(), BOARD_SECONDS)
+
+    async def act(self, ws, message):
+        """One button on a screen. A lost answer is said to be lost and never tried again."""
+        done, say = False, 'I can’t reach her right now.'
+        try:
+            result = await self.rpc(self.socket_path, 'console.act',
+                                    {'do': message['do'], 'id': message['on'], 'text': message['text']}, TURN_SECONDS)
+            done, say = result.get('done') is True, str(result.get('say') or '')[:1000]
+        except IPCFailure as exc:
+            if exc.uncertain:
+                say = 'I lost track of that one. Check before you try again.'
+        with suppress(ConnectionClosed, TimeoutError):
+            await self.emit(ws, t='acted', id=message['id'], done=done, say=say)
+            if ws in self.board_due:
+                self.board_due[ws].set()
 
     async def prepare_undo(self, ws, request_id, scope):
         try:
@@ -1005,7 +1051,7 @@ background:#110d1c;color:#e3bd80;z-index:1}
             await ws.close(code=1013)
             return
         self.clients.add(ws)
-        monitor = event_task = None
+        monitor = event_task = board_task = None
         last_id = 0
         try:
             raw = await asyncio.wait_for(ws.recv(), 5)
@@ -1026,6 +1072,8 @@ background:#110d1c;color:#e3bd80;z-index:1}
                                                 'thinking' if self.busy else 'idle'))
             event_task = asyncio.create_task(self.events(ws))
             monitor = asyncio.create_task(self.health(ws))
+            self.looking[ws], self.board_due[ws] = {'view': 'chat', 'person': ''}, asyncio.Event()
+            board_task = asyncio.create_task(self.boards(ws))
             async for raw in ws:
                 message = json.loads(raw)
                 if isinstance(raw, str) and isinstance(message, dict) and 'command' in message:
@@ -1040,6 +1088,20 @@ background:#110d1c;color:#e3bd80;z-index:1}
                     task = asyncio.create_task(self.draft_command(ws, message))
                     self.turns.add(task)
                     task.add_done_callback(self.turns.discard)
+                    continue
+                if isinstance(raw, str) and isinstance(message, dict) and message.get('t') in ('look', 'act'):
+                    if not (valid_look if message['t'] == 'look' else valid_act)(message):
+                        await self.emit(ws, t='bye', reason='Invalid screen message.')
+                        return
+                    if message['t'] == 'look':
+                        self.looking[ws] = {'view': message['view'], 'person': message['person']}
+                        self.board_due[ws].set()
+                        continue
+                    if message['id'] > last_id:     # each press once
+                        last_id = message['id']
+                        task = asyncio.create_task(self.act(ws, message))
+                        self.turns.add(task)
+                        task.add_done_callback(self.turns.discard)
                     continue
                 if (not isinstance(raw, str) or not isinstance(message, dict)
                         or message.get('t') not in {'send', 'undo-decision', 'hands-control'} or type(message.get('id')) is not int
@@ -1083,13 +1145,15 @@ background:#110d1c;color:#e3bd80;z-index:1}
         except (ConnectionClosed, TimeoutError):
             pass
         finally:
-            tasks = [task for task in (monitor, event_task) if task is not None]
+            tasks = [task for task in (monitor, event_task, board_task) if task is not None]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self.clients.discard(ws)
             self.undo_asks.pop(ws, None)
             self.hands_asks.pop(ws, None)
+            self.looking.pop(ws, None)
+            self.board_due.pop(ws, None)
             # Do NOT cancel/replay the daemon turn when the browser disconnects.
 
     async def start(self):

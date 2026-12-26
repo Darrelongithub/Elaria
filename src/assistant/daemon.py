@@ -43,7 +43,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
-from . import __version__, agent, borrowed, browser, chrome_link, builder, coach, helper, lookup, mailbox, sight, tooluse, tube, workings
+from . import __version__, agent, board, borrowed, browser, chrome_link, builder, coach, helper, lookup, mailbox, sight, tooluse, tube, workings
 from . import capture as capture_mod
 from .asr import local_asr_status
 from .audio_gateway import AudioGateway, GatewayRefused
@@ -79,6 +79,7 @@ from .persona import (
     chat_reply_violation,
     checkin_reply,
     daemon_now_stamp,
+    manner,
     needs_working_out,
     reads_heavy,
     timeout_fallback_reply,
@@ -92,6 +93,7 @@ from .presence import PresenceService
 from .safety import clear_halt, is_halted, set_halt
 from .showoff import ShowoffError, ShowoffService
 from .store import Store
+from .voice_shade import tidy
 from .transcribe import HEARD_NOTHING, DictationService, live_transcript
 from .tts import SESSION_CUE_KIND, STANDARD_ACKS, SpeechResult, SpeechService
 from .wake_guard import ATTENDING, CONF_HIGH, OUTCOME_ATTENDING
@@ -485,6 +487,7 @@ class Daemon:
                 "silence_floor", DEFAULTS["voice"]["silence_floor"])))
         self._hotword_task: asyncio.Task | None = None
         self._hotword_wanted = config.section("hotword").get("autostart") is True
+        self._restore_settings()
         # Round Z (2026-11-24): the ONE session a verified wake hit may open.
         # `wake_guard.feed()` returns a result only on the frame that closes a
         # verified command window; that result is acted on here (see
@@ -1495,6 +1498,8 @@ class Daemon:
             "showoff.demo": self._showoff_demo,
             "console.say": self._console_say,
             "console.command": self._console_command,
+            "console.board": self._console_board,
+            "console.act": self._console_act,
             "class.status": self._class_status,
             "class.set": self._class_set,
             "class.toggle": self._class_toggle,
@@ -2872,6 +2877,142 @@ class Daemon:
         result = await self._phone_reject({"draft_id": draft_id})
         return {"accepted": True, "command": command, **result}
 
+    # -- the console's screens (board.py) ------------------------------------
+    _focus: dict | None = None
+
+    async def _console_board(self, params: dict) -> dict:
+        """People, reminders, lists, jobs and facts, for the console to draw."""
+        self._require_ipc_owner()
+        view, person = str(params.get("view") or "chat"), str(params.get("person") or "")
+        if view not in board.VIEWS or not re.fullmatch(r"[0-9a-f]{0,16}", person):
+            raise ValueError("console.board: unknown view or person")
+        phone, insta = self._phone, self._insta
+        now = {"mic": self.wake_guard.state if self.wake_guard.armed else "off", "lock": self._lock_on,
+               "whatsapp": phone is not None, "instagram": insta is not None and insta.graph is not None}
+        return await asyncio.to_thread(
+            board.build, owner=self.desk._owner().split()[0], company=self.disclosure.company(), now=now, settings=self._settings_now(), focus=self._focus,
+            reminded=self.store.past_reminders,
+            reception=self._front_desk, reminders=self.store.reminders(), lists=self._lists()._all(), jobs=list(self.helper.jobs.values()),
+            folder=self.helper.folder, facts=self.store.list_facts, chat=self.store.recent_messages, view=view, person=person)
+
+    #: What the settings tab keeps, and what each may be. The config file is only the starting point.
+    _KEPT = {"voice_pitch": float, "voice_pace": float, "candour": float,                      # noqa: RUF012
+             "verbosity": ("quiet", "normal", "chatty")}
+
+    def _settings_now(self) -> dict:
+        pitch, pace = self.speech.shade
+        return {"voice_pitch": pitch, "voice_pace": pace, "candour": self.governor.candour, "verbosity": self.governor.verbosity,
+                "wake": "on" if self._hotword_wanted or self.wake_guard.armed else "off",
+                "quiet": "on" if self.presence.status().enabled else "off", "company": "on" if self.disclosure.company() else "off"}
+
+    def _use_setting(self, key: str, value) -> None:
+        if key in ("voice_pitch", "voice_pace"):
+            pitch, pace = self.speech.shade
+            self.speech.shade = tidy(value, pace) if key == "voice_pitch" else tidy(pitch, value)
+        elif key == "candour":
+            self.governor.candour = min(1.0, max(0.0, float(value)))
+        elif key == "verbosity":
+            self.governor.verbosity = value
+
+    def _kept_settings(self) -> dict:
+        try:
+            kept = json.loads(self.store.get_state("console_settings") or "{}")
+        except ValueError:
+            return {}
+        return kept if isinstance(kept, dict) else {}
+
+    def _restore_settings(self) -> None:
+        for key, value in self._kept_settings().items():
+            with contextlib.suppress(ValueError, TypeError):
+                if key in self._KEPT:
+                    self._use_setting(key, value)
+
+    async def _console_set(self, key: str, value: str) -> dict:
+        """One setting, from the owner's own click. The voice lock isn't here: that stays on F2."""
+        allowed = self._KEPT.get(key, ("on", "off") if key in ("wake", "quiet", "company") else None)
+        if allowed is None or (allowed is not float and value not in allowed):
+            raise ValueError("console.act: unknown setting")
+        if key == "wake":
+            try:
+                await (self._hotword_start if value == "on" else self._hotword_stop)({})
+            except ValueError as exc:
+                return {"done": False, "say": f"I couldn't start listening: {exc}"[:200]}
+            self._hotword_wanted = value == "on"
+        elif key == "quiet":
+            await self._class_set({"enabled": value == "on"})
+        elif key == "company":
+            await self._privacy_set({"company": value == "on"})
+        else:
+            self._use_setting(key, float(value) if allowed is float else value)
+            self.store.set_state("console_settings", json.dumps({**self._kept_settings(), key: self._settings_now()[key]}))
+        return {"done": True, "say": ""}
+
+    def _lists(self):
+        from .handy import Lists
+
+        return Lists(self.config.data_dir / "lists.json")
+
+    async def _console_act(self, params: dict) -> dict:
+        """One button on the console. Each is the owner's own click, and does exactly what it says."""
+        self._require_ipc_owner()
+        do, wanted = str(params.get("do") or ""), str(params.get("id") or "")
+        words = " ".join(str(params.get("text") or "").split())[:1000]
+        if do == "set":
+            return await self._console_set(wanted, words)
+        if do == "hear":
+            self._track_task(asyncio.create_task(asyncio.to_thread(self.speech.speak, "This is how I sound now. Better, or did you break me?")))
+            return {"done": True, "say": ""}
+        if self.disclosure.company():
+            return {"done": False, "say": "Not while someone is with you."}
+        if do in ("tell", "settle"):
+            who = next((k for k in (self._front_desk.people if self._front_desk else ()) if board.tag(k) == wanted), None)
+            if who is None:
+                return {"done": False, "say": "I can't find that person any more."}
+            if do == "settle":
+                self._front_desk.settle(who)
+                return {"done": True, "say": "Cleared. I didn't text them."}
+            line = self._insta if who.startswith("ig:") else self._phone
+            if not words or line is None:
+                return {"done": False, "say": "Write your answer first." if not words else "That line isn't connected right now."}
+            before = len(self._front_desk.people[who]["turns"]), self._front_desk.people[who]["at"]
+            said = await asyncio.to_thread(line.tell, who, words)
+            person = self._front_desk.people.get(who, {"turns": [], "at": 0})
+            return {"done": (len(person["turns"]), person["at"]) != before and not person.get("asks"), "say": said}
+        if do == "drop_reminder" and wanted.isdigit():
+            there = any(r["id"] == int(wanted) for r in self.store.reminders())
+            self.store.close_reminders([int(wanted)], "cancelled")
+            return {"done": there, "say": "Reminder cancelled." if there else "That reminder is already gone."}
+        if do in ("tick", "add") and wanted and words:
+            return {"done": True, "say": getattr(self._lists(), "off" if do == "tick" else "add")(wanted, [words])}
+        if do == "forget" and wanted.isdigit():
+            gone = self.store.forget_facts(wanted)
+            return {"done": bool(gone), "say": "Forgotten." if gone else "I'd already forgotten that."}
+        if do == "stop_job" and wanted.isdigit():
+            job = self.helper.jobs.get(int(wanted))
+            if job is None:
+                return {"done": False, "say": "That job is already finished."}
+            job.stopped = True
+            if job.task is not None:
+                job.task.cancel()
+            return {"done": True, "say": "Stopped."}
+        if do == "open_job":
+            path = await asyncio.to_thread(board.folder_of, self.helper.folder, wanted)
+            if path is None:
+                return {"done": False, "say": "That folder is gone."}
+            trouble = await asyncio.to_thread(lambda: self.desk.desktop.launch([self.desk.desktop.folder_opener(), str(path)]))
+            return {"done": trouble in ("", "quiet"), "say": "Opened." if trouble in ("", "quiet") else "I couldn't open that folder."}
+        raise ValueError("console.act: unknown action")
+
+    async def _guest_wrote(self, urgent: bool) -> None:
+        """The notice that someone wrote. Clicking it opens the console where they are."""
+        from .initiative import notify_guest
+
+        if await asyncio.to_thread(notify_guest, urgent):
+            self._focus = {"view": "messages", "at": time.time()}
+            opener = Path.home() / ".config" / "hypr" / "elaria-console-launch.sh"
+            if opener.is_file():
+                await asyncio.to_thread(self.desk.desktop.launch, ["sh", str(opener)])
+
     # -- on-demand phone lane (IF-1 / IF-2 / IF-3 / IF-6, owner-gated) -------
     async def _flush_phone_events(self) -> None:
         for frame in self.phone.drain_events():
@@ -3924,9 +4065,7 @@ class Daemon:
         if news["kind"] == "console":           # the turn kept its own record
             return
         if news["kind"] == "guest":
-            from .initiative import notify_guest
-
-            await asyncio.to_thread(notify_guest, bool(news.get("urgent")))
+            self._track_task(asyncio.create_task(self._guest_wrote(bool(news.get("urgent")))))
             return
         if news["kind"] == "chat":
             self.sessions.append("user", news["said"], channel="phone", ts=iso_now())
@@ -7823,6 +7962,8 @@ class Daemon:
                    and wit_allowed(route_text, self._plain_replies))
             self._plain_replies = 0 if wit else self._plain_replies + 1
             character = None if unparsed_command else character_note(self.governor.profile, decision, wit=wit)
+            if character and not decision.serious_gate and (set_to := manner(self.governor.candour, self.governor.verbosity)):
+                character += "\n\n" + set_to
             if character and speaker == "owner" and not restricted:
                 known = await asyncio.to_thread(self.knows.note, route_text, serious=bool(decision.serious_gate))
                 rules = self.learned.rules()

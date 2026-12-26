@@ -65,6 +65,8 @@
 
   <!-- ============ CENTRE: the chat. the flexible priority column. ============ -->
   <section class="term" id="term" aria-label="Tiema terminal">
+    <nav class="rooms" id="rooms" aria-label="Tabs"></nav>
+    <div class="room" id="room" tabindex="-1"></div>
     <header class="th">
       <span class="spath" id="sname">~/sessions/boot</span>
       <div class="tools">
@@ -77,6 +79,7 @@
     <div class="log" id="log" role="log" aria-live="polite" tabindex="0"><div class="pad" id="logpad"></div></div>
     <button class="jump" id="jump" type="button" hidden>jump to latest</button>
 
+    <button class="waitline" id="waitline" type="button" hidden></button>
     <div class="cwrap">
       <div class="starters" id="starters" role="group" aria-label="Things to try" hidden></div>
       <form class="cbox" id="form" autocomplete="off">

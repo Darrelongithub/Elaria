@@ -35,6 +35,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import wave
@@ -43,6 +44,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .voice_shade import Shade, shaded
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
@@ -297,7 +299,8 @@ class ChunkedPlayback:
     """
 
     def __init__(self, candidates: list[list[str]], *, rate: int = 24000,
-                 session_id: str | None = None, popen_factory=None):
+                 session_id: str | None = None, popen_factory=None, shade=None):
+        self._shade = shade         # her pitch and pace (voice_shade.py), or None
         self._candidates = [list(c) for c in candidates]
         self._rate = int(rate)
         self._session_id = session_id
@@ -340,7 +343,7 @@ class ChunkedPlayback:
         if self._drained or self._interrupted:
             return
         try:
-            self._buffer.extend(pcm)
+            self._buffer.extend(self._shade.feed(pcm) if self._shade else pcm)
             while len(self._buffer) >= self._slice_bytes:
                 if not self._spawn():
                     self._drained = True
@@ -391,6 +394,8 @@ class ChunkedPlayback:
         whole-wav fallback (audio is never lost).
         """
         played = False
+        if self._shade is not None and self.first_slice_mark is not None and not self._drained and not self._interrupted:
+            self._buffer.extend(self._shade.end())
         if (self._buffer and self.first_slice_mark is not None
                 and not self._drained and not self._interrupted):
             try:
@@ -1325,7 +1330,26 @@ class SpeechService:
             return [parts] if parts and shutil.which(parts[0]) else []
         return [[c] for c in ("pw-play", "paplay", "aplay") if shutil.which(c)]
 
-    def _play_with_detail(self, path: Path, *, synth_mark: float | None = None,
+    #: How the owner likes her voice: (semitones, pace). Changed from the console.
+    shade: tuple[float, float] = (0.0, 1.0)
+
+    def _play_with_detail(self, path: Path, **about) -> dict:
+        """`_play_one`, with her voice as the owner set it. What is on disk stays as it was made."""
+        if self.shade == (0.0, 1.0):
+            return self._play_one(path, **about)
+        try:
+            with wave.open(str(path), "rb") as kept:
+                if (kept.getnchannels(), kept.getsampwidth()) != (1, 2):
+                    return self._play_one(path, **about)
+                rate, pcm = kept.getframerate(), kept.readframes(kept.getnframes())
+            with tempfile.TemporaryDirectory(prefix="tiema-voice-") as folder:
+                made = Path(folder) / "now.wav"
+                self.write_wav(made, shaded(pcm, rate, *self.shade), rate)
+                return self._play_one(made, **about)
+        except (wave.Error, OSError, EOFError):
+            return self._play_one(path, **about)
+
+    def _play_one(self, path: Path, *, synth_mark: float | None = None,
                           session_id: str | None = None) -> dict:
         """Play `path`, trying each candidate player in order.
 
@@ -1428,7 +1452,8 @@ class SpeechService:
         if not candidates:
             return None
         player = ChunkedPlayback(candidates, rate=rate, session_id=session_id,
-                                 popen_factory=self._popen_factory)
+                                 popen_factory=self._popen_factory,
+                                 shade=None if self.shade == (0.0, 1.0) else Shade(*self.shade, rate))
         self._active_players.add(player)
         return player
 

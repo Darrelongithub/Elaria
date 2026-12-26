@@ -448,6 +448,20 @@ def wit_allowed(text: str, plain_replies: int) -> bool:
                              re.IGNORECASE))
 
 
+def manner(candour: float, verbosity: str) -> str:
+    """The two sliders on the console's settings tab, in words. The middle says nothing."""
+    notes = []
+    if candour <= 0.4:
+        notes.append("Go gently: still truthful, but soften bad news and disagreement.")
+    elif candour >= 0.9:
+        notes.append("Be blunt: say the uncomfortable thing first and plainly, with no cushioning. Never cruel.")
+    if verbosity == "quiet":
+        notes.append("Keep it very short: one sentence whenever one will do.")
+    elif verbosity == "chatty":
+        notes.append("They like you talkative: a few sentences, with a thought or a question of your own when it fits.")
+    return "HOW THEY SET YOU: " + " ".join(notes) if notes else ""
+
+
 def character_note(profile: dict, decision: object | None = None, *,
                    wit: bool = False) -> str:
     """Who she is on this turn, from the owner's own humour.toml.

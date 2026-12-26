@@ -1500,6 +1500,12 @@ class Store:
                 (due_by if due_by is not None else 1e18,)).fetchall()
         return [dict(row) for row in rows]
 
+    def past_reminders(self, limit: int = 15) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM reminders WHERE status = 'done' AND kind = '' ORDER BY due DESC LIMIT ?",
+                                      (int(limit),)).fetchall()
+        return [dict(row) for row in rows]
+
     def last_reminder(self) -> dict | None:
         with self._lock:
             row = self._conn.execute(

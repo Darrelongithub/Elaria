@@ -26,9 +26,9 @@ from pathlib import Path
 
 # Payload pins updated as part of the committed release, never repaired at runtime.
 PAYLOAD_SHA256 = {
-    'bridge.py': '0fd1240c73306d33d8c41cbdf09d55ea6591ba511348b5246de687797d45514c',
+    'bridge.py': '6efbb01b9b34201586761cc5f3b9b51e16a0070fe12b61d8e7a79108c449937c',
     'bridge-client.js': 'bed880a4c9025f954b017faf2cff871d7e4a5494f235fae2cf3b9c85ca16766d',
-    'index.html': 'a8c8c1923c626d9ea1aac372f298a224984274b800e27a62024115b8c30c6da6',
+    'index.html': '5678702a85c89495f0d972171306fc7c26c93970b9e5d6b677d7d91bdc2c725c',
     'elaria-visualizer.js': '5e32329105aac85368806d06f98ace0d2c04681f324b5d7349a9763f1efb6447',
     'requirements-bridge.txt': '933f7c32527437c77992e09403255a1a4d15078bd00d3200c7d62dad4c6b36ea',
 }
