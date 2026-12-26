@@ -697,6 +697,7 @@ def _space(m) -> str:
     return f"{m['w']} {in_figures(m['q'])}"
 
 
+_THEN_READ = _p(r"(.+?)[,.]?\s+(?:and\s+)?(?:then\s+)?(?:(?:tell|show|read)\s+me\s+)?(?:what(?:'s|\s+is)\s+(?:on|in)\s+(?:it|the\s+list|there)|the\s+(?:whole\s+)?list)(?:\s+now)?")
 #: The turn right after: "a bit more", "set it back to 30", "actually make it 3 hours".
 _AGAIN = _p(r"(?:(?:a|just\s+a)\s+(?:bit|little|tad)\s+more|(?:even\s+|some\s+)?more|again|keep\s+going|more\s+than\s+that)")
 _BACK_TO = _p(rf"(?:actually\s*,?\s+)?(?:(?:set|put|turn|bring|make|change)\s+(?:it|that)\s+)?(?:back\s+)?(?:down\s+|up\s+)?(?:to\s+)?{_PCT}")
@@ -793,6 +794,9 @@ class Desk:
                 return steps
         if found := self._reminders_among(text):
             return found
+        # "Add milk to my list and tell me what's on it": the second half is the same list.
+        if (m := _THEN_READ.match(_TAIL.sub("", text))) and (first := self._parse_one(m[1])) and first.kind == "handy" and first.args.get("list"):
+            return [first, Step("handy", {"do": "read", "list": first.args["list"]})]
         whole = self._parse_one(text)
         if whole is not None and whole.kind != "unknown":
             return [whole]
@@ -831,6 +835,8 @@ class Desk:
                 return Step("level", {"what": name, "by": 10 if by > 0 else -10})
             if (m := _BACK_TO.match(ask)) and not re.fullmatch(r"\d+", ask):
                 return Step("level", {"what": name, "to": int(m[1])})
+        if kind == "weather" and (made := weather.follow_up(ask, what)):
+            return Step("weather", made)
         if kind == "reminders" and (m := _DROP_ONE.match(ask)):
             return Step("cancel", {"all": False, "id": None, "about": m["about"], "word": "reminder"})
         if kind == "reminder":
@@ -1407,6 +1413,7 @@ class Desk:
         return made if isinstance(made, Result) else Result(made)
 
     def _do_weather(self, what: str, when: str, where: str) -> Result:
+        self._just = ("weather", {"what": what, "when": when, "where": where}, time.monotonic())
         return Result(*weather.report(what, when, where))
 
     def _do_handy(self, do: str, **a) -> Result:

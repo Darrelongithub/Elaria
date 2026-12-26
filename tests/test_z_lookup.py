@@ -112,3 +112,27 @@ def test_she_is_told_she_can_look_things_up_only_when_she_can():
     assert "see live or current information" in limits_note(frozenset({"files"}))
     able = limits_note(frozenset({"files", "live info"}))
     assert "see live or current information" not in able and "looks up news" in able
+
+
+@pytest.mark.parametrize(("reply", "asked", "does"), [
+    ("You can ask me to look it up, but I can't check the live list.", "who is the tallest man alive", True), ("I can't check that right now.", "is the bridge open", True),
+    ("I can't check your calendar.", "what's on my calendar", False), ("He is 41.", "how old is he", False), ("You can ask me to look it up.", "you're funny", False)])
+def test_an_offer_to_look_it_up_is_simply_done(reply, asked, does):
+    assert lookup.offered(reply, asked) is does
+
+
+async def test_unsure_is_never_read_out():
+    assert (await run(["Unsure"]))[0][0] != "Unsure" and not (await run(["unsure."]))[0][1]
+
+
+async def test_a_follow_up_is_searched_by_the_answer_before_it():
+    seen = []
+
+    async def web(q):
+        seen.append(q)
+        return FOUND, []
+
+    async def think(p):
+        return "UNSURE"
+    await lookup.answer("how old is he (who leads atlantis: Ana Reyes.)", "Saturday 26 December 2026", web=web, think=think)
+    assert seen == ["how old is he Ana Reyes."]

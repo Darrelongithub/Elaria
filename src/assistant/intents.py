@@ -610,6 +610,28 @@ _SPOKEN = (
 )
 
 
+_SELF = tuple((re.compile(rf"\W*(?:(?:hey|ok|okay|so|and|but|elaria|wait|yo)\W+)*(?:{asked})\W*$", re.IGNORECASE), answer) for asked, answer in (
+    (r"(?:what|which)\s+(?:ai\s+|language\s+)?(?:model|llm|ai)\s+(?:are\s+you(?:\s+(?:using|running(?:\s+on)?))?|do\s+you\s+(?:use|run\s+on)|is\s+this)|what\s+(?:are\s+you\s+(?:running|built)\s+on|do\s+you\s+run\s+on)|"
+     r"are\s+you\s+(?:chat\s?gpt|gemini|claude|siri|alexa|gpt|an?\s+ai|a\s+(?:bot|robot|human|person)|real|human)",
+     "I'm an AI. Google's Gemini does my talking, and Groq's free models do most of the longer work. My ears for my name, my memory and the commands are code on this laptop."),
+    (r"who\s+(?:made|built|created|programmed|coded|designed)\s+you|who(?:'s|\s+is)\s+your\s+(?:creator|maker|developer|owner|boss)|who\s+do\s+you\s+(?:work\s+for|belong\s+to)",
+     "You did, {owner}. You've been building me on this laptop, with an AI helping on the code."),
+    (r"are\s+you\s+(?:always\s+)?(?:recording|listening(?:\s+to)?|spying\s+on|watching|hearing)(?:\s+(?:me|us|everything))?(?:\s+(?:right\s+)?now|\s+all\s+the\s+time|\s+i\s+say)*|do\s+you\s+(?:record|save|keep|store)\s+(?:me|my\s+voice|what\s+i\s+say|everything(?:\s+i\s+say)?|recordings)|"
+     r"where\s+does\s+my\s+voice\s+go|who\s+(?:can\s+)?hears?\s+(?:me|what\s+i\s+say)",
+     "The microphone stays on so I can catch my name, and that part happens on this laptop. Once you've called me, what you say goes to Google to be turned into words, and Google or Groq helps me answer. "
+     "I keep the words in my history here. Push-to-talk recordings are kept on this laptop too."),
+))
+
+
+def about_herself(text: str, owner: str = "") -> str | None:
+    """What she is, who made her and who hears it: facts, so no model gets to guess."""
+    said = " ".join(str(text or "").replace("\u2019", "'").split())
+    for rule, answer in _SELF:
+        if rule.match(said):
+            return answer.format(owner=owner).replace("You did, .", "You did.")
+    return None
+
+
 def spoken_capability_answer(report: dict | None = None, *,
                              probes: dict | None = None, desk: bool = False) -> str:
     """"What can you do?" in chat: short enough to say, still only proven claims."""
@@ -617,13 +639,10 @@ def spoken_capability_answer(report: dict | None = None, *,
     have = {entry["id"] for entry in report["available"]}
     can = [text for ids, text in _SPOKEN if have.issuperset(ids)]
     if desk:
-        can[:1] = ["find and open your files, projects and apps",
-                   "set reminders, alarms and timers",
-                   "change the volume and brightness, and play or pause music"]
-        return ("I can " + ", ".join(can[:-1]) + ", and " + can[-1]
-                + ". And talk things through.\nI can't yet see a calendar, send messages, "
-                "make calls, control other devices, pay for things, or check live info "
-                "like the weather.")
+        point = " I can point at things on the screen." if any("point" in c for c in can) else ""
+        return ("I can open your files, apps and sites, set reminders, keep lists, work the sound and the screen, and look up "
+                "weather, news and prices. I send a WhatsApp once you say yes, and do longer work in the background, "
+                "like research or making a page." + point + "\nI can't yet see a calendar, make calls, control other devices, or pay for things.")
     return ("I can " + ", ".join(can[:-1]) + (", and " if len(can) > 1 else "")
             + "".join(can[-1:]) + ". And talk things through.\n"
             "I can't yet set reminders or alarms, see a calendar, send messages, make "

@@ -53,6 +53,8 @@ _LOOK_BACK = re.compile(
     r"\b(?:find|show|search|look|check|go)\b.{0,30}\b(?:my\s+(?:old\s+)?chats|what i (?:wrote|said|told))\b", re.I)
 _JUST_NOW = re.compile(r"\b(?:just|today|yesterday|tonight|this (?:morning|evening|afternoon)|(?:a )?(?:minute|second|moment|hour)s? ago|"
                        r"asked you|ask you|remind\w*|on whatsapp)\b", re.I)
+#: "What if I told you", "when I said that I was joking": nothing is being asked about.
+_SUPPOSING = re.compile(r"\W*(?:(?:and|but|so|ok|okay|well|elaria)\W+)*(?:what\s+if|even\s+if|if|suppose|imagine|like|when\s+i|how\s+i|because)\b", re.I)
 #: A subject, and the words people really use for it.
 _SUBJECTS = {
     "health": "health doctor hospital clinic sick symptoms medication pills blood diagnosed therapy anxiety depressed sleep headache pain",
@@ -151,7 +153,7 @@ class Knows:
         return bool(_PRIVATE.search(text) or _SECRET.search(text) or own and re.search(rf"\b(?:{'|'.join(own)})\b", text, re.I))
 
     def looks_back(self, text: str) -> bool:
-        return bool(_LOOK_BACK.search(text)) and not _JUST_NOW.search(text)
+        return bool(_LOOK_BACK.search(text)) and not _JUST_NOW.search(text) and not _SUPPOSING.match(text)
 
     def private_answer(self, text: str) -> tuple[int, Path] | None:
         """(how many, a page of them) when the owner asks about something private

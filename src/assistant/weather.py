@@ -36,6 +36,21 @@ def parse(ask: str) -> dict | None:
     return None
 
 
+_THEN = re.compile(rf"(?:(?:and|what|how)\s+)*(?:about\s+|and\s+)?(?:(?:for|on)\s+)?(?:{_WHEN}|{_WHERE.replace('for|at', 'for|at|about')}|(?:about|and)\s+(?P<bare>[^\W\d_]{{3,20}}))", _I)
+
+
+def follow_up(ask: str, last: dict) -> dict | None:
+    """"What about Sunday", "and in Mombasa", straight after the weather."""
+    m = _THEN.fullmatch(ask)
+    if m is None or not re.match(r"(?:and|what|how|in|on|for)\b", ask, _I):
+        return None
+    when = re.sub(r"^(?:on|this|next)\s+(?!week)", "", (m["when"] or "").lower())
+    where = m["where"] or ""
+    if m["bare"] or not (when or where):
+        return None
+    return {"what": last["what"], "when": when or last["when"], "where": where or last["where"]}
+
+
 def home_town() -> str:
     """The town the clock is set to; nothing nearer is known or sent."""
     try:

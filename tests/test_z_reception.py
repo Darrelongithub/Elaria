@@ -124,7 +124,7 @@ def test_his_answer_is_told_only_from_a_clear_request(tmp_path, said, want):
 def test_asking_who_wrote(tmp_path, said):
     desk, _ = desk_at(tmp_path)
     desk.hear("a", ["is sam free"], "Brian")
-    assert for_owner(said, desk)[0] == "list" and "Brian: wants to know" in desk.summary()
+    assert for_owner(said, desk)[0] == "list" and "Brian: " in desk.summary()
     assert for_owner("tell him yes", desk)[2] == "yes"      # he has just heard who
 
 
@@ -240,7 +240,7 @@ async def test_he_hears_and_answers_by_voice(config, tmp_path):
             sent.append((who, words))
             return f"Told Brian on WhatsApp: {words}"
     d._phone = Phone()
-    assert "Brian: wants to know" in (await d._ask({"text": "Elaria, who texted me?", "speak": False}))["reply"]
+    assert 'Brian: "is sam free"' in (await d._ask({"text": "Elaria, who texted me?", "speak": False}))["reply"]
     assert (await d._ask({"text": "tell Brian I'm free at 6", "speak": False}))["reply"] == "Told Brian on WhatsApp: I'm free at 6"
     assert sent == [("a", "I'm free at 6")]
     d.store.close()
@@ -314,3 +314,39 @@ def test_an_older_services_refusal_is_read_as_cannot(front, monkeypatch):
     ask = front.line.backend._ask
     monkeypatch.setattr(front.line.backend, "_ask", lambda do, **k: (_ for _ in ()).throw(SyncError("the line refused wait: 400")) if do == "wait" else ask(do, **k))
     assert front.line.backend.wait("") is None
+
+
+def test_he_hears_their_own_words(tmp_path):
+    """Retold by a model, who owes whom came out backwards."""
+    made = '{"reply": "Lemme ask him.", "ask": "asks if he owes you 500"}'
+    desk = Reception(tmp_path / "g.json", "Sam", lambda p: made)
+    desk.hear("x", ["remind him to pay me back 500"], "Brian")
+    assert desk.summary().startswith('Brian: "remind him to pay me back 500".')
+
+
+@pytest.mark.parametrize(("said", "sw"), [("uko? sam ako wapi", True), ("niambie nambari yake ya simu", True), ("habari yako", True), ("niaje", True), ("amelala?", True), ("nataka kuongea na sam", True),
+                                          ("hi is sam free", False), ("send me a file from his laptop", False), ("ok thanks", False), ("", False)])
+def test_swahili_is_known_in_a_few_words(said, sw):
+    from assistant.reception import swahili
+    assert swahili(said) is sw
+
+
+async def test_swahili_guests_are_answered_by_the_model_that_speaks_it(config, monkeypatch):
+    from types import SimpleNamespace
+
+    from assistant.daemon import Daemon
+    d, used = Daemon(config), []
+    monkeypatch.setattr(d, "config", SimpleNamespace(gemini_mode="live"))
+
+    async def gemini(*a, **k):
+        used.append("gemini")
+        return SimpleNamespace(text="g")
+
+    async def groq(*a):
+        used.append("groq")
+        return "q", "m"
+    d._generate, d._receptionist = gemini, SimpleNamespace(at_once=groq, brains=(1,))
+    for said in ("sam ako wapi", "is sam free"):
+        await d._reception_words(f"Them: is he free? -> style\n\nTHE CHAT SO FAR:\nThem: {said}\n\nAnswer with JSON")
+    assert used == ["gemini", "groq"]
+    d.store.close()

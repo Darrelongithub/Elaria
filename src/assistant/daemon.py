@@ -3308,6 +3308,18 @@ class Daemon:
             reply = "I tried to look at your screen and couldn't. Nothing was circled."
         return reply, DESK_VIA, None
 
+    def _first_asked(self, text: str) -> str | None:
+        """"What was the first thing I asked you today?" is a look at the history, not a guess."""
+        m = re.fullmatch(r"\W*(?:elaria\W+)?what\s+(?:was|is)\s+the\s+(first|last)\s+(?:thing|question)\s+(?:that\s+)?i\s+(?:asked|said|told)(?:\s+(?:to\s+)?you)?(?:\s+(today))?\W*", text, re.IGNORECASE)
+        if m is None or self.disclosure.company():
+            return None
+        today = datetime.now().astimezone().date()
+        said = [r["text"] for r in self.store.recent_messages(600) if r["role"] == "user" and r["text"].strip() != text.strip()
+                and datetime.fromisoformat(str(r["ts"]).replace("Z", "+00:00")).astimezone().date() == today]
+        if not said:
+            return "That's the first thing you've said to me today."
+        return f'It was: "{(said[0] if m[1].lower() == "first" else said[-1])[:200]}"'
+
     async def _private_for(self, text: str) -> str | None:
         """What they once wrote about something private: shown here, given to no model.
         The reply, which is spoken by a cloud voice and kept as history, holds none of it."""
@@ -3315,6 +3327,8 @@ class Daemon:
             return None
         if self.disclosure.company():
             return "Ask me that when we're alone."
+        if self._phone_turn.get():      # it opens on a screen they may not be near
+            return "What you once wrote stays on the laptop. Ask me there."
         found = await asyncio.to_thread(self.knows.private_answer, text)
         if found is None:
             return None
@@ -3368,10 +3382,17 @@ class Daemon:
             return None
         if lookup.change_wanted(text) or lookup.coin_wanted(text) or lookup.news_wanted(text) is not None:
             return text
+        if story := lookup.headline_meant(text):
+            return story
+        if time.monotonic() - self._looked_up[0] < 180 and (more := lookup.goes_on(text, self._looked_up[1])):
+            return more
         if found := lookup.wanted(text):
             return found
         refused = no_path_request(text)
         return text if refused is not None and refused.area == "live info" and refused.whole and re.search(r"[a-z]", text) else None
+
+    #: (when, the question) she last answered from the web.
+    _looked_up: tuple[float, str] = (-1e9, "")
 
     async def _look_up(self, asked: str) -> str:
         async def think(prompt: str) -> str:
@@ -3386,6 +3407,8 @@ class Daemon:
         if (about := lookup.news_wanted(asked)) is not None:
             return (await asyncio.to_thread(lookup.news, about))[0]
         said, ok = await lookup.answer(asked, f"{datetime.now():%A %-d %B %Y}", web=agent.web, think=think)
+        # The first question stays the subject: "who scored", then "in what minute".
+        self._looked_up = (time.monotonic(), re.sub(r"^.*? \((.*)\)$", r"\1", asked) if asked.endswith(")") else f"{asked}: {said[:160]}") if ok else (0.0, "")
         log_event("lookup", verdict="answered" if ok else "unsure", detail=f"s={time.monotonic() - began:.1f}")
         return said
 
@@ -3707,6 +3730,15 @@ class Daemon:
 
     async def _reception_words(self, prompt: str) -> str:
         """The words for a guest. The prompt is all it gets: no memory, no chat, no tools."""
+        # Groq's models write nonsense in Swahili; Gemini doesn't.
+        from .reception import swahili
+
+        theirs = re.findall(r"^Them: (.*)$", prompt.rsplit("THE CHAT SO FAR:", 1)[-1], re.M)[-3:]
+        if self.config.gemini_mode == "live" and theirs and (swahili(theirs[-1]) or len(theirs[-1].split()) < 3 and swahili(" ".join(theirs))):
+            with contextlib.suppress(Exception):
+                made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 9)
+                if str(made.text or "").strip():
+                    return str(made.text)
         if self.config.gemini_mode == "live" and (got := await self._receptionist.at_once(prompt, 6.0)):
             return got[0]
         made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 12)
@@ -7477,7 +7509,9 @@ class Daemon:
         elif intent is not None:
             reply, via, receipt = await self._run_intent(intent)
         if reply is None and intent is None and not unparsed_command and not params.get("errand"):
-            reply = await self._private_for(route_text)
+            from .intents import about_herself
+
+            reply = about_herself(route_text, helper.account_name()) or self._first_asked(route_text) or await self._private_for(route_text)
             via = DESK_VIA if reply is not None else via
         if (reply is None and wake is not None and wake.is_checkin
                 and not unparsed_command):
@@ -7741,6 +7775,12 @@ class Daemon:
                     if rescued is not None:
                         reply, via, _ = rescued
                         model = None        # what is said now is her own receipt
+                if (model is not None and speaker == "owner" and not unparsed_command and not params.get("errand")
+                        and lookup.offered(reply, route_text) and self._quick_fact("look up " + route_text) is not None):
+                    # "You can ask me to look it up": they just did.
+                    found = await self._look_up(route_text)
+                    if self._looked_up[0] > time.monotonic() - 1:
+                        reply, via, model = found, "web-lookup", None
                 if (model is not None and speaker == "owner"
                         and (better := undersold(reply, self._desk_areas())) is not None):
                     self._log_reply_substitution(reason="honesty:undersold", rule="honesty", original_len=len(reply),

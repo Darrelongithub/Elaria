@@ -46,6 +46,17 @@ ASK_FIRST = "Let me ask him first. I'll get back to you here."
 _BUSY = "Hey, Elaria here, {owner}'s assistant. I've got your message and I'll make sure he sees it."
 
 
+_SW = re.compile(
+    r"\b(?:uko|ako|yuko|niko|hayuko|wapi|habari|niaje|mambo|vipi|sasa|nataka|naomba|niambie|mwambie|nimwambie|nipee?|nitumie|anipigie|yake|yangu|yako|wewe|nani|gani|lini|kesho|leo|jana|asante|sana|"
+    r"tafadhali|simu|nambari|amelala|anafanya|ameenda|atakuja|kuongea|kuna|kwa|hii|hiyo|bro\s+uko|poa|sawa|hapana|ndio|karibu|shikamoo|msaada|haraka|leta|unajua|sijui)\b", _I)
+
+
+def swahili(text: str) -> bool:
+    """Swahili or Sheng, even three words of it with a name in the middle."""
+    found, words = _SW.findall(str(text or "")), re.findall(r"[^\W\d_]+", str(text or ""))
+    return bool(words) and len(found) / len(words) >= 0.25
+
+
 def name_of(claimed) -> str:
     """A name fit to say and show; they choose it themselves, so it is trimmed hard."""
     name = " ".join(re.sub(r"[^\w' -]", " ", str(claimed or "")).split())[:24].strip()
@@ -126,6 +137,13 @@ def read(made: str) -> tuple[str, str]:
                    " ".join(ask.replace("’", "'").split()), flags=_I)[:200] if isinstance(ask, str) else "")
 
 
+def _as_told(ask: dict) -> str:
+    """Their own words when short: retold, "remind him to pay me back 500" once
+    came out as "asks if he owes you 500"."""
+    said = str(ask.get("said") or "").strip()
+    return f'"{said.rstrip(".")}"' if 0 < len(said) <= 140 else ask["text"].rstrip(".")
+
+
 class Reception:
     """Who has written, what was said, and what is waiting for the owner."""
 
@@ -200,19 +218,19 @@ class Reception:
         with self._lock:
             self._add(self._person(who), "Elaria", reply)
             self._save()
-        return reply, self._ask(who, ask) if ask else False
+        return reply, self._ask(who, ask, said) if ask else False
 
     def _will_ask(self, reply: str) -> bool:
         his = rf"\b(?:him|he|{re.escape(self.owner)})\b(?!['’]s)|nita|nimu"
         return any(not s.endswith("?") and _WILL_ASK.search(s) and re.search(his, s, _I) for s in re.split(r"(?<=[.!?])\s+", reply))
 
-    def _ask(self, who: str, text: str) -> bool:
+    def _ask(self, who: str, text: str, said: str = "") -> bool:
         text = " ".join(str(text).split())[:200]
         with self._lock:
             person = self._person(who)
             if not text or any(a["text"].casefold() == text.casefold() for a in person["asks"]):
                 return False
-            person["asks"] = [*person["asks"], {"text": text, "at": self.now()}][-MOST_ASKS:]
+            person["asks"] = [*person["asks"], {"text": text, "said": " ".join(str(said).split())[:200], "at": self.now()}][-MOST_ASKS:]
             self._save()
             return True
 
@@ -226,7 +244,7 @@ class Reception:
         self.read_at = self.now()
         if not rows:
             return "Nobody on WhatsApp is waiting for you."
-        told = [f"{p['name'] or 'Someone'}: {'; '.join(a['text'].rstrip('.') for a in p['asks'][-3:])}." for _, p in rows[:4]]
+        told = [f"{p['name'] or 'Someone'}: {'; '.join(map(_as_told, p['asks'][-3:]))}." for _, p in rows[:4]]
         more = f" And {len(rows) - 4} more." if len(rows) > 4 else ""
         who = rows[0][1]["name"].split()[0] if len(rows) > 1 and rows[0][1]["name"] else "them"
         return " ".join(told) + more + f" To answer, say \"tell {who}\" and your answer."

@@ -163,3 +163,69 @@ def test_what_she_knows_of_him_is_used_only_about_him(tmp_path, said, used):
         (folder / "about.md").write_text("Keeps bees.")
     k = next(k for k in (Knows(tmp_path / "knows"), Knows(tmp_path)) if k._file("about.md"))
     assert ("Keeps bees" in k.note(said)) is used
+
+
+@pytest.mark.parametrize(("said", "word"), [("what model are you", "Gemini"), ("elaria, are you chatgpt?", "Gemini"), ("who made you", "You did, Sam."), ("are you recording me", "Google"),
+                                            ("do you record everything i say", "Google"), ("are you a robot", "AI")])
+def test_what_she_is_comes_from_facts(said, word):
+    from assistant.intents import about_herself
+    assert word in about_herself(said, "Sam")
+
+
+@pytest.mark.parametrize("said", ["who made the iphone", "what model is my laptop", "are you listening to music", "are you real mad at me", "are you recording the screen", "what are you doing"])
+def test_other_questions_are_not_about_what_she_is(said):
+    from assistant.intents import about_herself
+    assert about_herself(said, "Sam") is None
+
+
+@pytest.mark.parametrize(("said", "looks"), [("what if i told you i already know go", False), ("when i said that i was joking", False), ("what did i say about my family", True), ("what do you know about my health", True)])
+def test_supposing_is_not_looking_back(tmp_path, said, looks):
+    from assistant.knows import Knows
+    assert Knows(tmp_path).looks_back(said) is looks
+
+
+def test_the_weather_goes_on(real, monkeypatch):
+    from assistant import weather
+    asked = []
+    monkeypatch.setattr(weather, "report", lambda what, when, where: asked.append((what, when, where)) or ("ok", True))
+    for said in ("is it going to rain tomorrow", "what about sunday", "and in mombasa", "what about the match"):
+        real.handle(said)
+    assert asked == [("rain", "tomorrow", ""), ("rain", "sunday", ""), ("rain", "sunday", "mombasa")]
+
+
+def test_add_and_read_back_is_one_request(real):
+    said = real.handle("add milk to my test list and tell me what's on it")
+    assert "Added milk" in said.text and "On your test list: milk" in said.text
+
+
+def test_the_first_headline_means_something():
+    from assistant import lookup
+    page = "".join(f"<item><title>{t} - BBC</title><source url='x'>BBC</source></item>" for t in ("Rain floods the city roads", "Shilling holds against dollar"))
+    lookup.news("", feed=lambda u: page)
+    assert lookup.headline_meant("tell me more about the first one").endswith("Rain floods the city roads")
+    assert lookup.headline_meant("what's the third one") is None and lookup.headline_meant("tell me more") is None
+
+
+@pytest.mark.parametrize(("said", "on"), [("who scored", True), ("and when was it", True), ("why", True), ("how old is he", True), ("how tall is mount kenya", False), ("who are you", False),
+                                          ("what's my name", False), ("tell me a joke", False), ("what time is it", False)])
+def test_a_question_that_leans_on_the_last_lookup(said, on):
+    from assistant import lookup
+    got = lookup.goes_on(said, "who won the final")
+    assert (got is not None) is on and (not on or got.endswith("(who won the final)"))
+
+
+def test_an_offer_to_look_it_up_is_dropped_after_an_answer():
+    assert without_filler("It's 5,199 meters. You can ask me to look up the height in feet if you need it.") == "It's 5,199 meters."
+    kept = "I can't check that now. You can ask me to look up the score."
+    assert without_filler(kept) == kept
+
+
+async def test_the_first_thing_asked_comes_from_the_history(config):
+    from assistant.daemon import Daemon
+    d = Daemon(config)
+    d.sessions.append("user", "is it raining")
+    d.sessions.append("user", "play music")
+    assert "is it raining" in d._first_asked("what was the first thing i asked you today")
+    assert "play music" in d._first_asked("What was the last thing I said?")
+    assert d._first_asked("what was the first thing") is None
+    d.store.close()

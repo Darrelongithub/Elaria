@@ -65,7 +65,7 @@ async def test_only_the_owner_alone_gets_the_knowing_her(config, tmp_path, monke
     for company in (False, True):
         monkeypatch.setattr(d.disclosure, "company", lambda c=company: c)
         try:
-            await d._ask({"text": "what do you make of all that then", "speak": False})
+            await d._ask({"text": "what should i make of all that then", "speak": False})
         except RuntimeError:
             pass
     d.store.close()

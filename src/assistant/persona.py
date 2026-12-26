@@ -320,11 +320,16 @@ _FILLER = re.compile(
     r"|(?:^|(?<=[.!?])\s+)take\s+all\s+the\s+time\s+you\s+need(?:,?\s+\w+)?[.!]", re.IGNORECASE)
 
 
+_SELF_AD = re.compile(r"(?<=[.!?])\s+(?:you\s+can|just|feel\s+free\s+to)\s+ask\s+me\s+to\s+(?:look|check)\b[^.!?]*[.!?]", re.IGNORECASE)
+
+
 def without_filler(reply: str) -> str:
     """Drop comfort nobody asked for from the end of an answer. Alone, it stays."""
     text = str(reply or "")
+    if not re.search(r"\b(?:can't|cannot|don't\s+have|not\s+sure)\b", text.replace("\u2019", "'"), re.IGNORECASE):
+        text = _SELF_AD.sub("", text)       # offered after an answer that needed no looking up
     kept = " ".join(_FILLER.sub(" ", text).split(" ")).strip()
-    return re.sub(r" {2,}", " ", kept) if kept and kept != text.strip() else reply
+    return re.sub(r" {2,}", " ", kept) if kept and kept != str(reply).strip() else reply
 
 
 #: Quiet for this long, and the next thing said starts a new subject.
