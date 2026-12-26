@@ -108,6 +108,22 @@ _HER_NAME = frozenset({"alaria", "ellaria", "hilaria", "hillaria", "ilaria", "il
 _HER_NEW_NAME = frozenset({"tima", "tiemma", "tiyema", "teema", "teemma", "tiama", "tema", "teama", "tama"})
 
 
+#: What the voice is handed for her name. "Tiema" comes out as "Tima" about half
+#: the time, even when told how to say it; this never did (2026-12-26).
+_SAID = "Tee-Emma"
+_SAID_BACK = re.compile(r"\b(?:tee|t|ti)\W{0,2}emm?ah?\b|\bt\W{0,2}m(?:\W{0,2}[ai])?\b\.?|\bt-?e-?m-?a\b|\btemma\b", re.IGNORECASE)
+
+
+def say_as(text: str) -> str:
+    """`text` spelled the way the voice must read it."""
+    return re.sub(r"\bTiema\b", _SAID, text, flags=re.IGNORECASE)
+
+
+def as_written(source: str, heard: str) -> str:
+    """`heard` with her name spelled properly, where `source` has it."""
+    return _SAID_BACK.sub("Tiema", heard) if heard and re.search(r"\btiema\b", source, re.IGNORECASE) else heard
+
+
 def _alike(a: str, b: str) -> bool:
     """Could these be the same sounds spelled two ways? ("Darrel" / "Darryl")
 
@@ -149,6 +165,7 @@ def same_swahili(source: str, heard: str) -> bool:
 
 def same_speech(source: str, heard: str) -> tuple[bool, str]:
     """Is `heard` a listener's account of someone reading `source` aloud?"""
+    heard = as_written(source, heard)
     want, got = spoken_words(source), spoken_words(heard)
     if not want or not got:
         return False, "nothing to compare"

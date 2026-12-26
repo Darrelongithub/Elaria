@@ -46,7 +46,7 @@ from typing import Protocol
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
-from .listener import LocalListener, is_swahili, listen_for, same_speech, same_swahili
+from .listener import LocalListener, is_swahili, listen_for, same_speech, same_swahili, say_as
 from .proc import child_kwargs
 
 # The ack strings are load-bearing for audibility, not style. This voice cannot
@@ -870,7 +870,7 @@ class SpeechService:
         """Cache path for `text` under the ACTIVE route's own audio identity."""
         route = route or self.voice_route()[0]
         if route == "gemini":
-            return self._cache_path(text, self.descriptor(), "gemini-native-audio",
+            return self._cache_path(say_as(text), self.descriptor(), "gemini-native-audio",
                                     identity=self.cloud_cache_identity())
         backend = self._make_backend()
         return self._cache_path(text, self.descriptor(), backend.name)

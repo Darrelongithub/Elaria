@@ -72,3 +72,13 @@ def test_nothing_in_the_console_says_it_in_small_letters_either():
     page = (ROOT / "console/src/shell.html").read_text()
     assert not re.search(r"elaria", re.sub(r"<!--.*?-->", "", page, flags=re.S), re.I)
     assert (ROOT / "console/bridge.py").read_text().count("(?:tiema|elaria)") == 2
+
+
+def test_the_voice_is_handed_a_spelling_it_says_right_and_the_screen_never_sees_it():
+    from assistant.listener import as_written, same_speech, say_as
+    assert say_as("I'm Tiema, and Tiema's here.") == "I'm Tee-Emma, and Tee-Emma's here."
+    assert say_as("Your team's emails") == "Your team's emails"
+    for heard in ("I'm Tee-Emma, your assistant.", "I'm T. Emma, your assistant.", "I'm T.M.A. your assistant.", "I'm Temma, your assistant.", "I'm TMI, your assistant.", "I'm T.M., your assistant."):
+        assert same_speech("I'm Tiema, your assistant.", heard)[0], heard
+    assert as_written("Call Emma", "Call T. Emma") == "Call T. Emma"
+    assert not same_speech("I'm Tiema, your assistant.", "I'm Emma, your lawyer friend.")[0]

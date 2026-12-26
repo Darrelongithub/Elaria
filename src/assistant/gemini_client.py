@@ -35,6 +35,7 @@ from .config import voice_model as configured_voice_model
 from .cost import estimate_tokens, iso_now, shadow_cost_usd
 from .fixtures import FixtureStore, fixture_key
 from .journal_log import error_text, log_event
+from .listener import as_written, say_as
 from .model_registry import assert_model_permitted, verified_free_tier_rpm
 from .voice_catalogue import (
     live_catalogue,
@@ -1216,7 +1217,9 @@ class GeminiClient:
             for try_no in range(4):
                 try:
                     response = self._transport.generate_audio(
-                        model, text, request["voice_name"], **audio_kwargs)
+                        model, say_as(text), request["voice_name"], **audio_kwargs)
+                    if isinstance(response, dict) and response.get("transcription"):
+                        response["transcription"] = as_written(text, response["transcription"])
                     break
                 except Exception as exc:  # same backoff posture as text calls
                     if try_no == 3 or not _is_retryable(exc):

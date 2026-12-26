@@ -42,11 +42,11 @@ SPELLED = {"en": ("Tee-emma", "Tee-ehma", "Tee-emmah"), "sw": ("Tiema", "Tiema")
 AFTER = ("", "", "", "what time is it", "open youtube", "remind me later", "turn it down", "saa ngapi", "how are you", "stop")
 BEFORE = ("", "", "", "", "hey", "okay", "hi")
 NEAR = {
-    "en": ("Emma", "team", "see Emma", "the Emma", "T M A", "Tina", "cinema", "dilemma", "enigma", "Fatima", "tea and a", "team of", "teacher",
+    "en": ("Teema", "Tema", "Teema", "Tema", "hey Teema", "Teemah", "Emma", "team", "see Emma", "the Emma", "T M A", "Tina", "cinema", "dilemma", "enigma", "Fatima", "tea and a", "team of", "teacher",
            "to him a", "he met a", "theme", "Tim", "Tia", "schema", "stamina", "tell Emma", "tee them up", "seem a", "demo", "Gemma", "Selma",
            "my team are here", "see them all", "the emails", "tomorrow", "item a", "T-Mobile", "it seems a bit off", "Emma said the team was late",
            "I think he may", "tea, maybe", "maybe", "Elena", "Tiana", "Tiara", "three men", "be a man", "enema", "system", "time out"),
-    "sw": ("sema", "njema", "mapema", "neema", "hema", "vyema", "mama", "tena", "tia", "timu", "tema", "kiama", "nyama", "tamu", "habari njema",
+    "sw": ("tima", "tema", "hei tima", "sema", "njema", "mapema", "neema", "hema", "vyema", "mama", "tena", "tia", "timu", "tema", "kiama", "nyama", "tamu", "habari njema",
            "sema tena", "asubuhi njema", "usiku mwema", "mwema", "anasema", "tunasema", "nilisema", "kusema", "alisema hivyo", "tima", "dilema",
            "mapema sana", "kitu chema", "chema", "ni mapema", "wewe sema", "ametema", "simama", "lazima", "tazama", "ndio mama", "hatima"),
 }
