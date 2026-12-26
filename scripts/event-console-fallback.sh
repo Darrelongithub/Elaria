@@ -37,12 +37,12 @@ print(value.get("document", ""))
         md_path="${fields[1]:-}"
         if [[ -n "$md_path" ]]; then
             txt_path="${md_path%.md}.txt"
-            message="The console is unavailable. Elaria is still listening; open the live text file."
+            message="The console is unavailable. Tiema is still listening; open the live text file."
         fi
     fi
 fi
 if [[ -z "$message" ]]; then
-    message="The console is unavailable. Elaria is still answering from the daemon."
+    message="The console is unavailable. Tiema is still answering from the daemon."
 fi
 
 printf '%s\n' "$now" > "$stamp"
@@ -56,9 +56,9 @@ printf '%s\n' "$now" > "$stamp"
 # path is journal material (stderr above), never notification content.
 if command -v notify-send >/dev/null 2>&1; then
     if [[ -n "$txt_path" ]]; then
-        notify-send "Elaria · event notebook" "$message" || true
+        notify-send "Tiema · event notebook" "$message" || true
     else
-        notify-send "Elaria · console" "$message" || true
+        notify-send "Tiema · console" "$message" || true
     fi
 fi
 if command -v xdg-open >/dev/null 2>&1 && [[ -n "$txt_path" && -f "$txt_path" ]]; then

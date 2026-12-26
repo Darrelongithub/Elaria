@@ -285,7 +285,7 @@ def test_event_status_reads_as_a_sentence(tmp_path):
     state = panel_state(event_snap=event)
     assert run_phrasing(state, "panel.eventProgress()", tmp_path) == "3 parts written, 1 catching up."
     assert run_phrasing(state, "panel.eventHeadline()", tmp_path) == (
-        "Elaria is listening — Amina, 12:04 into this part.")
+        "Tiema is listening — Amina, 12:04 into this part.")
 
 
 def test_a_fresh_notebook_admits_that_nothing_has_landed(tmp_path):
@@ -311,7 +311,7 @@ def test_the_console_never_claims_she_is_listening_when_she_is_gone(tmp_path):
                             "panel.eventHeadline()", tmp_path)
     assert "the mic went quiet" in headline
     assert "nothing new is being written" in headline
-    assert "Elaria is listening" not in headline
+    assert "Tiema is listening" not in headline
     # With no event at all, the card admits it is shut rather than mourning.
     assert run_phrasing(panel_state(snap=snap), "panel.eventHeadline()", tmp_path) == (
         "the notebook is shut — nothing is being written.")
@@ -356,8 +356,8 @@ def test_transcript_speakers_are_people(tmp_path):
     for message, expected in (
             ({"role": "user", "channel": "voice"}, "Darrel said"),
             ({"role": "user", "channel": "console"}, "Darrel wrote"),
-            ({"role": "assistant", "channel": "voice"}, "Elaria answered"),
-            ({"role": "assistant", "channel": "console"}, "Elaria answered")):
+            ({"role": "assistant", "channel": "voice"}, "Tiema answered"),
+            ({"role": "assistant", "channel": "console"}, "Tiema answered")):
         assert run_phrasing(state, f"panel.speakerOf({json.dumps(message)})", tmp_path) == expected
     assert run_phrasing(state, 'panel.clockOf("2026-10-25T09:12:33+03:00")', tmp_path) == "09:12"
     assert run_phrasing(state, 'panel.clockOf("")', tmp_path) == ""
@@ -564,7 +564,7 @@ def test_the_qml_is_structurally_sane():
 
 def test_the_readme_describes_the_page_she_actually_sees():
     readme = (REPO / "ui" / "README.md").read_text()
-    assert "Elaria · home" in readme
+    assert "Tiema · home" in readme
     assert "nothing holding right now" in readme
     assert "Win+Shift+F2" in readme or "bind" in readme.lower()
 

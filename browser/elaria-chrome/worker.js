@@ -1,5 +1,5 @@
-// Elaria's hands in Chrome. One tab that she opened, and nothing else.
-// What she may press is decided in Elaria (src/assistant/browser.py), not here.
+// Tiema's hands in Chrome. One tab that she opened, and nothing else.
+// What she may press is decided in Tiema (src/assistant/browser.py), not here.
 const HOST = 'com.elaria.chrome';
 const MAY = new Set(['Page.enable', 'Page.navigate', 'Page.getFrameTree', 'Page.createIsolatedWorld',
   'Page.addScriptToEvaluateOnNewDocument', 'Page.handleJavaScriptDialog', 'Runtime.evaluate', 'Fetch.enable',
@@ -7,7 +7,7 @@ const MAY = new Set(['Page.enable', 'Page.navigate', 'Page.getFrameTree', 'Page.
 const TELL = new Set(['Fetch.requestPaused', 'Page.javascriptDialogOpening']);
 let port = null, tab = null;
 
-const say = (m) => { try { port && port.postMessage(m); } catch { /* Elaria went away */ } };
+const say = (m) => { try { port && port.postMessage(m); } catch { /* Tiema went away */ } };
 
 async function letGo(close) {
   const mine = tab;
@@ -49,7 +49,7 @@ chrome.debugger.onDetach.addListener((from, reason) => {
   tab = null;
   say({gone: reason === 'canceled_by_user' ? 'user' : 'closed'});
 });
-// Elaria may start after Chrome does, or restart.
+// Tiema may start after Chrome does, or restart.
 chrome.alarms.create('connect', {periodInMinutes: 0.5});
 chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);

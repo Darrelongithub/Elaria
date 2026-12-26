@@ -575,7 +575,7 @@ def test_waybar_stream_survives_malformed_event_line(
         first = next(stream)
         assert first["text"].startswith("○") or first["text"].startswith("●")
         second = next(stream)
-        assert "Elaria" in second["text"]
+        assert "Tiema" in second["text"]
     finally:
         stream.close()
         path.unlink(missing_ok=True)

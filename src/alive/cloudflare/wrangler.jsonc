@@ -1,5 +1,5 @@
 {
-  // Elaria alive layer — always-on Cloudflare Worker (Python Workers).
+  // Tiema alive layer — always-on Cloudflare Worker (Python Workers).
   // Owner deploy runbook: README.md in this directory. Nothing in this file
   // creates an account, a database or a bucket; the placeholder database_id
   // below must be replaced with the id of the D1 database the OWNER creates

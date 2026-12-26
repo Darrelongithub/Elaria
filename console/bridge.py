@@ -662,7 +662,7 @@ class Bridge:
     def page(self):
         return ('''<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Elaria — local text wire</title><style>
+<title>Tiema — local text wire</title><style>
 html,body{margin:0;height:100%;background:#110d1c;color:#dbd2ed;font:12px monospace}
 body{overflow:hidden}
 iframe{display:block;border:0;width:100%;height:100%}
@@ -671,7 +671,7 @@ iframe[hidden]{display:none}
 background:#110d1c;color:#e3bd80;z-index:1}
 </style><script src="/bridge-client.js" defer></script></head><body>
 <p id="wire-error" role="alert" hidden></p>
-<iframe id="console" title="Elaria console"></iframe></body></html>''').encode()
+<iframe id="console" title="Tiema console"></iframe></body></html>''').encode()
 
     def process_request(self, connection, request):
         try:

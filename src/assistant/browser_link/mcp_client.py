@@ -5,7 +5,7 @@ Speaks newline-delimited JSON-RPC 2.0 to a Browser MCP server process
 ``@browsermcp/mcp``; see ``browser_mcp_host.py`` for the pinned
 candidate and provenance). This is a deliberately small client: the
 ``initialize`` handshake, ``tools/list``, and ``tools/call`` for the
-single ``browser`` tool. It assumes nothing about Elaria beyond the
+single ``browser`` tool. It assumes nothing about Tiema beyond the
 client identity it presents at handshake — Browser MCP derives the
 per-app tab group from that name, so it is stable (``elaria``).
 
@@ -116,7 +116,7 @@ class McpClient:
         transport: LineTransport,
         *,
         client_name: str = "elaria",
-        client_title: str = "Elaria",
+        client_title: str = "Tiema",
         client_version: str = "0.1.0",
         protocol_version: str = "2025-03-26",
         request_timeout: float = 60.0,

@@ -22,7 +22,7 @@ def test_paths_are_xdg_never_hardcoded(config):
 def test_language_seam_english_first(config):
     # English first; Kiswahili Phase 7 is a config flip, not a refactor (§0).
     assert config.section("asr")["languages"] == ["en"]
-    assert config.section("persona")["name"] == "Elaria"
+    assert config.section("persona")["name"] == "Tiema"
 
 
 def test_ledger_written_on_every_call(tmp_path):
@@ -51,5 +51,5 @@ def test_user_config_overrides_defaults(tmp_path, monkeypatch):
     monkeypatch.setenv("ASSIST_CONFIG", str(cfg))
     loaded = load_config()
     assert loaded.section("persona")["candour"] == 0.3
-    assert loaded.section("persona")["name"] == "Elaria"  # deep-merge keeps rest
+    assert loaded.section("persona")["name"] == "Tiema"  # deep-merge keeps rest
     assert loaded.section("asr")["languages"] == ["en", "sw"]  # Phase 7 flip works

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Elaria Mail",
+  "name": "Tiema Mail",
   "version": "1.0",
-  "description": "Lets Elaria, on this laptop, read Gmail. It cannot send, delete or change anything.",
+  "description": "Lets Tiema, on this laptop, read Gmail. It cannot send, delete or change anything.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmVwOjmeb2Bh6mNWvmO0p+pdkj7iSIqIE0uKb4+Tq5j7nzBazUPetnG4bswsXFVTHhZPLdZNCoSOSgH8MO4cDPXUY1PzsV0B61+j5mXhQp2tR60qsOFhC2WjMNwk/yMyYwI/UR6w6QaJC3caBQK9IXaMJtE+EdswfWN1Ffbm4mfysvzDpIId4qCJ55EQ+xMWa5WMwHbB7pwR7PLuKSttu9YkaWuXczheETR1yMH8sl+IoAEym52jnkCg6NnLGgcKIfN5nQTnxjsNxBlPn5hc1MsVMvS7afRNmav6gFNWEX3ioUcFbwbHX2zvK2j43ZfH0SgTwaMelFEhUMFCvnCRfqwIDAQAB",
   "permissions": ["nativeMessaging", "alarms"],

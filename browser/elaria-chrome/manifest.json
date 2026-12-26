@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Elaria",
+  "name": "Tiema",
   "version": "1.0",
-  "description": "Lets Elaria, on this laptop, work in tabs she opens herself.",
+  "description": "Lets Tiema, on this laptop, work in tabs she opens herself.",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6H9AqfeKHWLL1lDbKTh+YlnqXWpO0X85djvRsmTfXZKjvd052DxEf1b4hQOqWbPLl4PpXLz9dOheGYrCyvw9rk1I0edMabvIZDATTGJeclYChpULfRFwTC9wAjCIiKg3z+gS4KOiEoAXIJjZP6+Z15IbBzEqvCVQzv6G0HnqBqyf16/iRKbGrc/HZT/dyQJjRGi/3QYzEGS2goudg7zGOZoYdRTKriAk1/tfN3P0zs4kYoK832p9IyRsm4IPjwrZvsKwDRoyxWkkVFUkMiaK74UyFvwFaa+NDmODqeICVnTODSSj+XjmgEt/9e/TZM6hY+Ccfk6pbMHFiluB9M3xuQIDAQAB",
   "permissions": [

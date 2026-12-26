@@ -34,7 +34,7 @@ LAST = ({**WORKERS[0], "effort": "high"},)
 
 _KINDS = frozenset("spreadsheet page website report chart quiz email presentation slides timetable table essay script game app "
                    "animation research tests expenses plan summary".split())
-_DULL = frozenset("make give want need please could would about with from that this them some into have elaria work help".split())
+_DULL = frozenset("make give want need please could would about with from that this them some into have tiema elaria work help".split())
 _TEXT = frozenset(".html .css .js .json .md .txt .csv .svg .py .sh .ts .sql".split())
 
 _PLAN = """You advise a smaller model that will do this job on a laptop with tools: {tools}. It has not started.

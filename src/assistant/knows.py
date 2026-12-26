@@ -54,7 +54,7 @@ _LOOK_BACK = re.compile(
 _JUST_NOW = re.compile(r"\b(?:just|today|yesterday|tonight|this (?:morning|evening|afternoon)|(?:a )?(?:minute|second|moment|hour)s? ago|"
                        r"asked you|ask you|remind\w*|on whatsapp)\b", re.I)
 #: "What if I told you", "when I said that I was joking": nothing is being asked about.
-_SUPPOSING = re.compile(r"\W*(?:(?:and|but|so|ok|okay|well|elaria)\W+)*(?:what\s+if|even\s+if|if|suppose|imagine|like|when\s+i|how\s+i|because)\b", re.I)
+_SUPPOSING = re.compile(r"\W*(?:(?:and|but|so|ok|okay|well|(?:tiema|elaria))\W+)*(?:what\s+if|even\s+if|if|suppose|imagine|like|when\s+i|how\s+i|because)\b", re.I)
 #: A subject, and the words people really use for it.
 _SUBJECTS = {
     "health": "health doctor hospital clinic sick symptoms medication pills blood diagnosed therapy anxiety depressed sleep headache pain",
@@ -70,7 +70,7 @@ _COMMON = frozenset(
     "the and for that this with you your have has had was were are what when where which who how why can could would should will "
     "about from into just like make made does did done not but all any some want need get got tell know think say said talk remember "
     "me my mine our ours them they their there here then than been being out over also really very much more most one two new now "
-    "good best help please elaria give show find open right thing things something anything everything time today tomorrow".split())
+    "good best help please tiema elaria give show find open right thing things something anything everything time today tomorrow".split())
 
 
 def _words(text: str) -> list[str]:

@@ -52,7 +52,7 @@ from .fixtures import FixtureStore
 
 #: Told to the transcriber so her commands are not heard as other words.
 COMMAND_WORDS = (
-    "Elaria", "circle", "circle the word", "highlight", "on my screen", "volume", "brightness",
+    "Tiema", "circle", "circle the word", "highlight", "on my screen", "volume", "brightness",
     "mute", "screenshot", "remind me", "set a timer", "set an alarm", "WhatsApp", "YouTube",
     "Spotify", "Chrome", "scroll down", "try again",
     # With these, short commands came through 5 of 7 times against 3, "half past
@@ -701,7 +701,7 @@ class GenaiLiveTransport:
 
         config = types.LiveConnectConfig(
             # ONE-VOICE RULE: Gemini Live is ears + text only. Native audio
-            # output is never Elaria's voice; local TTS speaks returned text.
+            # output is never Tiema's voice; local TTS speaks returned text.
             response_modalities=[types.Modality.TEXT],
             input_audio_transcription=types.AudioTranscriptionConfig(
                 language_codes=[],   # documented auto-detect form

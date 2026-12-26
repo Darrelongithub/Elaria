@@ -235,7 +235,7 @@ def test_stranger_greeting_and_no_instruction_envelope(tmp_path):
     assert status == 200
     envelope = load_spool(config)
     assert envelope["kind"] == "stranger_turn"
-    assert any("Elaria, his assistant" in m["text"] for m in transport.sent)
+    assert any("Tiema, his assistant" in m["text"] for m in transport.sent)
 
 
 def test_stranger_never_list_refusal_then_mute(tmp_path):

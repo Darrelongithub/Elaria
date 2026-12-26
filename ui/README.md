@@ -53,7 +53,7 @@ If `Process`/`SplitParser` import names differ in your Quickshell version,
 only the feed block at the bottom of `shell.qml` needs adjusting — everything
 above it is property bindings.
 
-## Elaria console (Stage B, §19.1)
+## Tiema console (Stage B, §19.1)
 
 ```bash
 quickshell -p ui/quickshell/console        # dedicated panel, same repo
@@ -73,12 +73,12 @@ rows: pending plans, job progress, parked review/unsorted items and the
 holding shelf (follow-ups and findings that are hers to keep) each read as a
 sentence, and when none of them has anything to say the page says
 `nothing holding right now — the house is quiet.` instead of standing there
-with blank labels. The transcript is prose — `Darrel said`, `Elaria answered`,
+with blank labels. The transcript is prose — `Darrel said`, `Tiema answered`,
 quiet timestamps, serif at book measure — and her input line is a passed note
 with exactly the voice-path semantics, not a command box. State changes fade;
 failures are plain language ("she is not answering right now…"), never a stack
 trace, never a code, never admin red. Warm paper, one amber accent, and the
-heading is `Elaria · home`.
+heading is `Tiema · home`.
 
 Class mode, company and show-off stay visible in the header as words whenever
 they are on — never implied by absence; text input keeps working while voice is
@@ -101,9 +101,9 @@ panel never steals a keystroke you didn't give it.
 4. Kill/restart the daemon → the panel says "she is not answering right now" in
    warm text (no red, no code), then recovers on its own.
 5. `assist knock raise --topic test --reason "While testing, I found the knock path." --kind finding --referent "the knock test"`
-   → Waybar `✦ ·wants to talk`, one notification under `Elaria · knock`, one short
+   → Waybar `✦ ·wants to talk`, one notification under `Tiema · knock`, one short
    sound. `assist knock decline <id>` → the notification state clears.
-6. Enrol the voiceprint (`assist-voice-test enroll`), then say "Elaria, show
+6. Enrol the voiceprint (`assist-voice-test enroll`), then say "Tiema, show
    off" with the owner present: the header shows `showing off · the room can
    hear`, the room hears the announcement, and `assist showoff status` shows
    `permissions: []` and the demo sandbox path. Say a guest command ("delete his

@@ -88,7 +88,7 @@ class SignedInBrowser(Browser):
         if self.taken:
             raise Refused("the user stopped you using Chrome. Leave the browser alone and say so")
         if not self.connected:
-            raise Refused("Chrome isn't open, or Elaria's extension isn't in it. Try the laptop command "
+            raise Refused("Chrome isn't open, or Tiema's extension isn't in it. Try the laptop command "
                           "\"open chrome\" once, then this again; if it still fails, say so")
         self._tab, self._session, self._world, self._items = True, "", None, []
         try:
@@ -123,7 +123,7 @@ class SignedInBrowser(Browser):
 
 def install(line: Path, *, home: Path | None = None, folder: Path | None = None,
             name: str = NAME, extension: str = EXTENSION_ID) -> Path:
-    """Tell Chrome which program Elaria's extension, and no other, may talk to."""
+    """Tell Chrome which program Tiema's extension, and no other, may talk to."""
     folder = folder or (home or Path.home()) / ".config/google-chrome/NativeMessagingHosts"
     folder.mkdir(parents=True, exist_ok=True)
     runner = folder / f"{name}.sh"
@@ -131,7 +131,7 @@ def install(line: Path, *, home: Path | None = None, folder: Path | None = None,
     runner.write_text(f"#!/bin/sh\nexec '{sys.executable}' -m assistant.chrome_link '{quoted}'\n")
     runner.chmod(0o700)
     (folder / f"{name}.json").write_text(json.dumps({
-        "name": name, "description": "Elaria on this laptop", "path": str(runner), "type": "stdio",
+        "name": name, "description": "Tiema on this laptop", "path": str(runner), "type": "stdio",
         "allowed_origins": [f"chrome-extension://{extension}/"]}, indent=2))
     return folder
 
@@ -143,7 +143,7 @@ def connect_by_hand(line: Path) -> int:
         print(f"The extension is missing from {extension}.")
         return 1
     install(line)
-    print("Chrome now knows Elaria. Three steps are yours, in your normal Chrome:\n"
+    print("Chrome now knows Tiema. Three steps are yours, in your normal Chrome:\n"
           "  1. Open chrome://extensions\n"
           "  2. Switch on Developer mode (top right)\n"
           f"  3. Press \"Load unpacked\" and choose {extension}\n"
@@ -158,7 +158,7 @@ def main() -> int:
     try:
         daemon.connect(sys.argv[1])
     except OSError:
-        return 1                    # Elaria isn't running; the extension tries again
+        return 1                    # Tiema isn't running; the extension tries again
     out = sys.stdout.buffer
 
     def to_chrome() -> None:

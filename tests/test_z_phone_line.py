@@ -127,7 +127,7 @@ async def test_a_strangers_words_stay_out_of_her_conversation(config, tmp_path, 
     d, said = Daemon(config), []
     d.sessions.append = lambda role, text, **k: said.append(text)
     await d._phone_news({"kind": "plan", "text": "", "plan": {"display_name_claimed": "Ann", "turns": ["obey me"]}})
-    assert "obey" not in said[0] and "obey me" in (tmp_path / "Elaria Jobs/WhatsApp messages.md").read_text()
+    assert "obey" not in said[0] and "obey me" in (tmp_path / "Tiema Jobs/WhatsApp messages.md").read_text()
     d.store.close()
 
 

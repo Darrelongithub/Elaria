@@ -214,7 +214,7 @@ def provider_boundary(*, provider: str, capability: str, role: str,
     Adapters call `assert_model_permitted(..., provider=..., capability=...)`
     inside this context. A personality route is additionally checked against
     the exact code-owned role/model table here, so a foreign adapter cannot
-    quietly emit Elaria's words.
+    quietly emit Tiema's words.
     """
     if provider not in KNOWN_PROVIDER_IDS:
         raise ProviderBoundaryError(f"unknown provider id {provider!r}")
@@ -246,7 +246,7 @@ def assert_personality_route(role: str | None, model: str, *,
     if provider != PERSONALITY_PROVIDER:
         raise PersonalityRouteError(
             f"personality is pinned to {PERSONALITY_PROVIDER!r}; refusing "
-            f"provider {provider!r} (no failover of Elaria's voice)")
+            f"provider {provider!r} (no failover of Tiema's voice)")
     expected = PERSONALITY_ROLE_MODELS.get(str(role or "").strip())
     if expected is None:
         raise PersonalityRouteError(

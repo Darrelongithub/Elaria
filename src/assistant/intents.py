@@ -610,7 +610,7 @@ _SPOKEN = (
 )
 
 
-_SELF = tuple((re.compile(rf"\W*(?:(?:hey|ok|okay|so|and|but|elaria|wait|yo)\W+)*(?:{asked})\W*$", re.IGNORECASE), answer) for asked, answer in (
+_SELF = tuple((re.compile(rf"\W*(?:(?:hey|ok|okay|so|and|but|(?:tiema|elaria)|wait|yo)\W+)*(?:{asked})\W*$", re.IGNORECASE), answer) for asked, answer in (
     (r"(?:what|which)\s+(?:ai\s+|language\s+)?(?:model|llm|ai)\s+(?:are\s+you(?:\s+(?:using|running(?:\s+on)?))?|do\s+you\s+(?:use|run\s+on)|is\s+this)|what\s+(?:are\s+you\s+(?:running|built)\s+on|do\s+you\s+run\s+on)|"
      r"are\s+you\s+(?:chat\s?gpt|gemini|claude|siri|alexa|gpt|an?\s+ai|a\s+(?:bot|robot|human|person)|real|human)",
      "I'm an AI. Google's Gemini does my talking, and Groq's free models do most of the longer work. My ears for my name, my memory and the commands are code on this laptop."),

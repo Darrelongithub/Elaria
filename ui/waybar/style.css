@@ -1,4 +1,4 @@
-/* Elaria Waybar states — classes come from assistant/waybar.py format_waybar.
+/* Tiema Waybar states — classes come from assistant/waybar.py format_waybar.
    Append to ~/.config/waybar/style.css (or @import this file). */
 
 #custom-elaria {
@@ -63,7 +63,7 @@
   font-style: italic;
 }
 
-/* Stage C: THE KNOCK — the only state that means "Elaria wants to talk".
+/* Stage C: THE KNOCK — the only state that means "Tiema wants to talk".
    Deliberately unlike errors/completions: a unique glyph (set in
    assistant/waybar.py) and this animation. In class mode the sound is off and
    this visual pulse is the whole signal. */

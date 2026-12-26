@@ -1,4 +1,4 @@
-// Elaria Arena Link — MV3 service worker bridge (local prototype).
+// Tiema Arena Link — MV3 service worker bridge (local prototype).
 //
 // Responsibilities (policy/ledger/readback live in the Python transport;
 // this worker is the privileged browser bridge):

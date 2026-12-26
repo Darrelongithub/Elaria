@@ -105,13 +105,16 @@ _HER_NAME = frozenset({"alaria", "ellaria", "hilaria", "hillaria", "ilaria", "il
                        "elariah", "elarya", "eliria", "aleria", "eleria", "olaria"})
 
 
+_HER_NEW_NAME = frozenset({"tima", "tiemma", "tiyema", "teema", "teemma", "tiama", "tema", "teama", "tama"})
+
+
 def _alike(a: str, b: str) -> bool:
     """Could these be the same sounds spelled two ways? ("Darrel" / "Darryl")
 
     Spelling likeness alone is not enough: "Thursday" and "Tuesday", or "moved"
     and "removed", look alike and mean different things.
     """
-    if a == b or (a == "elaria" and b in _HER_NAME):
+    if a == b or (a == "elaria" and b in _HER_NAME) or (a == "tiema" and b in _HER_NEW_NAME):
         return True
     if a in _CRITICAL or b in _CRITICAL or min(len(a), len(b)) < 4:
         return False

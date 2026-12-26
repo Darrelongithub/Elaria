@@ -142,7 +142,7 @@ def test_learning_her_name_keeps_only_takes_with_a_voice_and_keeps_them_private(
     takes = iter([TALK * 70, b"\0" * 960 * 70])
     assert _hotword_learn(config, record=lambda config, s: next(takes),
                           ask=lambda text: "", takes=2) in (0, 1)
-    folder = config.data_dir / "persona" / "name-takes"
+    folder = config.data_dir / "persona" / "tiema-takes"
     assert folder.stat().st_mode & 0o777 == 0o700
     assert len(list(folder.glob("*.wav"))) <= 1
     assert all(f.stat().st_mode & 0o777 == 0o600 for f in folder.glob("*.wav"))

@@ -117,7 +117,7 @@ class BridgeApp:
                       for s in self.plan.steps] if visible and self.plan else []),
             "planHash": self.plan.digest if visible and self.plan else None,
             "ask": ask, "askAgeSeconds": age,
-            "notification": "elaria needs a yes" if pending and self.posture == "normal" else None,
+            "notification": "tiema needs a yes" if pending and self.posture == "normal" else None,
             "metrics": {"operationRows": len(operations), "runnerInvocations": len(self.runner.calls),
                         "telemetryWritten": self.sink.written, "telemetryDropped": self.sink.dropped,
                         "liveModelCalls": 0, "taskProcessSpawns": 0, "desktopNotifications": 0},

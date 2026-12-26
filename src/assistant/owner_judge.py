@@ -170,7 +170,7 @@ REASONS = {
     "judge_multipart": "a long message needs several calls; this session has not accepted that",
     "judge_deferred": "the message was only partly judged; the parts judged are remembered",
     "judge_too_large": "the message needs more parts than one judgment may use",
-    "judge_halted": "Elaria is halted",
+    "judge_halted": "Tiema is halted",
     "judge_no_route": "the provider or model is not enabled and verified in [quota.providers]",
     "judge_no_adapter": "no code is registered for this provider",
     "judge_no_key": "the provider's key is missing",
@@ -677,7 +677,7 @@ class SessionJudge:
             raise PermissionError(
                 "this session did not authorize new routes; arm it with allow_new_routes=True")
         if is_halted(self._judge._runtime):
-            raise PermissionError("Elaria is halted; no new route can be authorized")
+            raise PermissionError("Tiema is halted; no new route can be authorized")
         return self._add_many(_check_routes(routes))
 
     def _add_many(self, routes: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:

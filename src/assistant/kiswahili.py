@@ -18,7 +18,7 @@ _AT = re.compile(rf"\b(?:(?P<day>{_DAY})\s+)?(?:(?P<part0>{_PART})\s+)?saa\s+(?P
                  rf"(?:\s+(?:ya\s+|za\s+)?(?P<part>{_PART}))?(?:\s+(?:ya\s+)?(?P<day2>{_DAY}))?\b", _I)
 _IN = re.compile(rf"\b(?:baada\s+ya\s+|ndani\s+ya\s+)(?P<unit>dakika|masaa|saa)\s+(?P<n>{_N})\b", _I)
 _REMIND = re.compile(r"^(?:ni|u?ni)?kumbushe\s+(.+)$", _I)
-_START = re.compile(r"^(?:(?:tafadhali|elaria|hebu|sasa|naomba)[\s,]+)+|[\s,]+tafadhali$", _I)
+_START = re.compile(r"^(?:(?:tafadhali|tiema|elaria|hebu|sasa|naomba)[\s,]+)+|[\s,]+tafadhali$", _I)
 
 _SAME = [(re.compile(rf"^(?:{said})$", _I), do) for said, do in (
     (r"(?:sasa\s+)?(?:ni\s+)?saa\s+ngapi(?:\s+(?:sasa|saa\s+hii))?", "what time is it"),

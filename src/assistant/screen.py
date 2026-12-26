@@ -5,8 +5,8 @@ control called Save. Nothing is guessed from a picture and the mouse never
 moves. Rules this module keeps:
 
 - **One window at a time**, by its compositor address: the one named, else the
-  last one used that isn't Elaria or a terminal.
-- **Never** a terminal, a password manager, Elaria herself, a password field or
+  last one used that isn't Tiema or a terminal.
+- **Never** a terminal, a password manager, Tiema herself, a password field or
   a locked screen.
 - **Anything that sends, deletes, pays or signs out waits for a yes**, and the
   yes only counts for that one step.
@@ -28,7 +28,7 @@ _I = re.IGNORECASE
 HELPER = Path(__file__).with_name("_screen_linux.py")
 #: Never read, typed into or pressed.
 NEVER = re.compile(r"kitty|foot|alacritty|konsole|terminal|ghostty|wezterm|xterm|ptyxis|"
-                   r"elaria|keepass|bitwarden|1password|kwallet|seahorse|polkit|pinentry|hyprlock", _I)
+                   r"tiema|elaria|keepass|bitwarden|1password|kwallet|seahorse|polkit|pinentry|hyprlock", _I)
 RISKY = re.compile(
     r"\b(?:send|sent|reply|forward|post|publish|tweet|share|submit|delete|remove|erase|trash|bin|"
     r"wipe|format|empty|reset|discard|don'?t\s+save|overwrite|replace|pay|buy|purchase|order|"
@@ -78,9 +78,9 @@ _WINDOWS = _p(r"(?:what|which)\s+(?:windows|apps)\s+(?:are|do\s+i\s+have)\s+(?:o
               r"what(?:'s|\s+is)\s+open(?:\s+(?:right\s+)?now)?")
 _FRONT = _p(r"what(?:'s|\s+is|\s+do\s+you\s+see|\s+can\s+you\s+see)\s+(?:currently\s+|happening\s+)?on\s+(?:my|the|this)\s+(?:screen|laptop|display)(?:\s+(?:right\s+)?now)?|what\s+am\s+i\s+(?:looking\s+at|doing\s+on\s+(?:my|the)\s+(?:laptop|screen))(?:\s+(?:right\s+)?now)?")
 YES = _p(r"(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|send\s+it|confirm(?:ed)?|please\s+do|ndio|sawa)"
-         r"(?:[\s,]+(?:please|elaria|do\s+it|send\s+it|go\s+ahead))*\s*[.!]*")
+         r"(?:[\s,]+(?:please|(?:tiema|elaria)|do\s+it|send\s+it|go\s+ahead))*\s*[.!]*")
 NO = _p(r"(?:no|nope|nah|don'?t(?:\s+(?:do\s+it|send(?:\s+it)?))?|cancel(?:\s+(?:it|that))?|stop|never\s?mind|hapana)"
-        r"(?:[\s,]+(?:thanks|thank\s+you|please|elaria))*\s*[.!]*")
+        r"(?:[\s,]+(?:thanks|thank\s+you|please|(?:tiema|elaria)))*\s*[.!]*")
 
 
 #: "In the calculator, work out 12 times 9": a job for one window.
@@ -217,7 +217,7 @@ class Screen:
     @staticmethod
     def _never(window: dict) -> bool:
         return bool(NEVER.search(f"{window.get('class', '')} {window.get('initialClass', '')}")
-                    or re.match(r"elaria\b", str(window.get("title", "")), _I))
+                    or re.match(r"(?:tiema|elaria)\b", str(window.get("title", "")), _I))
 
     def _unlocked(self) -> None:
         if self.run(["pgrep", "-x", "hyprlock"], None, 3.0)[0] == 0:

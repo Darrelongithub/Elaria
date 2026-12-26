@@ -7,7 +7,7 @@
 [project]
 name = "elaria-alive-worker"
 version = "0.1.0"
-description = "Elaria alive layer on Cloudflare Workers (Python) — owner-deployed"
+description = "Tiema alive layer on Cloudflare Workers (Python) — owner-deployed"
 requires-python = ">=3.12"
 dependencies = []
 

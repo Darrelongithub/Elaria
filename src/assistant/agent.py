@@ -1,4 +1,4 @@
-"""Elaria's own working loop: think, use a tool, look at the result, go on.
+"""Tiema's own working loop: think, use a tool, look at the result, go on.
 
 Any model that speaks the common chat-completions format can be the brain
 (Google, Groq, a server on this laptop); `[[helper.brains]]` lists them in order.
@@ -853,7 +853,7 @@ def own_work(inside: Path) -> bool:
 #: How long the work waits for a plan before starting without it.
 PLAN_WAIT_S = 15.0
 #: Asking for an email to be written, not talking about one.
-EMAIL = (r"(?:draft|write|send|compose)\s+(?:\w+\s+){0,5}?e-?mails?(?!\s+(?:address|app|client))|(?:^|(?:please|you|and|then|elaria|ok|okay)[\s,]+)e-?mail\s+"
+EMAIL = (r"(?:draft|write|send|compose)\s+(?:\w+\s+){0,5}?e-?mails?(?!\s+(?:address|app|client))|(?:^|(?:please|you|and|then|(?:tiema|elaria)|ok|okay)[\s,]+)e-?mail\s+"
          r"(?!(?:is|was|address|app|from|me|and|or|inbox|client|account|about|marketing)\b)\w+")
 _TO_CHECKER = re.compile(r"^\s*(?:(?:good (?:catch|point)|you(?:'|’)?re right|you are right|thanks|thank you|agreed|fair (?:point|enough)|noted)\b[^.!?\n]*(?:[.!?](?=\s)|\n)\s*)+", re.I)
 #: Quick things, where a plan only costs time.

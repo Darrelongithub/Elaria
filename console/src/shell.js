@@ -1,5 +1,5 @@
 /*
- * Elaria console shell v6 — sidebar + centre chat + orb rail + full-screen panes.
+ * Tiema console shell v6 — sidebar + centre chat + orb rail + full-screen panes.
  *
  * MERGE: the uploaded shell (terminal, orb notifications, ElariaShell wire surface) with the
  * v5 sidebar (sessions + transcript/memory/audio sections, semantic colour passes, baked memory).
@@ -97,9 +97,9 @@
 
   /* baked content (real ledger facts) */
   const MEM = [
-    { t: 'who she is', v: 'Elaria. Personal assistant, one owner. Not a product, not a demo.', w: '~/BLUEPRINT (v44)' },
+    { t: 'who she is', v: 'Tiema. Personal assistant, one owner. Not a product, not a demo.', w: '~/BLUEPRINT (v44)' },
     { t: 'voice', v: 'Rasp and bite. Flare, online only. Offline is text — never a spoken fallback voice.', w: '~/BLUEPRINT' },
-    { t: 'wake word', v: 'Her own voice saying "Elaria", speaker-verified. Zip uploads are rejected.', w: 'WP4 — paused' },
+    { t: 'wake word', v: 'Her own voice saying "Tiema", speaker-verified. Zip uploads are rejected.', w: 'WP4 — paused' },
     { t: 'how you release keys', v: 'F2 first while WIN stays held, then WIN. Never together, never WIN first — Hyprland 0.57 eats the stop otherwise.', w: 'ruled 2026-10-31' },
     { t: 'privacy', v: 'Notifications carry signals, not content. No always-on hot mic as a latency fix, ever.', w: 'ruled 2026-10-31' },
     { t: 'personality', v: 'No emoji. No canned jokes. Roasting is first-class. Dry warmth underneath.', w: '~/humour.toml' },
@@ -110,8 +110,8 @@
     { t: 'what she heard last', v: '[PENDING] needs the wire.', w: 'daemon journal' }
   ];
   const DEMO_TR = [
-    { ts: '14:07:23', id: '671964', who: 'you', text: 'okay elaria, what did that cost us', peak: '0.86', verdict: 'kept' },
-    { ts: '14:07:31', id: '671964', who: 'elaria', text: 'Twenty seconds of your life and about eleven megabytes of mine.', peak: '0.71', verdict: 'kept' },
+    { ts: '14:07:23', id: '671964', who: 'you', text: 'okay tiema, what did that cost us', peak: '0.86', verdict: 'kept' },
+    { ts: '14:07:31', id: '671964', who: 'tiema', text: 'Twenty seconds of your life and about eleven megabytes of mine.', peak: '0.71', verdict: 'kept' },
     { ts: '14:02:17', id: '3b5227', who: 'you', text: '[WARN] no transcript — session hung 301 s, watchdog rescued it', peak: '0.79', verdict: 'kept' },
     { ts: '13:56:04', id: 'b7704b', who: 'you', text: 'one mississippi, two mississippi', peak: '0.81', verdict: 'kept' },
     { ts: '09:12:55', id: '064450', who: 'you', text: 'four', peak: '0.74', verdict: 'kept' }
@@ -211,7 +211,7 @@
   function paintState(s) {
     el.orb.dataset.state = s;
     el.rs.textContent = LABEL[s];
-    el.stage.setAttribute('aria-label', 'Elaria visualizer, ' + s);
+    el.stage.setAttribute('aria-label', 'Tiema visualizer, ' + s);
     el.rs.classList.remove('sw'); void el.rs.offsetWidth; el.rs.classList.add('sw');
     syncOrb();
   }
@@ -352,7 +352,7 @@
     const t = h('div', 'toast'); t.setAttribute('role', 'status');
     const cv = h('canvas', 'orb-cv'); cv.setAttribute('aria-hidden', 'true');
     const col = h('div', 'tcol'), nm = h('div', 'tname');
-    nm.append(h('span', '', 'Elaria'));
+    nm.append(h('span', '', 'Tiema'));
     if (o.speak) { const b = h('span', 'bars'); b.append(h('i'), h('i'), h('i')); nm.append(b); }
     else nm.append(h('span', 'ping'));
     col.append(nm, h('div', 'tbody', text));
@@ -387,7 +387,7 @@
   const calmWants = () => { el.wants.hidden = true; };
 
   /* log rendering */
-  const ROLE = { me: 'you', ai: 'elaria', sys: '', note: '', warn: '', err: '' };
+  const ROLE = { me: 'you', ai: 'tiema', sys: '', note: '', warn: '', err: '' };
   function receiptRows(value) {
     return Array.isArray(value) ? value.filter(x => typeof x === 'string' && x.length <= 1000).slice(0, 24) : [];
   }
@@ -967,7 +967,7 @@
       if (!LABEL[s]) return out('states: ' + Object.keys(LABEL).join(', '));
       if (s === 'speaking') return out('Speaking follows output levels only; synthetic cadence is not speech.');
       forcedOffline = s === 'offline'; setState(s); } },
-    { n: 'notify', u: '/notify TEXT', d: 'preview the mini-orb notification', f: (a) => notify({ text: a || 'Elaria here. I look like this when I have something to say.', speak: true, log: false }) },
+    { n: 'notify', u: '/notify TEXT', d: 'preview the mini-orb notification', f: (a) => notify({ text: a || 'Tiema here. I look like this when I have something to say.', speak: true, log: false }) },
     { n: 'sim', u: '/sim', d: 'synthetic voice on or off, so her orb is not frozen', f: () => { if (realOnly) return out('Simulated voice is off while she is connected.'); simOn = !simOn; if (V) V.simulate(simOn); syncOrb();
       out('simulated voice ' + (simOn ? '[ON]' : '[OFF]') + (simOn ? ' — her orb moves with no wire attached.' : '')); } },
     { n: 'sidebar', u: '/sidebar', d: 'hide or show the left sidebar   (alt+K)', f: () => toggleSb() },
@@ -1067,7 +1067,7 @@
     if (!value.ask || !daemon || typeof daemon.handsControl !== 'function') return;
     const ask = {...value.ask, remaining_s:value.ask.remaining_s-elapsedBeforePaint};
     if(!(ask.remaining_s>0)) return handsError('Hands ask expired — fallback deny. Prepare again.');
-    const box = h('section', 'hands-ask'), reveal = h('button', '', 'elaria needs a yes — review hands privately');
+    const box = h('section', 'hands-ask'), reveal = h('button', '', 'tiema needs a yes — review hands privately');
     reveal.type = 'button'; const details = h('div'), age = h('p');
     box.append(reveal, age, details); $('hands-review').append(box);
     const card = {ask, box, reveal, details, started:performance.now(), wall:Date.now(),
@@ -1154,7 +1154,7 @@
       remaining:review.remaining_s-elapsed, age:review.age_s+elapsed, session:cur().id,
       selected:false, spent:false, allowed:wireRequested ? undoPrivate : true};
     const panel = h('section', 'undo-review'); panel.setAttribute('aria-label', 'Private undo review');
-    const reveal = h('button', '', 'elaria needs a yes — review privately'); reveal.type = 'button';
+    const reveal = h('button', '', 'tiema needs a yes — review privately'); reveal.type = 'button';
     const privateBox = h('div'); privateBox.hidden = true;
     const clock = h('p', 'undo-age');
     panel.append(reveal, clock, privateBox); document.body.append(panel);
@@ -1234,7 +1234,7 @@
     pushTo(s, 'ai', text, rep && rep.attribution);
     if (s === cur()) offerChoices(text);
     pin();
-    if (!document.hasFocus() || document.hidden) { away = text; document.title = '\u25cf Elaria'; }
+    if (!document.hasFocus() || document.hidden) { away = text; document.title = '\u25cf Tiema'; }
   }
   function respond(text) {
     const t = text.trim().toLowerCase();
@@ -1256,7 +1256,7 @@
       '\n\nkeys: alt+1 transcript · alt+2 memory · alt+3 audio · alt+K sidebar · alt+B orb · alt+N new · alt+0 font · esc close/skip\n\nanything that is not a command is a sentence, and a sentence comes to me.';
   }
   async function send(text) {
-    if (!daemon && wireRequested) return out('[WARN] daemon wire unavailable — Elaria isn\u2019t connected, so nothing was sent.');
+    if (!daemon && wireRequested) return out('[WARN] daemon wire unavailable — Tiema isn\u2019t connected, so nothing was sent.');
     if (forcedOffline) return out('[WARN] I am marked offline. /state idle wakes me.');
     if (busy) return out('still answering the last one. Esc skips ahead.');
     $('starters').hidden = true; clearChoices();
@@ -1336,7 +1336,7 @@
     if (act) { e.preventDefault(); act(); }
   });
   window.addEventListener('focus', () => {
-    document.title = 'Elaria';
+    document.title = 'Tiema';
     if (away) { notify({ text: away.length > 120 ? away.slice(0, 117) + '\u2026' : away, log: false }); away = null; }
   });
 

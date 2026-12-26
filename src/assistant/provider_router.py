@@ -2,7 +2,7 @@
 
 This is the single dispatcher for *new* routed model calls. Personality is a
 code-owned capability, not a config route: only the Gemini transport, with
-exact code-owned role/model ids, may generate Elaria's own words. Diverted
+exact code-owned role/model ids, may generate Tiema's own words. Diverted
 providers may only return a `MaterialEnvelope` (IF-6 untrusted data), which
 must pass through `revoice_material()` before anything can speak it.
 
@@ -209,7 +209,7 @@ class ProviderResult:
 
 @dataclass(frozen=True)
 class PersonalityResponse:
-    """The only model output permitted to become Elaria's spoken/chat words."""
+    """The only model output permitted to become Tiema's spoken/chat words."""
 
     text: str
     model: str
@@ -1175,7 +1175,7 @@ class ProviderRouter:
     def personality(self, role: str, contents: object, *, purpose: str = "user_turn",
                     correlation_id: str | None = None,
                     mode: str = "mock") -> PersonalityResponse | QuietStatus:
-        """Generate Elaria's own words: Gemini only, no provider failover."""
+        """Generate Tiema's own words: Gemini only, no provider failover."""
         candidates = self._personality_candidates(str(role))
         correlation_id = correlation_id or uuid.uuid4().hex[:12]
         failure_code = "budget"

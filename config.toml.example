@@ -327,7 +327,7 @@ retention_days = 30
 # without one, and there is no energy/loudness fallback. A phrase hit never
 # grants command authority: the voiceprint verdict or a human accept does.
 [hotword]
-phrase = "Elaria"
+phrase = "Tiema"
 autostart = false                   # true = listen for her name from login
 anyone_can_call = false             # true = anyone gets a tone; only your voice gets an answer
 call_threshold = 0.7                # how sure the name detector must be (0-1)
@@ -339,6 +339,7 @@ pending_speech_threshold_s = 0.5    # below this speechful audio: wake-clip-only
 speech_rms = 0.01                   # frame gate for "speechful" detection
 keyword_model = ""                  # path to the real .onnx keyword model
                                     # (openWakeWord: the trained head)
+keyword_model_also = ""             # a second trained head: another name she answers to
 keyword_melspec_model = ""          # openWakeWord melspectrogram.onnx;
                                     # set (with the embedding model) to arm
                                     # the 3-model ONNX pipeline, CPU only
@@ -421,7 +422,7 @@ min_chars = 40                      # shorter than this: not worth a model call
 glossary_file = "~/.config/assistant/glossary.toml"  # names, places, jargon
 
 [persona]
-name = "Elaria"                     # also the wake word (§13.10)
+name = "Tiema"                      # also the wake word (§13.10)
 candour = 0.7                       # 0 butler -> 1 brutally honest friend
 verbosity = "normal"                # quiet | normal | chatty
 humour = "witty"                    # calibrated register — humour.toml (§13.7)
@@ -499,7 +500,7 @@ shell = "confirm"                   # §10.4 OPEN — off | confirm | allow.
                                     # Default: blueprint recommendation.
 
 [voice_test]
-keyword = "Elaria"
+keyword = "Tiema"
 voiceprint_path = "~/voiceprint.json"
 embedding_dim = 192
 # Strict threshold is affordable at measured consistency 0.96 (§13.10),

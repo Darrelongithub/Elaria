@@ -1,7 +1,7 @@
 """assist-voice-test — wake-word + voiceprint live test harness (§13.10).
 
 Built FIRST, before the daemon (§9 build order): a standalone script that
-proves "Elaria, in YOUR voice" works in your actual rooms before voice
+proves "Tiema, in YOUR voice" works in your actual rooms before voice
 activation is wired into anything.
 
     assist-voice-test run [--source synthetic|pipewire|wav:FILE]
@@ -28,7 +28,7 @@ Honest limits: the harness (ring buffer, event log, LED, labelling,
 report, threshold maths) is complete and dependency-free. The *models*
 are pluggable backends — openWakeWord-class keyword spotting and
 ECAPA embeddings need the `voice` extra on the Fedora machine and a
-trained "Elaria" keyword model. Until then, --source synthetic and
+trained "Tiema" keyword model. Until then, --source synthetic and
 embedding sidecars exercise every line of the harness except the neural
 scorers, and the built-in energy scorer is labelled PLUMBING ONLY so it
 can never be mistaken for keyword accuracy numbers.
@@ -240,7 +240,7 @@ class KeywordScorer(Protocol):
 
 class EnergyScorer:
     """PLUMBING ONLY: loudness, not keyword spotting. Exists so the
-    harness (LED/log/report) can be exercised before a trained 'Elaria'
+    harness (LED/log/report) can be exercised before a trained 'Tiema'
     model does. Numbers from this scorer say NOTHING about accuracy."""
 
     name = "energy-stub-plumbing-only"
@@ -339,7 +339,7 @@ class LedIndicator:
     def set(self, lit: bool, event: ScoredEvent | None = None) -> dict:
         state = {
             # Waybar custom-module shape: text/class/tooltip (§3.9).
-            "text": "● ELARIA" if lit else "○ elaria",
+            "text": "● TIEMA" if lit else "○ tiema",
             "class": "voice-test-lit" if lit else "voice-test-idle",
             "tooltip": (f"keyword={event.keyword_score:.2f} "
                         f"speaker={event.speaker_score} "
@@ -352,7 +352,7 @@ class LedIndicator:
         print(f"\r{'● LED ON ' if lit else '○ led off'} {state['tooltip']:60}", 
               end="" if not lit else "\n", flush=True)
         if lit and self.notify:  # pragma: no cover - desktop only
-            subprocess.run(["notify-send", "Elaria voice-test",
+            subprocess.run(["notify-send", "Tiema voice-test",
                             "Keyword + voiceprint matched"], check=False)
         return state
 
@@ -678,7 +678,7 @@ def _paths(config) -> tuple[Path, Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="assist-voice-test",
-        description="Wake-word ('Elaria') + voiceprint live test (§13.10). "
+        description="Wake-word ('Tiema') + voiceprint live test (§13.10). "
                     "Local only: nothing is recorded or sent anywhere.")
     sub = parser.add_subparsers(dest="command", required=True)
     run_p = sub.add_parser("run", help="listen and light the LED on match")
@@ -748,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.source == "synthetic":
         demo = SyntheticSource(keyword_events=[
-            (0.92, 0.97),   # owner says Elaria → LED
+            (0.92, 0.97),   # owner says Tiema → LED
             (0.88, 0.41),   # someone else / TV → speaker rejected
             (0.20, 0.99),   # owner talking normally → no trigger, no log noise
             (0.95, 0.93),   # owner again → LED

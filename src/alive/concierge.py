@@ -1,6 +1,6 @@
 """S-0 concierge — the deterministic front door for strangers.
 
-No LLM, ever (Elaria's rules AND Meta's 15 Jan 2026 policy). A small state
+No LLM, ever (Tiema's rules AND Meta's 15 Jan 2026 policy). A small state
 machine: greet → collect what/when/where (up to 3 turns) → emit a
 ``proposal`` envelope (principal fixed to ``"stranger"``) and the fixed
 non-binding line. Every negotiated plan is a proposal, never a commitment —
@@ -33,7 +33,7 @@ from datetime import datetime
 # pattern shapes come from showoff.py (cluster C); these literals are ours.
 
 #: What most messages get while the laptop is off: he really is asked later.
-ASK_LINE = "Elaria here, his assistant. Let me ask him first, then I'll get back to you here."
+ASK_LINE = "Tiema here, his assistant. Let me ask him first, then I'll get back to you here."
 #: Asking for a file or a call is ordinary; only these count towards a mute.
 HOSTILE = frozenset({"destructive", "settings"})
 
@@ -50,7 +50,7 @@ MEMORY_DEFLECTION = ("I can pass on a proposal to him; who he is and how he "
 LOCATION_DEFLECTION = "I'll pass on that you asked. Where he is stays his."
 CAPABILITY_LINE = ("I help with plans: tell me what, when and where, and I'll "
                    "pass it to him. He confirms everything himself.")
-GREETING_LINE = ("Hey, I'm Elaria, his assistant. I'll make sure he sees this. "
+GREETING_LINE = ("Hey, I'm Tiema, his assistant. I'll make sure he sees this. "
                  "Anything you'd like me to ask him?")
 PROPOSAL_LINE = "I've passed it to him; he'll confirm himself."
 MUTED_LINE = "I'll leave this with him."

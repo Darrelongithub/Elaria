@@ -1,5 +1,5 @@
 [Unit]
-Description=Elaria dictation overlay (Quickshell, layer-shell, no focus)
+Description=Tiema dictation overlay (Quickshell, layer-shell, no focus)
 After=graphical-session.target assistant.service
 PartOf=graphical-session.target
 

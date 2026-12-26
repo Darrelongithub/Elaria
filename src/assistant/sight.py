@@ -27,7 +27,7 @@ _FILLER = re.compile(
     rf"(?:and\s+|then\s+)*(?:{_MARK})\s+(?:it|them|that)(?:\s+for\s+me)?|"
     rf"(?:and\s+|then\s+)*(?:show|tell)\s+me\s+where\s+(?:it|that)(?:\s+is|'s))\b", _I)
 _LEAD = re.compile(
-    r"^(?:(?:hey|hi|ok|okay|so|just|elaria|and|yes|yeah|no|now|then|also|"
+    r"^(?:(?:hey|hi|ok|okay|so|just|(?:tiema|elaria)|and|yes|yeah|no|now|then|also|"
     r"i\s+(?:said|meant|want\s+you\s+to|need\s+you\s+to|asked\s+you\s+to|would\s+like\s+you\s+to)|i'd\s+like\s+you\s+to|"
     r"you(?:'re|\s+are)\s+(?:supposed\s+)?to|you\s+(?:need|have)\s+to|(?:can|could|will|would)\s+you|are\s+you\s+able\s+to|"
     r"help\s+me|try\s+(?:to|and)|(?:have\s+a\s+|take\s+a\s+)?(?:look|check|read)(?:\s+(?:at|through))?(?:\s+(?:my|the|this)\s+screen)?\s+and|"
@@ -37,14 +37,14 @@ _BEFORE = re.compile(
     rf"^(?:(?:where|what|which)\s+)?(?:it\s+says?\s+)?(?:(?:the|a|an|that|this|every|all|any)\s+)?(?:(?:of\s+)?(?:the\s+)?{_KIND}\s+)?"
     r"(?:(?:that\s+)?(?:says?|reads?|called|saying)\s+)?", _I)
 
-AGAIN = re.compile(r"^\s*(?:(?:please|ok|okay|yes|no|can\s+you|could\s+you|just|elaria)[\s,]+)*"
+AGAIN = re.compile(r"^\s*(?:(?:please|ok|okay|yes|no|can\s+you|could\s+you|just|(?:tiema|elaria))[\s,]+)*"
                    r"(?:try|look|check|do\s+(?:it|that)|find\s+it|circle\s+it)(?:\s+(?:it|that))?\s*(?:once\s+more|again|now)"
                    r"(?:[\s,]+(?:please|now|for\s+me))*[\s.!?]*$", _I)
 
 
 #: "Suckle the word", "Sakal Dwaad", "saklawa the": "circle the word", misheard.
 _MISHEARD = re.compile(
-    r"^\s*(?:(?:please|elaria|elara|hey|ok|okay|can\s+you)[\s,.]+)*"
+    r"^\s*(?:(?:please|(?:tiema|elaria)|elara|hey|ok|okay|can\s+you)[\s,.]+)*"
     r"(?:s[aeiou]+r?[ck]+[aeiou]*l+\w*|circ\w*|cycle|psycho)\s+(?:me\s+)?"
     r"(?:(?:the\s+|a\s+)?(?:word|ward|wad|world|dw\w+|thew\w+)\s+|(?:the|that)\s+)(?=\w)", _I)
 

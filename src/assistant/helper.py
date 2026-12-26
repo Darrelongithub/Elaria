@@ -1,4 +1,4 @@
-"""Whole jobs, done in the background by Elaria's own loop (`agent.py`).
+"""Whole jobs, done in the background by Tiema's own loop (`agent.py`).
 
 "Research World War Two and make me a page about it" is not a command, it is
 work. She starts it, stays free to talk, and says how it ended.
@@ -33,7 +33,7 @@ from . import agent, borrowed, sandbox
 
 _I = re.IGNORECASE
 _EXPLICIT = re.compile(
-    r"^\s*(?:(?:hey|ok|okay|yo|elaria|please|so|now)[\s,]+)*(?:(?:here(?:'s| is)|i have|i've got)\s+(?:a|some)\s+(?:jobs?|tasks?|work)\b|"
+    r"^\s*(?:(?:hey|ok|okay|yo|(?:tiema|elaria)|please|so|now)[\s,]+)*(?:(?:here(?:'s| is)|i have|i've got)\s+(?:a|some)\s+(?:jobs?|tasks?|work)\b|"
     r"start\s+(?:a\s+)?(?:job|task)\b)", _I)
 _WORK = re.compile(
     r"\b(?:research(?!\s+(?:is|was|paper\s+(?:is|was)))|look into|dig into|investigate|find out (?:everything|all|as much|more)|everything (?:you can|about)|"
@@ -50,9 +50,9 @@ _WORK = re.compile(
 #: A few lines are quicker said than worked on, unless they are wanted as a file.
 _FEW_LINES = re.compile(r"\b(?:(?:one|two|three|four|five|six|[1-9])[\s-]?(?:line|lines|liner|sentence|sentences)|short|quick|tiny|little)\b.{0,25}"
                         r"\b(?:poem|story|verse|summary|letter|note|notes|e-?mail)\b(?!.*\b(?:file|pdf|docx?|document|save|print|gmail|send)\b)", _I)
-_LOOK_UP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please|can you|could you)[\s,]+)*look\s+up\s+(?!(?:my|at|to|on)\b)(?!.*\bon\s+(?:you\s?tube|google)\b).{3,}", _I)
+_LOOK_UP = re.compile(r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|can you|could you)[\s,]+)*look\s+up\s+(?!(?:my|at|to|on)\b)(?!.*\bon\s+(?:you\s?tube|google)\b).{3,}", _I)
 #: An idea said out loud. "I want you to build it" is the request.
-_DREAMING = re.compile(r"^\s*(?:(?:hey|ok|okay|so|elaria|yo|bro|well|and)[\s,]+)*(?:i(?:'?m| am| was|'?ve been)?|we(?:'re| are)?)\s+(?:(?:just|really|kinda|also|still|maybe|actually)\s+)*"
+_DREAMING = re.compile(r"^\s*(?:(?:hey|ok|okay|so|(?:tiema|elaria)|yo|bro|well|and)[\s,]+)*(?:i(?:'?m| am| was|'?ve been)?|we(?:'re| are)?)\s+(?:(?:just|really|kinda|also|still|maybe|actually)\s+)*"
                        r"(?:(?:want(?:ed)?|would like|plan(?:ning)?|hop(?:e|ing)|going|trying|love)\s+to|wanna|gonna|tryna|thinking (?:about|of)|think i|might|may|could|should|will|dream(?:ing)? of)\b(?!\s+(?:you|u)\b)", _I)
 def only_talking(text: str) -> bool:
     """Something told or dreamed of, not asked for. No model may turn it into work."""
@@ -64,20 +64,20 @@ _SO_DO_IT = re.compile(r"\b(?:so|can|could|please)\s+(?:you\s+|please\s+)*(?:mak
 _ASKING_ABOUT = re.compile(
     r"^\s*(?:how (?:do|does|did|can|would) (?:i|you|we|people)|remind me|(?:don't|do not) let me forget|why|what (?:is|are|was|does)|should i|did you|have you|when|who|i (?:made|wrote|built|finished|need to|have to|hate|love))\b", _I)
 HOW_GOES = re.compile(
-    r"^\s*(?:(?:hey|ok|okay|so|elaria)[\s,]+)*(?:how(?:'s| is| are)\s+(?:the\s+|that\s+|my\s+|your\s+|those\s+)?(?:jobs?|tasks?|research|work|it|things)\s+(?:going|coming(?:\s+along)?)|"
+    r"^\s*(?:(?:hey|ok|okay|so|(?:tiema|elaria))[\s,]+)*(?:how(?:'s| is| are)\s+(?:the\s+|that\s+|my\s+|your\s+|those\s+)?(?:jobs?|tasks?|research|work|it|things)\s+(?:going|coming(?:\s+along)?)|"
     r"(?:are|is)\s+(?:you|it|the job|that)\s+(?:done|finished|ready)(?:\s+(?:yet|with\s+(?:it|that|the\s+\w+)))?|what are you (?:doing|working on)|(?:any\s+)?(?:progress|update)(?:\s+on\s+(?:it|that|the\s+\w+))?)[\s.?!]*$", _I)
 _SHOW = re.compile(r"\b(?:open|show|play|pull up|bring up|put on)\b", _I)
 _BROWSES = re.compile(r"\b(?:browser|chrome|you ?tube|play|watch|listen|website|site|online|web|account|history|gmail|video|tab|sign(?:ed)? in|search|look up|research)\b", _I)
 _PERSONAL = re.compile(r"\b(?:my|i|i'(?:d|m|ve|ll))\b", _I)
 YES_OR_NO = re.compile(
-    r"^\s*(?:(?:hey|ok|okay|elaria)[\s,.]+)*(?:(?P<yes>yes|yeah|yep|yes please|go ahead|do it|sure|yes,? (?:go ahead|do it))|"
+    r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria))[\s,.]+)*(?:(?P<yes>yes|yeah|yep|yes please|go ahead|do it|sure|yes,? (?:go ahead|do it))|"
     r"no|nope|no thanks|don't|do not|stop|leave it|cancel)[\s.!]*$", _I)
-STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please)[\s,]+)*(?:stop|cancel|drop|forget)\s+(?:(?:the|that|this|my|all|your)\s+)?(?:jobs?|tasks?|research|work)[\s.!]*$", _I)
+STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please)[\s,]+)*(?:stop|cancel|drop|forget)\s+(?:(?:the|that|this|my|all|your)\s+)?(?:jobs?|tasks?|research|work)[\s.!]*$", _I)
 
-JUST_STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please|no)[\s,]+)*(?:stop|cancel|abort)(?:\s+(?:it|that|now|please))*[\s.!]*$", _I)
+JUST_STOP = re.compile(r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|no)[\s,]+)*(?:stop|cancel|abort)(?:\s+(?:it|that|now|please))*[\s.!]*$", _I)
 #: Something told, not asked for. A model must not turn it into work.
 TELLING = re.compile(
-    r"^\s*(?:(?:bro|bruh|yo|so|and|but|well|like|lol|no|yeah|yea|ok|okay|elaria|cause|because|coz)[\s,]+)*"
+    r"^\s*(?:(?:bro|bruh|yo|so|and|but|well|like|lol|no|yeah|yea|ok|okay|(?:tiema|elaria)|cause|because|coz)[\s,]+)*"
     r"(?:it'?s|its|it (?:is|was|will|has)|that'?s|this is|that (?:is|was)|there'?s|he|she|they|we|you|someone|people|"
     r"i(?:'?m|'?ve| am| was| have| had| just| think| thought| love| hate| like| got| did| didn'?t| don'?t| slept| went| used| guess| feel))\b"
     r"(?!.{0,40}\b(?:you to|so (?:please )?(?:find|make|write|do|get|open|look))\b)", _I)
@@ -85,7 +85,7 @@ TELLING = re.compile(
 
 #: Said about the job that just ended.
 UNHAPPY = re.compile(
-    r"^\s*(?:(?:no|nah|bro|elaria|but|and|hey|ok|okay)[\s,.]+)*(?:that(?:'s|s| is| was)?|it(?:'s|s| is| was)?|this(?: is| was)?|you)\s+(?:\w+\s+){0,3}?"
+    r"^\s*(?:(?:no|nah|bro|(?:tiema|elaria)|but|and|hey|ok|okay)[\s,.]+)*(?:that(?:'s|s| is| was)?|it(?:'s|s| is| was)?|this(?: is| was)?|you)\s+(?:\w+\s+){0,3}?"
     r"(?:wrong|incorrect|not what i (?:asked|wanted|meant)|not right|missed|forgot|didn'?t (?:do|work|finish)|doesn'?t work|bad|trash|ugly|broken)\b", _I)
 
 
@@ -133,7 +133,7 @@ class Outcome:
     files: list[str]
 
 
-_PROMPT = """You are Elaria, {owner}'s personal assistant on their laptop, working in the background on a job they spoke aloud. You are the hands; your last message is read out in Elaria's voice.
+_PROMPT = """You are Tiema, {owner}'s personal assistant on their laptop, working in the background on a job they spoke aloud. You are the hands; your last message is read out in Tiema's voice.
 
 The words came from speech recognition, so read past misheard words. If the request holds several jobs, do every one: quick visible things first, long work after.
 
@@ -229,7 +229,7 @@ class Helper:
         self.designer = agent.Brain(agent.DESIGNERS) if brain is None else brain
         # The same Google models: what one finds used up, the other needn't try.
         self.designer._rest, self.designer._froze = self.brain._rest, self.brain._froze
-        self.folder = Path(home or Path.home()) / "Elaria Jobs"
+        self.folder = Path(home or Path.home()) / "Tiema Jobs"
         self.jobs: dict[int, Job] = {}
         self._last = 0
 

@@ -241,7 +241,7 @@ DEFAULTS: dict = {
         # live models.list by `assist voice models` / doctor-on-owner-machine.
         "model_transcribe_batch": "gemini-3.5-transcribe",
         # INTERIM speaking voice (owner choice 2026-10-20). Flare is the only
-        # voice Elaria ever speaks with; offline is text-only and the local Piper
+        # voice Tiema ever speaks with; offline is text-only and the local Piper
         # voice is dormant (see [tts]). Native audio is produced by a LIVE model,
         # never by a TTS-preview model: Flare is a Live voice, and
         # `gemini-2.5-flash-preview-tts` rejects it with
@@ -488,7 +488,7 @@ DEFAULTS: dict = {
     # verdict, and RAM-only buffers + MADV_DONTDUMP keep the audio out of
     # crashes and logs. No energy fallback is a wake path.
     "hotword": {
-        "phrase": "Elaria",
+        "phrase": "Tiema",
         # Listen for her name from login. Off: only after `assist hotword start`.
         "autostart": False,
         # Capture sample rate for the wake path (BH-K20: read by the
@@ -508,12 +508,14 @@ DEFAULTS: dict = {
         # Real keyword spotter (.onnx). Empty/missing => `hotword start`
         # refuses cleanly. There is no energy/loudness fallback.
         "keyword_model": "",
+        # A second trained head: another name she answers to. Empty = none.
+        "keyword_model_also": "",
         # openWakeWord v0.5.1 3-model ONNX pipeline (melspectrogram.onnx +
         # embedding_model.onnx + trained head above), CPU only.
         "keyword_melspec_model": "",
         "keyword_embedding_model": "",
         "keyword_threshold": 0.5,
-        # True: anybody's "Elaria" gets a tone and the floor, and the voice
+        # True: anybody's "Tiema" gets a tone and the floor, and the voice
         # lock judges the request. False: only the owner's voice wakes her.
         "anyone_can_call": False,
         "call_threshold": 0.7,
@@ -635,7 +637,7 @@ DEFAULTS: dict = {
         "play_sound": True,
     },
     "persona": {
-        "name": "Elaria",
+        "name": "Tiema",
         "candour": 0.7,
         "verbosity": "normal",
         "humour": "witty",
@@ -701,7 +703,7 @@ DEFAULTS: dict = {
     },
     "tools": {"shell": "confirm"},
     "voice_test": {
-        "keyword": "Elaria",
+        "keyword": "Tiema",
         # The biometric template: where it lives and what produced it. `doctor`
         # validates size, JSON, schema, dimension, model AND file mode against
         # these (VB-9) — it no longer asks only whether the file exists.
@@ -750,7 +752,7 @@ DEFAULTS: dict = {
         # activation — T0 citation, systemd.timer(5)).
         "nightly_oncalendar": "03:17",
         # Capacity floor: `remote_free` below this raises exactly one knock
-        # reading "Elaria wants to talk" with ZERO content. It is the designed
+        # reading "Tiema wants to talk" with ZERO content. It is the designed
         # pressure gauge — never a silent auto-delete, which does not exist.
         # FINAL (census 2026-10-31) = 10 GB, i.e. 50% of the 20 GB free tier.
         # Expressed as `remote_free`, which on a 20 GB tier is equivalent to

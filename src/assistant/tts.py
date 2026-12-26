@@ -10,7 +10,7 @@ Owner decisions 2026-10-20, in order:
    on the Waybar, overlay, notification and log surfaces. `voice_route()` is the
    single place that decides, and `offline_voice = "none"` is the shipped truth.
 
-The original hard rule (Elaria sounds identical online and offline; Gemini
+The original hard rule (Tiema sounds identical online and offline; Gemini
 supplies text only; a missing local voice degrades to text/silence and never to
 a second cloud voice) is what this module returns to when
 `[tts] online_voice = "local"` is set - one switch, no re-plumbing. Until then
@@ -1001,7 +1001,7 @@ class SpeechService:
                               "through the daemon, which owns the mode")
         gemini = self.config.section("gemini")
         return "gemini", (f"INTERIM: {gemini.get('voice', 'Flare')} via Gemini native audio "
-                          "is Elaria's only spoken voice; offline is text-only")
+                          "is Tiema's only spoken voice; offline is text-only")
 
     def _unavailable(self, detail: str) -> tuple[str, str]:
         """Cloud voice missing is a reported silence, never a local workaround."""

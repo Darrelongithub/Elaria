@@ -170,15 +170,15 @@ def _louder(frame: bytes, gain: float) -> bytes:
 
 #: The whole request, nothing around it: "that's all I know" is not a goodbye.
 _GOODBYE = re.compile(
-    r"^\W*(?:(?:ok|okay|alright|thanks|thank you|elaria)\W+)*"
+    r"^\W*(?:(?:ok|okay|alright|thanks|thank you|(?:tiema|elaria))\W+)*"
     r"(?:(?:that'?s|that is|that'?ll be) (?:all|it|everything)(?: for now)?|stop listening"
     r"|(?:good)?bye(?: bye)?|(?:go to|back to) sleep|we'?re done|i'?m done(?: talking)?)"
-    r"(?:\W+(?:thanks|thank you|elaria|for now))*\W*$", re.IGNORECASE)
+    r"(?:\W+(?:thanks|thank you|(?:tiema|elaria)|for now))*\W*$", re.IGNORECASE)
 
 
 _NEVER_MIND = re.compile(
-    r"^\W*(?:(?:ok|okay|oh|no|sorry|actually|elaria)\W+)*(?:never\s?mind|forget (?:it|that)|nothing|leave it)"
-    r"(?:\W+(?:thanks|thank you|elaria|then))*\W*$", re.IGNORECASE)
+    r"^\W*(?:(?:ok|okay|oh|no|sorry|actually|(?:tiema|elaria))\W+)*(?:never\s?mind|forget (?:it|that)|nothing|leave it)"
+    r"(?:\W+(?:thanks|thank you|(?:tiema|elaria)|then))*\W*$", re.IGNORECASE)
 
 
 async def _already() -> bool:
@@ -338,7 +338,7 @@ Never guess at a meaning for broken words. If it could be meant for you, in Engl
 
 #: Asked for now; one with a time in it is kept by the desk.
 _BRIEF_NOW = re.compile(
-    r"^\s*(?:(?:hey|ok|okay|elaria|please|so|good morning)[\s,.]+)*(?:(?:what(?:'s|\s+is)\s+(?:my|the)|(?:give me|read me|tell me|do)\s+(?:my|the|a))\s+(?:(?:morning|daily)\s+)?brief(?:ing)?|"
+    r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|so|good morning)[\s,.]+)*(?:(?:what(?:'s|\s+is)\s+(?:my|the)|(?:give me|read me|tell me|do)\s+(?:my|the|a))\s+(?:(?:morning|daily)\s+)?brief(?:ing)?|"
     r"brief me|(?:my\s+)?(?:morning|daily)\s+brief(?:ing)?)(?:\s+(?:please|now|today))*[\s.?!]*$", re.IGNORECASE)
 
 
@@ -477,7 +477,7 @@ class Daemon:
                 config.section("hotword").get("ecapa_cmd"),
                 self._owner_voice(load_reference),
                 sample_rate=int(config.section("hotword").get("sample_rate", 16000))),
-            phrase=str(config.section("hotword").get("phrase", "Elaria")),
+            phrase=str(config.section("hotword").get("phrase", "Tiema")),
             # SILENCE HOTFIX: the wake path's endpointing ladder shares the
             # one energy floor with dictation — below-floor room/call audio
             # is silence there too, and silence earns no ladder line.
@@ -2572,7 +2572,7 @@ class Daemon:
             last_capture = {"error": f"{type(exc).__name__}: {exc}"}
         return {
             "running": True,
-            "name": self.config.section("persona").get("name", "Elaria"),
+            "name": self.config.section("persona").get("name", "Tiema"),
             "version": __version__,
             "mode": self.mode,
             "halted": is_halted(runtime),
@@ -3349,8 +3349,8 @@ class Daemon:
 
     def _first_asked(self, text: str) -> str | None:
         """"What was the first thing I asked you today?" is a look at the history, not a guess."""
-        asked, text = text.strip(), re.sub(r"^\W*(?:elaria\W+)?what\s+did\s+i\s+(?:just|last)\s+(ask|say|tell)(?:\s+(?:to\s+)?you)?\W*$", "what was the last thing i said", text, flags=re.IGNORECASE)
-        m = re.fullmatch(r"\W*(?:elaria\W+)?what\s+(?:was|is)\s+the\s+(first|last)\s+(?:thing|question)\s+(?:that\s+)?i\s+(?:asked|said|told)(?:\s+(?:to\s+)?you)?(?:\s+(today))?\W*", text, re.IGNORECASE)
+        asked, text = text.strip(), re.sub(r"^\W*(?:(?:tiema|elaria)\W+)?what\s+did\s+i\s+(?:just|last)\s+(ask|say|tell)(?:\s+(?:to\s+)?you)?\W*$", "what was the last thing i said", text, flags=re.IGNORECASE)
+        m = re.fullmatch(r"\W*(?:(?:tiema|elaria)\W+)?what\s+(?:was|is)\s+the\s+(first|last)\s+(?:thing|question)\s+(?:that\s+)?i\s+(?:asked|said|told)(?:\s+(?:to\s+)?you)?(?:\s+(today))?\W*", text, re.IGNORECASE)
         if m is None or self.disclosure.company():
             return None
         today = datetime.now().astimezone().date()
@@ -3577,7 +3577,7 @@ class Daemon:
         await self.broadcast({"event": "job.question", "id": job.number})
         try:
             away = self._phone_turn.get()
-            await self._tell(question + (" Reply yes or no." if away else " Say Elaria, yes, or no."))
+            await self._tell(question + (" Reply yes or no." if away else " Say Tiema, yes, or no."))
             said = await asyncio.wait_for(waiting, 600 if away else 180)
         except TimeoutError:
             said = False
@@ -3878,14 +3878,14 @@ class Daemon:
             return
         if news["kind"] == "plan":
             # A stranger's words go in a file, not in her conversation.
-            file = Path.home() / "Elaria Jobs" / "WhatsApp messages.md"
+            file = Path.home() / "Tiema Jobs" / "WhatsApp messages.md"
             file.parent.mkdir(exist_ok=True)
             file.touch(mode=0o600)
             who = str(news["plan"].get("display_name_claimed") or "someone")
             turns = "\n".join(f"> {str(t)[:500]}" for t in news["plan"].get("turns") or [])
             with file.open("a") as out:
                 out.write(f"\n## {datetime.now():%A %-d %B, %H:%M}, says they are {who}\n{turns}\n")
-            text = "Someone left you a plan on WhatsApp. It's in WhatsApp messages, in your Elaria Jobs folder."
+            text = "Someone left you a plan on WhatsApp. It's in WhatsApp messages, in your Tiema Jobs folder."
         else:
             text = f"From your WhatsApp: {news['text']}"
         self.sessions.append("assistant", text, channel="phone", via=DESK_VIA, ts=iso_now())
@@ -7462,8 +7462,8 @@ class Daemon:
         if not text:
             raise ValueError("ask needs params.text")
         # ADOPT-1 phrase hotword (start-anchored): the wake phrase ADDRESSES
-        # her, it is not content. "Elaria, status" routes as "status" — a
-        # local intent, zero Gemini calls. "Elaria" alone is a check-in.
+        # her, it is not content. "Tiema, status" routes as "status" — a
+        # local intent, zero Gemini calls. "Tiema" alone is a check-in.
         # Mid-sentence mentions never match (match_wake is start-anchored).
         wake = match_wake(text)
         route_text = wake.remainder if wake is not None else text
@@ -7597,7 +7597,7 @@ class Daemon:
             via = DESK_VIA if reply is not None else via
         if (reply is None and wake is not None and wake.is_checkin
                 and not unparsed_command):
-            # "Elaria" / "hey Elaria" alone: a check-in. The settled terse line
+            # "Tiema" / "hey Tiema" alone: a check-in. The settled terse line
             # IS the turn-aware answer — zero Gemini calls (ADOPT-1).
             reply, via = checkin_reply(), "local-hotword-checkin"
 
@@ -7737,7 +7737,7 @@ class Daemon:
                     )
             # Build user-facing prompt body (context + history + user text).
             # route_text: the wake phrase addresses her and is stripped before
-            # the model sees the turn ("Elaria, …" is not content).
+            # the model sees the turn ("Tiema, …" is not content).
             body = route_text
             if unparsed_command:
                 body = (
@@ -7845,7 +7845,7 @@ class Daemon:
                     via = "local-rate-limited"
                 if channel == "voice" and re.fullmatch(r"\W*not for me\W*", str(reply or ""), re.IGNORECASE):
                     log_event("reply.not_for_her")
-                    if not from_mic or re.search(r"\belaria\b", str(params.get("text") or ""), re.IGNORECASE):
+                    if not from_mic or re.search(r"\b(?:tiema|elaria)\b", str(params.get("text") or ""), re.IGNORECASE):
                         reply, via, model = "I didn't catch that. Say it again?", "local-not-caught", None
                     else:
                         reply, via, model = "(That wasn't for me, so I kept quiet.)", "local-not-for-her", None
@@ -8528,7 +8528,7 @@ class Daemon:
         # with a visible marker (a missed release once held the mic ~9 min).
         watchdog_task = asyncio.create_task(self._session_watchdog_loop())
         _sd_notify("READY=1")
-        print(f"[assistd] Elaria up · mode={self.config.gemini_mode} "
+        print(f"[assistd] Tiema up · mode={self.config.gemini_mode} "
               f"· socket={self.config.socket_path}", flush=True)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

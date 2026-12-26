@@ -114,7 +114,7 @@ def navigation_allowed(uri, pairing):
 
 def build_window(Gtk, WebKit2, pairing, size=(1440, 900)):
     """Build the actual host; no global Gtk.main so the optional integration probe can use it."""
-    window = Gtk.Window(title='ELARIA')
+    window = Gtk.Window(title='TIEMA')
     window.set_default_size(*size)
     context = WebKit2.WebContext.new_ephemeral()
     if not context.is_ephemeral():

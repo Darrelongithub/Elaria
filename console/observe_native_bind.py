@@ -210,7 +210,7 @@ def observe(root=ROOT, chord='SUPER + SPACE'):
 
 
 def wrapper_state(path=Path(TARGET)):
-    expected = '1a7a54a763039d296111c6ebd843b2f9f79f6152d595ae71fb4ea18293fb0413'
+    expected = '8d6ce2df7fc4d235fcb59559c5efc988a77e01fe4d81c104a1d68a8b85350488'
     try:
         if path.resolve() != path:
             return {'status': 'INVALID', 'reason': 'symlinked_wrapper_path'}

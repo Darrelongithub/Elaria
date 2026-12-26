@@ -16,7 +16,7 @@ _ONES = {w: n for n, w in enumerate(
 _TENS = {w: 10 * n for n, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
 _BIG = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
 _NUMBER = "|".join([*_ONES, *_TENS, *_BIG])
-_ASK = re.compile(r"^\s*(?:(?:so|hey|ok|okay|and|elaria|please)[\s,]+)*(?:(?:can|could) you\s+)?"
+_ASK = re.compile(r"^\s*(?:(?:so|hey|ok|okay|and|(?:tiema|elaria)|please)[\s,]+)*(?:(?:can|could) you\s+)?"
                   r"(?:what(?:'s|\s+is|s)|how much is|calculate|work out|compute|tell me)?\s*", _I)
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 _MONTHS = {m: n for n, m in enumerate(

@@ -122,7 +122,7 @@ def main():
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
         '<meta name="color-scheme" content="dark">\n'
-        "<title>Elaria</title>\n"
+        "<title>Tiema</title>\n"
         "<!--\n"
         "  Elaria console shell v6 - one self-contained file.\n"
         "  zero external references, zero network calls, no api key touched.\n"

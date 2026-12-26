@@ -1,5 +1,5 @@
 [Unit]
-Description=Elaria — personal AI assistant daemon (Phase 0)
+Description=Tiema — personal AI assistant daemon (Phase 0)
 After=network-online.target pipewire.service
 Documentation=file:%h/Elaria/assistant-blueprint.md
 # §4.4 crash-loop protection: three starts a minute, then stop. A 679-restart

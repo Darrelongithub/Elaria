@@ -15,7 +15,7 @@ owner_e164 = "+254700000000"           # the ONE number that is the owner
 tz = "Africa/Nairobi"
 state_dir = "./alive-state"            # mode 0700; the host's disk, never Drive
 
-# WhatsApp Cloud API (dedicated number registered FOR Elaria, Fork 4)
+# WhatsApp Cloud API (dedicated number registered FOR Tiema, Fork 4)
 wa_phone_number_id = ""
 wa_token = ""                          # System User token, scoped to the one WABA; mode 0600
 wa_app_secret = ""                     # for X-Hub-Signature-256 verification

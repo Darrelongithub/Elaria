@@ -482,6 +482,7 @@
     "models/**",
     "reports/RPT-W-*",
     "scripts/train_elaria_head.py",
+    "scripts/train_name_head.py",
     "scripts/wake_bench.py",
     "src/assistant/nus_surface.py",
     "tests/fixtures/j_elaria_head_holdout.npz",

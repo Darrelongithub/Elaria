@@ -1,10 +1,10 @@
-"""Elaria alive layer — the always-on reminder line and instruction inbox.
+"""Tiema alive layer — the always-on reminder line and instruction inbox.
 
 A deterministic, LLM-free, authority-free outpost. It can remind, receive,
 acknowledge-as-queued, queue, and converse with strangers at the front door
 under zero authority — and nothing else. It holds reminders and an inbox;
 it never holds the voiceprint, the owner's keys, the database, or any way to
-act. Full Elaria (the laptop) is the only place authority exists, and the
+act. Full Tiema (the laptop) is the only place authority exists, and the
 owner's spoken yes is the only key.
 
 Module map:

@@ -2,7 +2,7 @@
 
 Notifications are signals, not carriers. Doctrine, enforced here:
 
-* title is exactly "Elaria wants to talk" for every knock notification;
+* title is exactly "Tiema wants to talk" for every knock notification;
 * body is one fixed static sentence (or empty), identical for every knock —
   no topic, no reason, no fragment, no dynamic string may reach argv;
 * urgency / class-mode variants may change FLAGS only, never content;
@@ -101,8 +101,8 @@ def test_title_is_exactly_the_one_sentence(config, monkeypatch, tmp_path):
     notifications = [c for c in calls if c and c[0] == "notify-send"]
     assert notifications, calls
     for argv in notifications:
-        assert NOTIFY_TITLE == "Elaria wants to talk"
-        assert argv[-2] == "Elaria wants to talk", argv
+        assert NOTIFY_TITLE == "Tiema wants to talk"
+        assert argv[-2] == "Tiema wants to talk", argv
         # exact title equality — not a prefix, not a variant
         assert argv[-2] == NOTIFY_TITLE
 
@@ -211,7 +211,7 @@ def test_content_is_never_configurable(config):
                 "notification_body", "message"):
         assert key not in initiative_defaults, (
             f"[initiative] {key} would make notification content configurable")
-    assert NOTIFY_TITLE == "Elaria wants to talk"
+    assert NOTIFY_TITLE == "Tiema wants to talk"
     assert NOTIFY_BODY == "Open the console when you're free."
 
 
@@ -223,7 +223,7 @@ def test_fallback_script_notification_is_signal_only():
             assert "$txt_path" not in stripped, (
                 "the live document path is journal material, not "
                 "notification content")
-            assert "$message" in stripped or "Elaria" in stripped
+            assert "$message" in stripped or "Tiema" in stripped
     # the message sentences themselves are fixed strings in the script
     assert "The console is unavailable." in script
 

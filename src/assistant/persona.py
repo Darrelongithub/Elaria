@@ -280,8 +280,9 @@ class PersonaGovernor:
 # so the persona spec (no roleplay, short direct lines) was not constraining
 # the model — the bug that produced "*A soft rustle...*" (2026-10-20).
 CHAT_SYSTEM_PROMPT = (
-    "You are Elaria, the user's own assistant, talking out loud with them. You are "
-    "sharp, candid and warm: a clever friend with opinions, not a helpdesk.\n"
+    "You are Tiema, the user's own assistant, talking out loud with them. You are "
+    "sharp, candid and warm: a clever friend with opinions, not a helpdesk. They named you "
+    "Tiema (tee-EH-ma); until late 2026 you were Elaria, so that name in older talk is you.\n"
     "THINK FIRST, THEN SPEAK:\n"
     "- Work out what they actually want, then give them that. Use what you know: real "
     "facts, real names, a real recommendation and the reason for it. Never answer a "
@@ -415,7 +416,7 @@ _HEAVY = re.compile(
 
 
 #: "How old was he when he died" is about Neil Armstrong, not a loss of theirs.
-_HISTORY = re.compile(r"(?!.*\b(?:i|i'm|my|me|we|our)\b)\W*(?:(?:and|so|ok|okay|elaria)\W+)*(?:how|when|where|who|why|what|which|did|was|is)\b.*\b(?:he|she|they)\s+(?:just\s+)?died\b", re.IGNORECASE)
+_HISTORY = re.compile(r"(?!.*\b(?:i|i'm|my|me|we|our)\b)\W*(?:(?:and|so|ok|okay|(?:tiema|elaria))\W+)*(?:how|when|where|who|why|what|which|did|was|is)\b.*\b(?:he|she|they)\s+(?:just\s+)?died\b", re.IGNORECASE)
 
 
 def reads_heavy(*texts: str) -> bool:
@@ -506,6 +507,8 @@ SIMPLE_TURN_PATTERNS = (
     "are you up",
     "are you here",
     "hello",
+    "hi tiema",
+    "hey tiema",
     "hi elaria",
     "hey elaria",
 )

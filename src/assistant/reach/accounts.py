@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ReachAccount:
-    """A read-only external identity held by Elaria (never the owner)."""
+    """A read-only external identity held by Tiema (never the owner)."""
 
     account_id: str
     platform: str

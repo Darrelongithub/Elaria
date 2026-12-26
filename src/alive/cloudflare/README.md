@@ -1,4 +1,4 @@
-# Elaria alive layer on Cloudflare — owner runbook
+# Tiema alive layer on Cloudflare — owner runbook
 
 The always-on WhatsApp service: a Python Worker (`entry.py`) that receives
 Meta webhook events, applies the same quiet S-0 rules as the single-host

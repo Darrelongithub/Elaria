@@ -1,4 +1,4 @@
-"""Elaria's own browser window, for background jobs.
+"""Tiema's own browser window, for background jobs.
 
 A separate Chrome profile, driven over a private pipe (no network port another
 program could use). She sees a page as text plus numbered things to press.
@@ -419,10 +419,10 @@ def by_hand(profile: Path) -> int:
         print("There is no Chrome on this laptop.")
         return 1
     if os.path.lexists(profile / "SingletonLock"):
-        print("Elaria's browser is open. Close that window first, then run this again.")
+        print("Tiema's browser is open. Close that window first, then run this again.")
         return 1
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-    print("Sign in to what Elaria may use, such as YouTube, then close the window.\n"
+    print("Sign in to what Tiema may use, such as YouTube, then close the window.\n"
           "The sign-in stays on this laptop. Her jobs can then see that site as you.")
     return subprocess.run([chrome, f"--user-data-dir={profile}", "--password-store=basic", "--no-first-run",
                            "--no-default-browser-check", "--disable-sync", "https://www.youtube.com/feed/history"],

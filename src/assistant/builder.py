@@ -1,4 +1,4 @@
-"""Building things with an outside AI (Arena), with Elaria as the one in charge.
+"""Building things with an outside AI (Arena), with Tiema as the one in charge.
 
 She turns a loose wish into a full prompt with a checklist, the owner pastes it and
 downloads what comes back, and she tests that against the checklist and writes the
@@ -26,7 +26,7 @@ SITE = "https://arena.ai/"
 VERDICT = "verdict.json"
 BUILD = "build"
 _I = re.IGNORECASE
-_HEY = r"^\s*(?:(?:hey|ok|okay|elaria|please|so|now|and|yo|bro|alright)[\s,.]+)*"
+_HEY = r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|so|now|and|yo|bro|alright)[\s,.]+)*"
 _WHO = r"(?:arena(?:\s*(?:\.|dot)?\s*ai)?|the\s+arena)"
 START = re.compile(
     _HEY + rf"(?:(?:get|have|make|ask|tell|let)\s+{_WHO}\s+(?:to\s+)?(?:build|make|create|code|write|design)\s+(?:me\s+)?(?P<a>.+)|"

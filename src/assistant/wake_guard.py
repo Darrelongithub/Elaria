@@ -258,14 +258,17 @@ class OpenWakeWordModel:
     DEFAULT_HEAD_FRAMES = 16
 
     def __init__(self, head_path, melspec_path, embedding_path,
-                 sessions=None):
+                 sessions=None, also=""):
         self.path = str(head_path)
+        #: A second name to answer to, over the same embeddings.
+        self.also = str(also or "")
+        self._also = None
         self.melspec_path = str(melspec_path)
         self.embedding_path = str(embedding_path)
         self._sessions = sessions  # (melspec, embedding, head) for tests
 
     @classmethod
-    def load(cls, head_path, melspec_path, embedding_path):
+    def load(cls, head_path, melspec_path, embedding_path, also=""):
         for label, raw in (("keyword_model", head_path),
                            ("keyword_melspec_model", melspec_path),
                            ("keyword_embedding_model", embedding_path)):
@@ -283,7 +286,8 @@ class OpenWakeWordModel:
                 "wake word paused: onnxruntime is unavailable — run "
                 "`uv sync --extra voice`; energy fallback is not a wake "
                 "path") from exc
-        return cls(head_path, melspec_path, embedding_path)
+        also = str(also or "").strip()
+        return cls(head_path, melspec_path, embedding_path, also=also if also and Path(also).is_file() else "")
 
     def _load_sessions(self):
         if self._sessions is None:
@@ -301,6 +305,8 @@ class OpenWakeWordModel:
             self._sessions = (make(self.melspec_path),
                               make(self.embedding_path),
                               make(self.path))
+            if self.also:
+                self._also = make(self.also)
         return self._sessions
 
     @staticmethod
@@ -392,10 +398,10 @@ class OpenWakeWordModel:
             return 0.0
         head_s = self._load_sessions()[2]
         feed = feed_in[None, :, :].astype(np.float32)
-        out = head_s.run(
-            None, {self._input_name(head_s, "input"): feed})[0]
+        heads = [head_s] + ([self._also] if self._also is not None else [])
+        outs = [head.run(None, {self._input_name(head, "input"): feed})[0] for head in heads]
         try:
-            return max(0.0, min(1.0, float(np.asarray(out).flatten()[0])))
+            return max(0.0, min(1.0, max(float(np.asarray(out).flatten()[0]) for out in outs)))
         except (TypeError, ValueError, IndexError) as exc:
             raise KeywordModelUnavailable(
                 f"keyword model output unusable: {exc}") from exc
@@ -713,7 +719,7 @@ class TriggerRecord:
     pending_disposition: str = DISP_DISCARDED
     clip_saved: bool = False
     unsafe_energy: bool = False
-    phrase: str = "Elaria"
+    phrase: str = "Tiema"
 
     @property
     def discarded(self) -> bool:
@@ -809,7 +815,7 @@ class WakeGuard:
     showoff: object = None               # .status() -> {"active": bool}
     scorer: object = None                # VoiceScorer
     keyword_model: object = None
-    phrase: str = "Elaria"
+    phrase: str = "Tiema"
     now: object = None
     # SILENCE HOTFIX rule 2/3: the energy floor below which audio is silence
     # ([voice] silence_floor). The wake path's endpointing is the SAME shared
@@ -928,7 +934,8 @@ class WakeGuard:
                             + ", ".join(missing)
                             + ". There is no energy fallback and no half-armed "
                             "pipeline.")
-                    model = OpenWakeWordModel.load(head, melspec, embedding)
+                    model = OpenWakeWordModel.load(
+                        head, melspec, embedding, self.settings.get("keyword_model_also"))
                 else:
                     model = OnnxKeywordModel.load(self.settings.get("keyword_model"))
             if not isinstance(model, OnnxKeywordModel) and \
@@ -1110,7 +1117,7 @@ class WakeGuard:
         1. What was said AFTER the name is what is checked, with the silence
            cut off (defect 1: a word is too little to know a voice by). Only
            when too little followed is the name counted in: somebody who says
-           "Elaria" and waits used to be judged on the silence, and refused.
+           "Tiema" and waits used to be judged on the silence, and refused.
         2. A replayed / recorded / non-live window is a silent discard,
            exactly like an impostor (defect 3) — checked before any scoring
            call is even considered.

@@ -1,4 +1,4 @@
-"""Elaria — personal AI assistant (blueprint v29).
+"""Tiema — personal AI assistant (blueprint v29).
 
 Phase 0: daemon, Unix-socket IPC, `assist` CLI, Gemini client with cost
 ledger, mock/record/live fixture harness, persona governor skeleton, and

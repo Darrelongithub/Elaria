@@ -1,10 +1,10 @@
-"""Phone link — Elaria's side of the caelestia-connect sidecar.
+"""Phone link — Tiema's side of the caelestia-connect sidecar.
 
-caelestia-connect (GPL-3.0) runs beside Elaria as a PINNED SIDECAR and
+caelestia-connect (GPL-3.0) runs beside Tiema as a PINNED SIDECAR and
 speaks KDE Connect to the owner's Android phone. We speak to that sidecar
 over its local IPC socket and import NONE of its Python: LICENSE-DECIDES-
 METHOD says a copyleft dependency may be spoken to, never copied into
-Elaria's permissive tree. Nothing here imports, vendors or edits upstream.
+Tiema's permissive tree. Nothing here imports, vendors or edits upstream.
 
 Pinned upstream (contract IF-3 asks for tag + commit + sha256):
   repo    https://github.com/maylton/caelestia-connect
@@ -632,7 +632,7 @@ class PairingRegistry:
 
 
 class PhoneLink:
-    """Elaria's adapter for the caelestia-connect sidecar.
+    """Tiema's adapter for the caelestia-connect sidecar.
 
     The socket path is REQUIRED and comes from the configuration (hook
     request HR-E-2, contract IF-3): the adapter connects to the configured
@@ -721,7 +721,7 @@ class PhoneLink:
         store: Any = None,
         device: str | None = None,
     ) -> Any:
-        """Send an APPROVED draft. The only write path in Elaria.
+        """Send an APPROVED draft. The only write path in Tiema.
 
         The body and the recipient come from the STORED draft — never from
         the caller — so the sent body is the stored body by construction.

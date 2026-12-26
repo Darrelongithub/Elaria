@@ -1,6 +1,6 @@
 """Call her, get a tone, take your time. Then the voice lock.
 
-The owner's design (2026-12-24): anybody's "Elaria" gets her attention; whose
+The owner's design (2026-12-24): anybody's "Tiema" gets her attention; whose
 voice it was decides whether the request is acted on. So nothing here grants
 anything. It turns frames into three events, and `Daemon` does the rest:
 
@@ -213,7 +213,7 @@ class CallListener:
         self._heard += frame
         self._elapsed += FRAME_S
         if self._elapsed <= self._tone:
-            # Still talking when the tone is over: "Elaria, what time is it?"
+            # Still talking when the tone is over: "Tiema, what time is it?"
             self._straight_on = voice or (self._straight_on and self._silent < 0.2)
             self._silent = 0.0 if voice else self._silent + FRAME_S
         elif voice:

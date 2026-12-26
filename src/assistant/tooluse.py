@@ -111,11 +111,11 @@ def wants_job(reply: str) -> bool:
 
 
 #: "Remind me what I said about it" wants telling, not an alarm.
-_RECALL = re.compile(r"\W*(?:(?:elaria|ok|okay|so|and|please|can\s+you|could\s+you)\W+)*remind\s+me\s+(?:again\s+)?(?:what|who|when|why|how|where|which)\b(?!.*\b(?:at\s+\d|in\s+(?:\d+|an?)\s+(?:min|hour)|tomorrow|tonight))", re.IGNORECASE)
+_RECALL = re.compile(r"\W*(?:(?:(?:tiema|elaria)|ok|okay|so|and|please|can\s+you|could\s+you)\W+)*remind\s+me\s+(?:again\s+)?(?:what|who|when|why|how|where|which)\b(?!.*\b(?:at\s+\d|in\s+(?:\d+|an?)\s+(?:min|hour)|tomorrow|tonight))", re.IGNORECASE)
 
 
 _WORDS_ONLY = re.compile(
-    r"\W*(?:(?:elaria|ok|okay|so|and|now|please|can\s+you|could\s+you|just|actually)\W+)*(?:"
+    r"\W*(?:(?:(?:tiema|elaria)|ok|okay|so|and|now|please|can\s+you|could\s+you|just|actually)\W+)*(?:"
     r"(?:write|draft|compose|word)\s+(?:(?:me|him|her|them|us)\s+)?(?:an?\s+|the\s+|some\s+)?(?:\w+\s+){0,2}?(?:message|text|reply|apology|caption|tweet|note|birthday\s+wish)\b(?!.*\b(?:send|whatsapp|gmail|file|document|save)\b).*|"
     r"(?:make|keep)\s+(?:it|that)\s+(?:(?:a\s+(?:bit|little|lot)|much|way|even|sound|more|less)\s+)*(?:nicer|kinder|shorter|longer|funnier|softer\s+in\s+tone|simpler|clearer|better|ruder|harsher|politer|polite|formal|casual|friendly|"
     r"serious|funny|short|simple|professional|angry|sweet|romantic))\W*", re.IGNORECASE)

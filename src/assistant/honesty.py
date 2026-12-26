@@ -273,7 +273,7 @@ NO_PATH: tuple[NoPath, ...] = (
 _BY_ID = {item.id: item for item in NO_PATH}
 
 _POLITE = re.compile(
-    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|elaria|ellaria|just|"
+    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|(?:tiema|elaria)|ellaria|just|"
     r"quickly|tafadhali|naomba)[\s,]+)*"
     r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:(?:please|also|just|quickly)\s+)*|"
     r"i\s+(?:need|want|would\s+like|'?d\s+like)\s+you\s+to\s+|"

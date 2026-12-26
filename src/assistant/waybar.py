@@ -49,7 +49,7 @@ from .presence import format_device_line
 def format_waybar(status: dict) -> dict:
     """Daemon status dict → Waybar custom-module JSON."""
     if not status.get("running"):
-        return {"text": "○ Elaria down", "class": "down",
+        return {"text": "○ Tiema down", "class": "down",
                 "tooltip": "assistd is not running — systemctl --user start assistant"}
     mode = status.get("mode", "idle")
     classes = [mode]
@@ -95,7 +95,7 @@ def format_waybar(status: dict) -> dict:
         suffix = " ·wants to talk"
     last = status.get("last_transcript") or {}
     tooltip_lines = [
-        f"Elaria — {mode_label} (gemini: {status.get('gemini_mode')})",
+        f"Tiema — {mode_label} (gemini: {status.get('gemini_mode')})",
         (f"uptime {status.get('uptime_s', 0):.0f}s · live calls today: "
          f"{status.get('quota_today_live_calls', 0)}"),
     ]
@@ -136,7 +136,7 @@ def format_waybar(status: dict) -> dict:
     if last.get("snippet"):
         tooltip_lines.append(f"last: “{last['snippet']}”")
     return {
-        "text": f"{glyph} Elaria{suffix}",
+        "text": f"{glyph} Tiema{suffix}",
         "alt": mode_label,
         "class": classes,
         "tooltip": "\n".join(tooltip_lines),

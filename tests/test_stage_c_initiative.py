@@ -288,7 +288,7 @@ def test_the_knock_signal_has_its_own_identity_and_is_never_borrowed(config, mon
                        "urgency": "normal"}, class_mode=False)
     assert out["notification"] is True
     assert calls and calls[0][0] == "notify-send"
-    assert "-a" in calls[0] and "Elaria · knock" in calls[0]
+    assert "-a" in calls[0] and "Tiema · knock" in calls[0]
 
     # The source makes abuse structural: `knock_signal.emit` exists only in the
     # two knock handlers, so no error/completion/system path can call it.

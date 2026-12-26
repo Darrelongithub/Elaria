@@ -24,7 +24,7 @@ from pathlib import Path
 from .workings import in_figures
 
 _I = re.IGNORECASE
-_LEAD = r"^\s*(?:(?:hey|ok|okay|elaria|please|and|so|also|but|bro|yo)[\s,]+)*"
+_LEAD = r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|and|so|also|but|bro|yo)[\s,]+)*"
 _HOW = (r"(?:call|say|ask|tell|use|give|make|answer|reply|talk|speak|add|keep|read|check|start|end|repeat|mention|be|write|save|"
         r"explain|swear|joke|include|round|put|show|greet|remind me of|sound|laugh|apologi[sz]e|finish)")
 _RULE = re.compile(
@@ -53,7 +53,7 @@ _MOST = 30
 def plain(text: str) -> str:
     """How two sayings are compared: words only, without her name or a please."""
     words = re.findall(r"[\w']+", text.lower().replace("’", "'"))
-    return " ".join(w for w in words if w not in ("elaria", "please", "hey", "ok", "okay", "yo", "bro"))
+    return " ".join(w for w in words if w not in ("tiema", "elaria", "please", "hey", "ok", "okay", "yo", "bro"))
 
 
 #: Asks for a change from wherever it is now.

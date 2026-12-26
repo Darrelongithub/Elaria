@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 # Updated only with a committed release, alongside the handoff's installer checksum.
-PINS = {'native_launch.py': '1f575357774f3eade4fdf7cdc69ee36f2f3998ff94c61f77ab84f28bcbf56bb8', 'native_window.py': 'e29800e8201e00b34b3d9c73af6b700f085da6ed50c69dcacbe16c0d4aa4771e', 'elaria-console-launch.sh': '1a7a54a763039d296111c6ebd843b2f9f79f6152d595ae71fb4ea18293fb0413'}
+PINS = {'native_launch.py': '9e28e399a7d1b977b432c794ce350c5f430071a45fe5bf5dfbf80ed9a35f29fd', 'native_window.py': '7e3cea6b5894cdfa1439fc06fd9d932302a6b1fbbc519f5ed9beefc4f3be5a2a', 'elaria-console-launch.sh': '8d6ce2df7fc4d235fcb59559c5efc988a77e01fe4d81c104a1d68a8b85350488'}
 OWNER_HOME = Path('/home/darrel')
 BIND_TARGET = OWNER_HOME / '.config/hypr/elaria-console-launch.sh'
 

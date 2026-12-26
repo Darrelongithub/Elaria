@@ -60,7 +60,7 @@ def home_town() -> str:
 
 
 def _get(url: str, **asked) -> dict:
-    request = urllib.request.Request(f"{url}?{urlencode(asked)}", headers={"User-Agent": "Elaria"})
+    request = urllib.request.Request(f"{url}?{urlencode(asked)}", headers={"User-Agent": "Tiema"})
     with urllib.request.urlopen(request, timeout=6) as reply:
         return json.loads(reply.read(200_000))
 

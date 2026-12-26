@@ -1,6 +1,6 @@
 """WhatsApp messages from this laptop, through WhatsApp's own web page.
 
-Elaria keeps a browser window of her own for it, with its own login, so the
+Tiema keeps a browser window of her own for it, with its own login, so the
 user's browser is never touched. A message goes out only after the user has
 seen who it is for and said yes; Send is pressed once and never retried.
 Numbers live in one private local file and are never sent to a model.

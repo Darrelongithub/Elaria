@@ -1,4 +1,4 @@
-// Local-only Node harness for the Elaria Arena Link prototype.
+// Local-only Node harness for the Tiema Arena Link prototype.
 //
 // Runs the REAL service_worker.js and content_adapter.js in SEPARATE vm
 // contexts (worker globals != page globals), with a chrome.scripting

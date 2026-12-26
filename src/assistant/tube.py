@@ -18,7 +18,7 @@ from .browser import Refused
 
 _I = re.IGNORECASE
 _ASK = re.compile(
-    r"^\s*(?:(?:hey|ok|okay|elaria|please|so|now|can you|could you|i want you to)[\s,.]+)*(?:open\s+(?:up\s+)?(?P<at>you\s?tube)\s+(?:and|then)\s+)?"
+    r"^\s*(?:(?:hey|ok|okay|(?:tiema|elaria)|please|so|now|can you|could you|i want you to)[\s,.]+)*(?:open\s+(?:up\s+)?(?P<at>you\s?tube)\s+(?:and|then)\s+)?"
     r"(?:play|put\s+on)\s+(?:for\s+)?(?:me\s+)?(?P<what>.+?)(?P<on>\s+(?:on|from|in)\s+(?:my\s+)?you\s?tube)?(?:\s+(?:please|for me|now))*[\s.!?]*$", _I)
 _ANYTHING = re.compile(r"^(?:something|anything|whatever|some|a|any)?\s*(?:really\s+)?(?:good|nice|random|cool|interesting|fun|new|else|i(?:'d| would| might)? like)?\s*(?:video|videos|to watch)?$", _I)
 #: These want a look at more than a page of results.

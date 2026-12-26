@@ -105,7 +105,7 @@ def test_fallback_script_enforces_signal_only_notification_and_600s_rate_limit(t
     assert len(notified) == 1
     assert "secret-board-meeting" not in notified[0]
     assert str(doc_txt) not in notified[0]
-    assert "The console is unavailable. Elaria is still listening" in notified[0]
+    assert "The console is unavailable. Tiema is still listening" in notified[0]
     opened = open_log.read_text(encoding="utf-8").splitlines()
     assert opened == [str(doc_txt)]
 

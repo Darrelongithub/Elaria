@@ -17,7 +17,7 @@ Hard rules enforced here, in code:
   is ``graph.facebook.com`` (override for tests only);
 * the S-0 concierge is the only responder; there is no LLM client config
   and no model tier anywhere in this file — the alive layer must never
-  grow an LLM (Elaria's rules AND the 15 Jan 2026 Meta policy);
+  grow an LLM (Tiema's rules AND the 15 Jan 2026 Meta policy);
 * utility templates are capped in code (``max_templates_per_day``);
 * T1 allowlist comes from the laptop export, never typed by hand here.
 """

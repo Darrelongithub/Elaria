@@ -1,5 +1,5 @@
 [Unit]
-Description=Elaria console panel (Quickshell, one shared conversation)
+Description=Tiema console panel (Quickshell, one shared conversation)
 After=graphical-session.target assistant.service
 PartOf=graphical-session.target
 # §4.4: same hardening as assistant.service — a start-limit hit stops the unit

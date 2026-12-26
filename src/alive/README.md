@@ -1,12 +1,12 @@
-# Elaria Alive Layer — `src/alive/`
+# Tiema Alive Layer — `src/alive/`
 
-**Deterministic · LLM-free · authority-free.** "Elaria's voicemail that can
+**Deterministic · LLM-free · authority-free.** "Tiema's voicemail that can
 also ring you." It holds stated-commitment reminders, an append-only
 instruction inbox, and its own identity — and it can do five verbs and no
 others: *remind*, *receive*, *acknowledge-as-queued*, *queue*, and (for
 strangers) *converse-and-collect-a-proposal* under zero authority.
 
-It is NOT full Elaria. It has no model, no tools, no memory of the owner, no
+It is NOT full Tiema. It has no model, no tools, no memory of the owner, no
 way to act. Everything it writes is a signed, immutable, hash-named
 envelope; the laptop verifies and replays instructions through the normal
 `cloud_queue` → `awaiting_approval` → spoken-yes path. If the host is
@@ -51,11 +51,11 @@ holds the owner's keys.
    API + S-0 templates (the owner updates the SIM registration themselves;
    keep-alive is theirs).
 2. Create the Meta Business portfolio, WABA, and the dedicated number
-   under Fork 4 (Elaria's own asset). Set the Meta **spend limit** to the
+   under Fork 4 (Tiema's own asset). Set the Meta **spend limit** to the
    minimum. Create a **System User** token scoped to that one WABA.
-3. Create **Elaria's own Google account**, one folder `elaria-sync/`,
+3. Create **Tiema's own Google account**, one folder `elaria-sync/`,
    shared read/write to the owner's account. The host's rclone remote
-   uses Elaria's token pinned to that folder; the laptop's uses the
+   uses Tiema's token pinned to that folder; the laptop's uses the
    owner's token pinned to the same folder (`root_folder_id`).
 4. Submit the four S-0 utility templates (`python -m alive.provision templates`)
    in WhatsApp Manager (`elaria_meeting_v1`, `elaria_deadline_v1`,
@@ -99,7 +99,7 @@ No acting, no sending as the owner, no spending (template cap in code),
 no editing anything, no voice, no LLM, no interpreting the owner. Every
 action happens on the laptop, after her spoken yes. A stranger who talks
 her into something gets a proposal envelope labelled `stranger`, read
-aloud by full Elaria, and nothing else.
+aloud by full Tiema, and nothing else.
 
 ## Delivery, privacy and spending rules
 

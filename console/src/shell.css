@@ -6,7 +6,7 @@
   /* semantic palette: colour carries meaning, never decoration ---------- */
   --bg:      #06050b;
   --ink:     #ffffff;   /* the owner's own words. pure white, no token colouring */
-  --her:     #62e39b;   /* Elaria only */
+  --her:     #62e39b;   /* Tiema only */
   --name:    #ff8a2b;   /* speaker names, section headings, labels */
   --num:     #f0a24b;   /* numbers and units */
   --sys:     #79bde0;   /* machine lines */

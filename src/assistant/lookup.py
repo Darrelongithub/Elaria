@@ -17,7 +17,7 @@ from .weather import _get
 from .workings import in_figures
 
 _I = re.IGNORECASE
-_POLITE = r"^\s*(?:(?:hey|ok|okay|so|and|elaria|please|can you|could you|quickly)[\s,.]+)*"
+_POLITE = r"^\s*(?:(?:hey|ok|okay|so|and|(?:tiema|elaria)|please|can you|could you|quickly)[\s,.]+)*"
 _LOOK = re.compile(_POLITE + r"(?:look\s+up|search\s+(?:up|(?:the\s+)?(?:web|internet)\s+for|online\s+for)|check\s+online(?:\s+for)?|find\s+out)\s+(?P<q>.{3,200}?)[\s.?!]*$", _I)
 _LIVE = re.compile(
     _POLITE + r"(?P<q>(?:what(?:'s|s|\s+is|\s+are)|how\s+much\s+(?:is|are|does)|tell\s+me|give\s+me)\s+(?:the\s+)?(?:.{0,40}\b)?(?:price\s+of|cost\s+of|exchange\s+rate|(?:stock|share|fuel|petrol)\s+prices?|"
@@ -106,7 +106,7 @@ def news_wanted(text: str) -> str | None:
 
 
 def _feed(url: str) -> str:
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Elaria"}), timeout=6) as reply:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Tiema"}), timeout=6) as reply:
         return reply.read(600_000).decode("utf-8", "replace")
 
 

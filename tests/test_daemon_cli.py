@@ -23,7 +23,7 @@ def test_socket_is_owner_only(config, running_daemon):
 
 def test_status_cost_ack_over_ipc(config, running_daemon):
     status = call(config.socket_path, "status")
-    assert status["running"] and status["name"] == "Elaria"
+    assert status["running"] and status["name"] == "Tiema"
     assert status["gemini_mode"] == "mock"
 
     started = time.monotonic()
