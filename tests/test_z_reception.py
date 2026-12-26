@@ -48,7 +48,7 @@ def test_an_assistants_answer_goes_through(said):
 def test_a_bad_answer_is_replaced_and_he_is_still_asked(tmp_path):
     desk, made = desk_at(tmp_path, "Yeah he's free, come over!")
     assert desk.hear("a", ["is sam free"], "Brian") == (ASK_FIRST, True)
-    assert len(made) == 2 and desk.waiting()[0][1]["name"] == "Brian"
+    assert len(made) == 3 and desk.waiting()[0][1]["name"] == "Brian"
 
 
 @pytest.mark.parametrize("broken", [None, "raw:not json", ""])
@@ -335,11 +335,13 @@ async def test_swahili_guests_are_answered_by_the_model_that_speaks_it(config, m
     from types import SimpleNamespace
 
     from assistant.daemon import Daemon
-    d, used = Daemon(config), []
+    d, used, down = Daemon(config), [], []
     monkeypatch.setattr(d, "config", SimpleNamespace(gemini_mode="live"))
 
     async def gemini(*a, **k):
         used.append("gemini")
+        if down:
+            raise RuntimeError("busy")
         return SimpleNamespace(text="g")
 
     async def groq(*a):
@@ -348,5 +350,11 @@ async def test_swahili_guests_are_answered_by_the_model_that_speaks_it(config, m
     d._generate, d._receptionist = gemini, SimpleNamespace(at_once=groq, brains=(1,))
     for said in ("sam ako wapi", "is sam free"):
         await d._reception_words(f"Them: is he free? -> style\n\nTHE CHAT SO FAR:\nThem: {said}\n\nAnswer with JSON")
-    assert used == ["gemini", "groq"]
+    assert used == ["gemini", "gemini"]         # the one with the wit, whatever the language
+    down.append(1)
+    assert await d._reception_words("THE CHAT SO FAR:\nThem: is sam free\n\nAnswer with JSON") == "q" and used[-1] == "groq"
+    used.clear()
+    with pytest.raises(RuntimeError):           # the backup writes nonsense in Swahili
+        await d._reception_words("THE CHAT SO FAR:\nThem: sam ako wapi\n\nAnswer with JSON")
+    assert "groq" not in used
     d.store.close()

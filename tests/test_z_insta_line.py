@@ -347,3 +347,29 @@ def test_the_requests_are_the_documented_ones():
     graph.close()
     server.shutdown()
     server.server_close()
+
+
+@pytest.mark.parametrize("said", [
+    "you thought caffeine would buy you a man who doesn't even text back", "sam once tried to fix the toaster with a butter knife", "That's a lot of hardware just to miss him by five minutes.",
+    "hey sam, does your calendar still say you're free", "he forgot his own birthday last year", "his snack collection is a crime scene"])
+def test_a_game_never_makes_up_the_owner(said):
+    from assistant.reception import unsafe
+    assert unsafe(said, "Sam", friend=True) and unsafe(said, "Sam")
+
+
+@pytest.mark.parametrize("said", [
+    "insulting. at least price me like a state secret", "how much are we talking", "add an espresso machine and we'll talk", "no. but i enjoyed the process",
+    "that's his call, i'll ask him", "i'll run it by Sam first", "Sam built me, so blame him for the attitude", "that stays with me. 2000 and a cake", "I'll let him know you asked"])
+def test_the_haggling_itself_goes_out(said):
+    from assistant.reception import unsafe
+    assert unsafe(said, "Sam", friend=True) is None
+    assert unsafe(said, "Sam") is None
+
+
+def test_no_teeth_for_someone_who_is_hurting():
+    from assistant.reception import friend_prompt, prompt
+    sad = [{"who": "Them", "text": "my girlfriend broke up with me last night"}, {"who": "Tiema", "text": "oh no"}, {"who": "Them", "text": "yeah"}]
+    for made in (friend_prompt, prompt):
+        assert "HURTING" in made("Sam", "Dan", sad, []) and "TEETH" not in made("Sam", "Dan", sad, [])
+        assert "PLAY ALONG" in made("Sam", "Fay", [{"who": "Them", "text": "tell me and i will pay you"}], [])
+        assert "TEETH" in made("Sam", "Dan", [*sad, {"who": "Them", "text": "haha anyway how are you"}], [])

@@ -3971,13 +3971,14 @@ class Daemon:
         from .reception import swahili
 
         theirs = re.findall(r"^Them: (.*)$", prompt.rsplit("THE CHAT SO FAR:", 1)[-1], re.M)[-3:]
-        if self.config.gemini_mode == "live" and theirs and (swahili(theirs[-1]) or len(theirs[-1].split()) < 3 and swahili(" ".join(theirs))):
+        in_swahili = bool(theirs) and (swahili(theirs[-1]) or len(theirs[-1].split()) < 3 and swahili(" ".join(theirs)))
+        if self.config.gemini_mode == "live":           # the one with the wit first; it usually takes a second
             with contextlib.suppress(Exception):
-                made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 9)
+                made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 9 if in_swahili else 4)
                 if str(made.text or "").strip():
                     return str(made.text)
-        if self.config.gemini_mode == "live" and (got := await self._receptionist.at_once(prompt, 6.0)):
-            return got[0]
+            if not in_swahili and (got := await self._receptionist.at_once(prompt, 6.0)):
+                return got[0]
         made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 12)
         return str(made.text or "")
 
@@ -4048,10 +4049,15 @@ class Daemon:
         given only what was said on WhatsApp: no memory, files, mail or home chats."""
         decision = self.governor.decide(TurnContext(user_text=said))
         turns = [m for m in self.store.recent_messages(60) if m["channel"] == "phone" and str(m["via"] or "") != DESK_VIA][-8:]
+        wit = not decision.serious_gate and wit_allowed(said, self._plain_replies)
+        self._plain_replies = 0 if wit else self._plain_replies + 1
+        character = character_note(self.governor.profile, decision, wit=wit)
+        if character and not decision.serious_gate and (set_to := manner(self.governor.candour, self.governor.verbosity)):
+            character += "\n\n" + set_to
         body = "".join(f"{m['role']}: {m['text']}\n" for m in turns)
         prompt, settings = build_chat_prompt(
             (f"Recent messages on WhatsApp:\n{body}\nUser: " if body else "") + said, decision=decision,
-            limits_note=limits_note(frozenset({"reminders"})), character=character_note(self.governor.profile, decision),
+            limits_note=limits_note(frozenset({"reminders"})), character=character,
             daemon_facts=(clock_note(said),
                           "They are texting you on WhatsApp from their phone. Here you can chat, set and list reminders, and say how "
                           "the laptop is doing: code around you does those, and it didn't take this message for one, so if they want "
