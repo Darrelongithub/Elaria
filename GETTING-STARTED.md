@@ -56,6 +56,7 @@ systemctl --user is-active assistant     # must say active
 | --- | --- | --- |
 | Semantic embeddings beyond the hashing baseline | `uv sync --extra embeddings` | model assets; larger ML stack |
 | Speaker diarization post-pass | `uv sync --extra diarize` | model access/assets; channel diarization works without it |
+| Finding and circling words on the screen | `uv sync --extra sight` | RapidOCR; about 6 MB of models on first use, then all local |
 | Wake keyword inference | `uv sync --extra voice` | a real owner `.onnx` model and external ECAPA scorer; **paused at 0 takes** |
 
 Repeat the desired extra flags on subsequent syncs to keep optional shelves

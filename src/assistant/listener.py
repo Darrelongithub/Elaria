@@ -105,13 +105,32 @@ _HER_NAME = frozenset({"alaria", "ellaria", "hilaria", "hillaria", "ilaria", "il
                        "elariah", "elarya", "eliria", "aleria", "eleria", "olaria"})
 
 
+_HER_NEW_NAME = frozenset({"tima", "tiemma", "tiyema", "teema", "teemma", "tiama", "tema", "teama", "tama"})
+
+
+#: What the voice is handed for her name. "Tiema" comes out as "Tima" about half
+#: the time, even when told how to say it; this never did (2026-12-26).
+_SAID = "Tee-Emma"
+_SAID_BACK = re.compile(r"\b(?:tee|t|ti)\W{0,2}emm?ah?\b|\bt\W{0,2}m(?:\W{0,2}[ai])?\b\.?|\bt-?e-?m-?a\b|\btemma\b", re.IGNORECASE)
+
+
+def say_as(text: str) -> str:
+    """`text` spelled the way the voice must read it."""
+    return re.sub(r"\bTiema\b", _SAID, text, flags=re.IGNORECASE)
+
+
+def as_written(source: str, heard: str) -> str:
+    """`heard` with her name spelled properly, where `source` has it."""
+    return _SAID_BACK.sub("Tiema", heard) if heard and re.search(r"\btiema\b", source, re.IGNORECASE) else heard
+
+
 def _alike(a: str, b: str) -> bool:
     """Could these be the same sounds spelled two ways? ("Darrel" / "Darryl")
 
     Spelling likeness alone is not enough: "Thursday" and "Tuesday", or "moved"
     and "removed", look alike and mean different things.
     """
-    if a == b or (a == "elaria" and b in _HER_NAME):
+    if a == b or (a == "elaria" and b in _HER_NAME) or (a == "tiema" and b in _HER_NEW_NAME):
         return True
     if a in _CRITICAL or b in _CRITICAL or min(len(a), len(b)) < 4:
         return False
@@ -123,8 +142,30 @@ def _letters(text: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", str(text or "")).casefold())
 
 
+#: Kiswahili verbs carry their subject and tense in front: ni-me-fungua.
+_SW_VERB = re.compile(r"(?:ni|u|a|tu|m|wa|i|ya|ki|vi)(?:na|ta|me|li|nge|ki)[a-z]{3,}|(?:si|ha|hai|hatu|hawa|hu)(?:ta|ja|ku)[a-z]{3,}")
+_SW_WORDS = frozenset("sawa ni na ya wa kwa za la cha si yako yangu tu pia sana vizuri poa mambo".split())
+
+
+def is_swahili(text: str) -> bool:
+    """Mostly Kiswahili, so English ears would mishear it."""
+    from .cleanup import SW_MARKERS
+
+    words = re.findall(r"[a-z]+", str(text or "").lower())
+    hits = sum(w in SW_MARKERS or w in _SW_WORDS or bool(_SW_VERB.fullmatch(w)) for w in words)
+    return len(words) >= 2 and hits >= 2 and hits / len(words) >= 0.4
+
+
+def same_swahili(source: str, heard: str) -> bool:
+    """The small model hears the sounds well (0.92 to 1.0 measured) and puts the
+    spaces anywhere, so the letters are compared. An answer instead of a reading
+    shares about half of them."""
+    return SequenceMatcher(None, _letters(source), _letters(heard), autojunk=False).ratio() >= 0.88
+
+
 def same_speech(source: str, heard: str) -> tuple[bool, str]:
     """Is `heard` a listener's account of someone reading `source` aloud?"""
+    heard = as_written(source, heard)
     want, got = spoken_words(source), spoken_words(heard)
     if not want or not got:
         return False, "nothing to compare"
@@ -146,6 +187,20 @@ def same_speech(source: str, heard: str) -> tuple[bool, str]:
     if odd > allowed:
         return False, f"{odd} words sounded different"
     return True, "the same words, spelled by ear"
+
+
+def listen_for(listener, pcm: bytes, sample_rate: int, good) -> str | None:
+    """A quick listen, and a full one unless `good` already likes what it heard.
+
+    The quick one mishears short clips. It only ever saves time on a yes; it
+    never decides a no.
+    """
+    quick = getattr(listener, "quick", None)
+    if quick is not None:
+        heard = quick(pcm, sample_rate)
+        if heard and good(heard):
+            return heard
+    return listener.hear(pcm, sample_rate)
 
 
 class LocalListener:
@@ -174,7 +229,22 @@ class LocalListener:
                     self._why = f"{type(exc).__name__}: {exc}"[:160]
         return self._model
 
-    def hear(self, pcm: bytes, sample_rate: int) -> str | None:
+    #: Knows Kiswahili; loaded the first time she speaks it.
+    _polyglot: LocalListener | None = None
+
+    def hear_swahili(self, pcm: bytes, sample_rate: int) -> str | None:
+        if self._polyglot is None:
+            self._polyglot = LocalListener()
+            self._polyglot.model_name, self._polyglot.language = "base", "sw"
+        return self._polyglot.hear(pcm, sample_rate)
+
+    language = "en"
+
+    def quick(self, pcm: bytes, sample_rate: int) -> str | None:
+        """`hear` in under half the time, and wrong more often: see `listen_for`."""
+        return self.hear(pcm, sample_rate, trim=True)
+
+    def hear(self, pcm: bytes, sample_rate: int, *, trim: bool = False) -> str | None:
         """What the audio says, or None when this machine cannot listen."""
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as out:
@@ -187,15 +257,29 @@ class LocalListener:
             if model is None:
                 return None
             try:
+                seconds = len(pcm) / 2 / sample_rate
+                self._look_only_at(model, seconds if trim else 30.0)
                 segments, _info = model.transcribe(
-                    io.BytesIO(buffer.getvalue()), language="en", beam_size=1,
+                    io.BytesIO(buffer.getvalue()), language=self.language, beam_size=1,
                     without_timestamps=True, condition_on_previous_text=False,
                     temperature=0.0, chunk_length=10 if len(pcm) < sample_rate * 18
-                    else None)
+                    else None,
+                    max_new_tokens=int(seconds * 7) + 8 if trim else None)
                 return " ".join(str(s.text).strip() for s in segments).strip()
             except Exception as exc:
                 self._why = f"{type(exc).__name__}: {exc}"[:160]
                 return None
+
+    #: Silence kept after the speech, and the least it can make sense of.
+    TAIL_S, LEAST_S = 2.0, 7.0
+
+    def _look_only_at(self, model, seconds: float) -> None:
+        """Skip the padding: the encoder is handed 30 s however short the clip is."""
+        encode = getattr(type(model), "encode", None)
+        if encode is None:                      # a stand-in without an encoder
+            return
+        frames = min(3000, int(max(self.LEAST_S, seconds + self.TAIL_S) * 50) * 2)
+        model.encode = lambda features: encode(model, features[..., :frames])
 
     @property
     def available(self) -> bool:

@@ -47,6 +47,12 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
     root = tmp_path / "files"
     root.mkdir(exist_ok=True)
     return [
+        ["browser"],
+        ["chrome"],
+        ["mail", "connect"],
+        ["mail", "accounts"],
+        ["instagram", "status"],
+        ["vault", "status"],
         ["doctor", "--json"],
         ["relay", "arm", "--file", str(tmp_path / "missing-relay.json"), "--confirm"],
         ["relay", "status"],
@@ -156,6 +162,9 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
         ["hotword", "start"],
         ["hotword", "start", "--unsafe-energy-test"],
         ["hotword", "enroll"],
+        ["hotword", "learn"],
+        ["conversation"],
+        ["lock"],
         ["hotword", "stop"],
         ["hotword", "purge"],
         ["dictate"],
@@ -208,6 +217,10 @@ def test_every_cli_subcommand_entry_point_is_alive(tmp_path, capsys,
     monkeypatch.setattr("builtins.input", lambda *a, **k: "")
     # Never the real microphone, and never the owner's voiceprint.
     monkeypatch.setattr("assistant.cli._record_pcm", lambda config, seconds: b"\0" * 192000)
+
+    # Never a real window, nor the owner's real Chrome.
+    monkeypatch.setattr("assistant.chrome_link.install", lambda line, **k: None)
+    monkeypatch.setattr("assistant.browser.Browser.program", staticmethod(lambda: None))
 
     table = _smoke_table(tmp_path)
     for argv in table:

@@ -1,4 +1,4 @@
-"""Draft store — the approval gate between Elaria and the owner's phone.
+"""Draft store — the approval gate between Tiema and the owner's phone.
 
 Contract IF-1 (owner: E) plus the owner's 2026-11-17 amendment. A draft is
 the unit of "a message that might reach the phone": it is created ``pending``,

@@ -273,7 +273,7 @@ NO_PATH: tuple[NoPath, ...] = (
 _BY_ID = {item.id: item for item in NO_PATH}
 
 _POLITE = re.compile(
-    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|elaria|ellaria|just|"
+    r"^\s*(?:(?:please|hey|hi|ok|okay|now|also|then|and|so|(?:tiema|elaria)|ellaria|just|"
     r"quickly|tafadhali|naomba)[\s,]+)*"
     r"(?:(?:can|could|will|would)\s+(?:you|u)\s+(?:(?:please|also|just|quickly)\s+)*|"
     r"i\s+(?:need|want|would\s+like|'?d\s+like)\s+you\s+to\s+|"
@@ -311,7 +311,8 @@ def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
         ask = sentence[_POLITE.match(sentence).end():]
         for item in NO_PATH:
             if item.request.match(ask):
-                reply = _NOT_UNDERSTOOD if item.id in able else item.reply
+                reply = item.reply if item.id not in able else (
+                    _NOT_THAT_TO_FILES if item.id == "files" and _TO_FILES.match(ask) else _NOT_UNDERSTOOD)
                 return Refusal(item.id, reply, len(sentences) == 1)
             if item.swahili is not None and item.swahili.match(ask):
                 reply = _NOT_UNDERSTOOD_SW if item.id in able else item.reply_sw
@@ -319,6 +320,9 @@ def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
     return None
 
 
+_TO_FILES = re.compile(r"(?:delete|remove|erase|trash|move|copy|duplicate|zip|unzip|back\s?up)\b", re.I)
+_NOT_THAT_TO_FILES = ("I didn't catch which file, so nothing was touched. I do one at a time: "
+                      "\"delete the file\" or \"move\", then its name. I can't copy or zip files.")
 _NOT_UNDERSTOOD = ("I couldn't work out exactly what to do there, so I did nothing. "
                    "Try it shorter, like \"open Firefox\", \"volume 30\" or "
                    "\"remind me at 5 to call mum\".")
@@ -333,15 +337,41 @@ def limits_note(able=frozenset()) -> str:
         "The program around you, not you, finds, lists and opens files, folders, "
         "projects and apps, changes sound and brightness, plays or pauses media, takes "
         "screenshots and sets reminders. It did not recognise this message as one of "
-        "those. Never say you lack access to files. If the user wants one of those, "
+        "those. Never say you lack access to files or can't set reminders. If the user wants one of those, "
         "say how to ask, for example \"find my essay\" or \"open Firefox\". "
-        if able else "")
+        if "files" in able else "")
+    if "files" in able:
+        limits = limits.replace("change laptop settings, power the laptop off, ", "")
+        handled += ("It renames one file when asked, for example \"rename budget.xlsx to budget 2026\". "
+                    "It also moves one file to a folder (\"move budget.xlsx to documents\") and trashes one after a yes "
+                    "(\"delete the file budget.xlsx\"). It can't copy files, or change folders or many files at once. "
+                    "Never tell the user to ask \"the system\" or \"the program\": they are talking to you, so give the "
+                    "words to say to you, or say plainly that you can't. ")
+        handled += ("It also reads the battery, storage, memory and heat, switches Wi-Fi and Bluetooth, and locks, "
+                    "restarts or shuts down the laptop when asked. ")
+    if "screen" in able:
+        handled += ("It also presses buttons, types, scrolls and moves windows when asked, "
+                    "for example \"click Save\" or \"in the calculator, work out 12 times 9\". "
+                    "It can read the words on the screen and circle one when asked, for example "
+                    "\"circle the word total\". Never say the screen can't be seen; say how to ask. ")
+    if "whatsapp" in able:
+        limits = limits.replace("send emails, texts, WhatsApps or any message",
+                                "send emails, SMS or messages on other apps")
+        handled += ("It sends WhatsApp messages after the user says yes, for example "
+                    "\"WhatsApp Mum: I'm on my way\". ")
+    if "live info" in able:
+        handled += ("It also looks up news, prices, exchange rates, scores and the weather on the web when asked, for example "
+                    "\"what's the price of bitcoin\" or \"look up the next F1 race\". You have no results in front of you now, "
+                    "so never state a live figure yourself; say how to ask. ")
+    if handled:
+        handled += "Bring none of this up unless this message asks for one of them. "
     return handled + (
         "WHAT YOU CANNOT DO: your reply is only text; writing it performs no "
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "
         "check or follow up on anything later. Never say or imply that you did, "
         "are doing or will do any of these, and never invent a live fact. If "
-        "asked, say plainly that you can't do it yet. If you don't know "
+        "asked, say plainly that you can't do it yet. Words you can always give: asked to "
+        "write or draft a message, reply with the message itself, ready to send, and nothing about sending. If you don't know "
         "something about the user, say you don't know."
     )
 
@@ -379,6 +409,9 @@ _NEGATED = re.compile(
 _CLAIM_DID = re.compile(
     rf"\bi(?:'ve|’ve|\s+have)?\s+(?:already\s+|just\s+|now\s+|also\s+|gone\s+ahead\s+and\s+)*"
     rf"(?:{_DID})\b", _I)
+_CLAIM_DID_SW = re.compile(
+    r"\b(?:ni(?:me|li|sha|mesha)|tume)(?:i|ki|vi|li|u|ya|zi|m|ku|wa)?(?:fungua|funga|wekea|weka|tumia\s+(?=(?:e-?mail|barua|ujumbe|meseji|message|text|file|faili|picha|hiyo|hii))|tuma|pangia|andikia|tafutia|washa|zima|futa|cheza|"
+    r"hifadhi|lipa|nunua|pigia|ongeza|punguza|badilisha)\b", _I)
 _CLAIM_STATE = re.compile(
     r"\b(?:your|the|an?|that|it|this)(?:'s|’s)?\s+(?:[\w:'’.-]+\s+){0,5}?"
     r"(?:is|are|was|were|has\s+been|have\s+been|'s)?\s*(?:now\s+|all\s+|already\s+|"
@@ -388,6 +421,9 @@ _BARE_DONE = re.compile(
     r"on\s+it|will\s+do|consider\s+it\s+done|right\s+away|taken\s+care\s+of|"
     r"imefanyika|nimeweka|nimetuma|tayari)\b"
     r"(?=\W*$|\s+(?:for|at|to|it|that|your|the|up|down|off|on|by|in)\b)", _I)
+#: Said alone it always claims work, whatever was asked, and a chat reply did none.
+_DONE_IT = re.compile(r"^\W*(?:(?:ok|okay|sure|yes|yep|alright)\W+)*(?:all\s+)?done\W*$", _I)
+_ASKS_IF_DONE = re.compile(r"\b(?:done|finished|how\s+(?:do|would|should)\s+(?:i|you)\s+say|one\s+word)\b", _I)
 _BARE_DOING = re.compile(
     rf"^\W*(?:(?:ok|okay|sure|yes|alright)\W+)*(?:i(?:'m|’m|\s+am)\s+)?(?:now\s+)?"
     rf"(?:{_DOING})\b(?!\s+(?:is|was|are|can|would|might|a\s+\w+\s+is)\b)", _I)
@@ -431,14 +467,13 @@ _ASKS_LIVE = re.compile(
 _ASKS_GENERAL = re.compile(r"\b(?:why|explain|average|usually|typical|does)\b", _I)
 #: Local results in this conversation that make "yes, I saved it" a true answer.
 _RECEIPT = re.compile(
-    r"\b(?:remembered\s+as\s+fact|forgotten\s+#|undone\s+\d|shadow\s+plan|"
+    r"\b(?:remembered\s+as\s+fact|got\s+it,\s+i'll\s+remember:|forgotten:|undone\s+\d|shadow\s+plan|"
     r"pointed\s+at|errand\s+#)", _I)
 _ASKS_ABOUT_PAST = re.compile(
     r"\b(?:did|have|has|had)\s+(?:you|u)\b|\b(?:do|can)\s+you\s+(?:remember|confirm)\b"
     r"|\bis\s+(?:it|that)\s+(?:saved|stored|done)\b", _I)
 
-GENERIC_DENIAL = ("I didn't actually do anything there: a chat reply can't carry "
-                  "out an action yet.")
+GENERIC_DENIAL = "I didn't actually do that, I only understood it as talk. Say it another way and I'll try again."
 MEMORY_DENIAL = ('That isn\'t saved. Say "remember" and the fact, and I\'ll store it.')
 
 
@@ -473,9 +508,11 @@ def _claims(sentence: str, asked: str, *, wants_action: bool,
     for clause in _clauses(plain):
         if _NEGATED.search(clause):
             continue
+        if _DONE_IT.match(clause) and not _ASKS_IF_DONE.search(asked):
+            return "action"
         if _PROMISE.search(clause) and not _TEXT_OBJECT.search(clause):
             return "promise"
-        if _CLAIM_DID.search(clause) and not _TEXT_OBJECT.search(clause):
+        if (_CLAIM_DID.search(clause) or _CLAIM_DID_SW.search(clause)) and not _TEXT_OBJECT.search(clause):
             return "action"
         if wants_action and (
                 _BARE_DONE.search(clause) or _BARE_DOING.search(clause)
@@ -493,7 +530,7 @@ def _claims(sentence: str, asked: str, *, wants_action: bool,
 _ASKS_FOR_ACTION = re.compile(
     r"^(?:remind|wake|set|send|open|close|turn|switch|play|pause|stop|mute|unmute|add|"
     r"put|schedule|book|order|buy|pay|call|phone|email|e-mail|text|message|whatsapp|"
-    r"move|delete|remove|rename|copy|save|create|make|cancel|install|start|launch|run|"
+    r"take|cross|tick|clear|empty|wipe|move|delete|remove|rename|copy|save|create|make|cancel|install|start|launch|run|"
     r"lock|unlock|lower|raise|increase|decrease|update|share|forward|post|do\s+it|sort|handle|keep|let|"
     r"forget\s+(?:everything|all)|"
     r"yes|yeah|go\s+ahead|get|fix|clean|clear|enable|disable|connect|print|record|"
@@ -553,6 +590,23 @@ def honest_reply(reply: str, user_text: str = "", *, context: str = "",
     else:
         text = " ".join([*kept, denial])
     return {"text": text, "changed": True, "rules": rules}
+
+
+#: Real abilities a model has said she lacks -> how to ask for each.
+_UNDERSOLD = tuple((re.compile(rf"\b(?:can(?:'t|not)|unable to|not able to|don't have (?:a|any) way to|no way to)\s+(?:\w+\s+){{0,2}}?{what}", _I), area, how)
+                   for what, area, how in (
+    (r"(?:set|make|create|add|do|schedule)\s+(?:up\s+)?(?:you\s+)?(?:a\s+|an\s+|any\s+)?(?:\w+\s+)?(?:reminders?|alarms?|timers?)\b",
+     "reminders", "remind me to eat at 6"),
+    (r"remind\s+you\b", "reminders", "remind me to eat at 6"),
+    (r"(?:see|read|look\s+at|view)\s+(?:what's\s+on\s+)?(?:your|the)\s+screen\b", "screen", "circle the word total"),
+))
+
+
+def undersold(reply: str, able=frozenset()) -> str | None:
+    """What to say instead of "I can't set reminders" when she can, else None."""
+    said = str(reply or "").replace("’", "'")
+    how = [h for rule, area, h in _UNDERSOLD if area in able and rule.search(said)]
+    return f"I can do that, I just didn't catch it properly. Say it on its own, like: {how[0]}." if how else None
 
 
 def denies(reply: str, area: str) -> bool:

@@ -50,6 +50,21 @@ from .capture import frame_rms
 from .fixtures import FixtureStore
 
 
+#: Told to the transcriber so her commands are not heard as other words.
+COMMAND_WORDS = (
+    "Tiema", "circle", "circle the word", "highlight", "on my screen", "volume", "brightness",
+    "mute", "screenshot", "remind me", "set a timer", "set an alarm", "WhatsApp", "YouTube",
+    "Spotify", "Chrome", "scroll down", "try again",
+    # With these, short commands came through 5 of 7 times against 3, "half past
+    # seven" stopped being 6:30, and ordinary talk was untouched (2026-12-26).
+    "close it", "close that", "lock the laptop", "lock my laptop", "shopping list", "to-do list", "take a screenshot",
+    "make a note", "a bit louder", "a bit quieter", "half past", "quarter past", "quarter to", "who scored", "who won",
+    "Bitcoin", "shillings", "who texted me", "what's on my screen", "write me", "set it back to",
+    # "Unaendeleaje?" came through as "unendaji" (2026-12-26). Never "mambo" alone: it took over "mum was here".
+    "unaendeleaje", "habari", "habari za leo", "mambo vipi", "niaje", "asante", "saa ngapi", "nikumbushe", "niambie", "zima", "fungua",
+)
+
+
 @dataclass
 class LiveEvent:
     type: str  # interim | final | go_away | resumption | error | turn_complete
@@ -686,10 +701,14 @@ class GenaiLiveTransport:
 
         config = types.LiveConnectConfig(
             # ONE-VOICE RULE: Gemini Live is ears + text only. Native audio
-            # output is never Elaria's voice; local TTS speaks returned text.
+            # output is never Tiema's voice; local TTS speaks returned text.
             response_modalities=[types.Modality.TEXT],
             input_audio_transcription=types.AudioTranscriptionConfig(
                 language_codes=[],   # documented auto-detect form
+                # "circle the word" came back as "Suckle", "Sakal Dwaad" and
+                # "saklawa" (2026-12-24). Her own command words only: nothing
+                # about the user belongs in this list.
+                custom_vocabulary=list(COMMAND_WORDS),
             ),
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)

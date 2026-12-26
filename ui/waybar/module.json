@@ -7,7 +7,7 @@
     "tooltip": true
   },
   "custom/elaria-voicetest": {
-    "exec": "cat ~/.local/state/assistant/voice-test-led.json 2>/dev/null || echo '{\"text\":\"○ elaria\",\"class\":\"voice-test-idle\"}'",
+    "exec": "cat ~/.local/state/assistant/voice-test-led.json 2>/dev/null || echo '{\"text\":\"○ tiema\",\"class\":\"voice-test-idle\"}'",
     "return-type": "json",
     "interval": 1,
     "tooltip": true

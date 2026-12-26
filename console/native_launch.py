@@ -26,7 +26,7 @@ HISTORICAL_BRIDGE_SHA = 'ed227a7d50effb874e303f95462f3dc127c9bd79a71a8d9b34f8698
 COMMIT = '25ef8e67aee59598999941ff79ee7765e2480135'
 BRIDGE_SHA = '594bde664e62da42f391bf83b09a4b1ae913387d1ee27031f0e1376dace71791'
 SHELL_SHA = '9f20df8513c5ad7ffdbdc5dd7e430f57999f5fa790b7bc00e873578c6d6e32af'
-NATIVE_SHA = 'e29800e8201e00b34b3d9c73af6b700f085da6ed50c69dcacbe16c0d4aa4771e'
+NATIVE_SHA = '7e3cea6b5894cdfa1439fc06fd9d932302a6b1fbbc519f5ed9beefc4f3be5a2a'
 KEY_PATTERNS = (r'^extensions\.partialclone$', r'^remote\..*\.promisor$',
                 r'^remote\..*\.partialclonefilter$')
 PORT = 8744

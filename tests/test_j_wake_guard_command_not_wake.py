@@ -234,6 +234,11 @@ def test_j_m4_command_window_not_wake_clip_and_impostor_discard(
 # ---------------------------------------------------------------------------
 # D1 — never score the wake clip; below 1.5 s there is no call at all
 # ---------------------------------------------------------------------------
+def _trimmed(calls: list[int], size: int) -> bool:
+    """One call, on the command window less the silence at its ends."""
+    return len(calls) == 1 and size - bytes_for(0.1) <= calls[0] <= size
+
+
 def test_j_one_second_window_is_never_scored_at_all(
     tmp_path: Path,
     speech_pcm: dict[str, bytes],
@@ -261,7 +266,7 @@ def test_j_one_second_window_is_never_scored_at_all(
                       wake_clip=speech_pcm["spk1_snt4"][:BYTES_0P6S])
         feed(guard, post)
         scored = guard.verify()
-        assert counting.calls == [len(post)]
+        assert _trimmed(counting.calls, len(post))
         assert scored["trigger"]["stage_b_input"] == STAGE_COMMAND
         assert MIN_WINDOW_S == 1.75
     finally:
@@ -301,7 +306,7 @@ def test_j_wake_clip_must_not_be_prepended_to_the_command_window(
                       wake_clip=speech_pcm["spk1_snt4"][:BYTES_0P6S])
         feed(guard, post)
         guard.verify()
-        assert counting.calls == [len(post)]
+        assert _trimmed(counting.calls, len(post))
         assert counting.calls != [len(post) + BYTES_0P6S]
     finally:
         store.close()
@@ -913,7 +918,7 @@ def test_j_the_floor_window_itself_is_scored_and_the_owner_attends(
                       wake_clip=speech_pcm["spk1_snt5"][:BYTES_0P6S])
         feed(guard, post)
         outcome = guard.verify()
-        assert counting.calls == [BYTES_1P75S]
+        assert _trimmed(counting.calls, BYTES_1P75S)
         assert outcome["trigger"]["stage_b_input"] == STAGE_COMMAND
         assert outcome["trigger"]["ecapa_score"] >= 0.75
         assert outcome["trigger"]["confidence"] == CONF_HIGH

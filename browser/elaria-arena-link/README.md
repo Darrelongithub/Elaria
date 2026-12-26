@@ -1,7 +1,7 @@
-# Elaria Arena Link — Chrome extension (issue #223 Phase 2, Z lane)
+# Tiema Arena Link — Chrome extension (issue #223 Phase 2, Z lane)
 
 Local-only Chrome (MV3) extension + native-messaging host relay that
-lets Elaria exchange **completed** messages with owner-designated
+lets Tiema exchange **completed** messages with owner-designated
 Arena tabs while the owner is away from the laptop, without focusing
 tabs or sending global keyboard input.
 

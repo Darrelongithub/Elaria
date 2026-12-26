@@ -1,6 +1,6 @@
 """Journal service — the unified action+observation spine (D-SAFETY).
 
-Every *governed action* in Elaria becomes an attributable **action +
+Every *governed action* in Tiema becomes an attributable **action +
 observation pair** in one append-only journal. The journal is the record
 the other clusters feed: the phone sidecar's post-approve ``sms.send_sms``,
 the hands rail's verified observations, a Tier-0 file move, a disclosure

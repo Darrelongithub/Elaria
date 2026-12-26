@@ -127,7 +127,7 @@ _CONDITIONAL_BEFORE = re.compile(
     r"\b(?:if|when|whenever|unless|until|till|once|before|after|in case|no|"
     r"kama|ikiwa|wakati)(?: that)?\s*$")
 
-_ALONE_LEAD = (r"(?:(?:ok|okay|alright|all right|right|so|well|now|hey|hi|elaria|"
+_ALONE_LEAD = (r"(?:(?:ok|okay|alright|all right|right|so|well|now|hey|hi|(?:tiema|elaria)|"
                r"ellaria|yeah|yes|yep|good|great|cool|fine|phew|finally|and|"
                r"just so you know|fyi|by the way|its fine|its ok|its okay|sawa|"
                r"sasa)\s+)*")
@@ -140,10 +140,10 @@ _ALONE_CORE = (r"(?:(?:im|i am|were|we are) (?:all |finally |home )?alone"
                r"|(?:nobodys|nobody is|no ones|no one is) here"
                r"|niko peke yangu|tuko peke yetu|(?:wote )?(?:wameondoka|wameenda))")
 _ALONE_TAIL = (r"(?:\s+(?:now|again|finally|already|here|at last|at home|"
-               r"in here|in the room|in my room|elaria|ellaria|by the way|sasa))*")
+               r"in here|in the room|in my room|tiema|elaria|ellaria|by the way|sasa))*")
 _ALONE = re.compile(f"{_ALONE_LEAD}{_ALONE_CORE}{_ALONE_TAIL}")
 _ALONE_FILLER = re.compile(f"{_ALONE_LEAD}(?:thanks|thank you|now|again|finally|"
-                           "elaria|ellaria|ok|okay|yes|yeah|alright|sawa)?")
+                           "tiema|elaria|ellaria|ok|okay|yes|yeah|alright|sawa)?")
 #: Another sentence in the same breath that takes the statement back.
 _ALONE_DOUBT = re.compile(
     r"\b(?:but|except|still|not|no|until|unless|if|when|once|yet|almost|wait|"

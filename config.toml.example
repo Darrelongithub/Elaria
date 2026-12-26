@@ -45,6 +45,8 @@ allowed_voices             = ["Flare"]
 # doctrine (free ~20 RPD — do not point housekeeping at it).
 escalation_ladder    = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 escalate_after_failures = 2
+chat_backup = ""                    # asked too when model_chat is slow to start; first to speak wins
+chat_backup_after_s = 1.5
 max_scaffold_calls      = 6
 # BUG F / Bug 8: two deadlines, not one. The FIRST-TOKEN deadline catches a
 # dead transport (nothing streamed = fail fast with a turn-aware fallback);
@@ -325,8 +327,10 @@ retention_days = 30
 # without one, and there is no energy/loudness fallback. A phrase hit never
 # grants command authority: the voiceprint verdict or a human accept does.
 [hotword]
-phrase = "Elaria"
+phrase = "Tiema"
 autostart = false                   # true = listen for her name from login
+anyone_can_call = false             # true = anyone gets a tone; only your voice gets an answer
+call_threshold = 0.7                # how sure the name detector must be (0-1)
 sample_rate = 16000                 # wake capture sample rate
 unit_path = ""                      # installed unit path (crash-safety report); "" = standard
 ring_window_s = 2.0                 # pre-wake ring, RAM only (hard cap 2.0s)
@@ -335,6 +339,7 @@ pending_speech_threshold_s = 0.5    # below this speechful audio: wake-clip-only
 speech_rms = 0.01                   # frame gate for "speechful" detection
 keyword_model = ""                  # path to the real .onnx keyword model
                                     # (openWakeWord: the trained head)
+keyword_model_also = ""             # a second trained head: another name she answers to
 keyword_melspec_model = ""          # openWakeWord melspectrogram.onnx;
                                     # set (with the embedding model) to arm
                                     # the 3-model ONNX pipeline, CPU only
@@ -417,7 +422,7 @@ min_chars = 40                      # shorter than this: not worth a model call
 glossary_file = "~/.config/assistant/glossary.toml"  # names, places, jargon
 
 [persona]
-name = "Elaria"                     # also the wake word (§13.10)
+name = "Tiema"                      # also the wake word (§13.10)
 candour = 0.7                       # 0 butler -> 1 brutally honest friend
 verbosity = "normal"                # quiet | normal | chatty
 humour = "witty"                    # calibrated register — humour.toml (§13.7)
@@ -495,7 +500,7 @@ shell = "confirm"                   # §10.4 OPEN — off | confirm | allow.
                                     # Default: blueprint recommendation.
 
 [voice_test]
-keyword = "Elaria"
+keyword = "Tiema"
 voiceprint_path = "~/voiceprint.json"
 embedding_dim = 192
 # Strict threshold is affordable at measured consistency 0.96 (§13.10),
@@ -569,11 +574,85 @@ reduced_motion = false
 # Marker lifetime in milliseconds (1,000–30,000).
 ttl_ms = 12000
 
+[whatsapp_line]
+# Her own WhatsApp number: what you write to it is collected while the laptop is
+# on. Needs the service in src/alive/cloudflare and scripts/whatsapp_keys.py.
+enabled = false
+url = ""
+every_s = 5
+# false: everyone who texts is a guest, your own number included. She answers as
+# your receptionist, runs nothing, and keeps their questions for you.
+owner_texts = true
+# true: your own number works like her console. Anything she does by voice she
+# does from there, asking first for the same things. Mail, files and what is on
+# the screen are not sent to WhatsApp.
+console = false
+
+[instagram_line]
+# Her own Instagram: anyone who messages it talks to her, and what only you can
+# answer is kept for you. Read and answered from this laptop, while it is on,
+# through Meta's official API. Needs a professional account and its key:
+# `assist instagram connect`. What people may know about you goes in
+# ~/.local/share/assistant/whatsapp-line/public.md; without it she says nothing.
+enabled = false
+every_s = 4
+
 [desk]
 # Plain-code actions on this laptop: find and open files, projects and apps,
 # volume, brightness, media, screenshots, reminders and playbooks. No model is
 # involved and file names never leave the machine. Off by default.
 enabled = false
+# Press buttons, type, scroll and move windows by name (needs desk.enabled).
+# A job given to a window ("in the calculator, work out 12 times 9") sends that
+# window's button names and box contents to the chat model; single steps don't.
+screen = false
+# When an app doesn't name its buttons, read the window (on this laptop) and click the
+# words asked for with a mouse of her own. Needs desk.screen and write access to /dev/uinput.
+mouse = false
+# WhatsApp messages from Elaria's own browser window (needs desk.screen). Every
+# message is read back and waits for a yes. country_code turns 07... into +2547...
+whatsapp = false
+country_code = ""
+
+[mail]
+# Reads unread Gmail through a small read-only extension in your Chrome
+# (`assist mail connect`). Only the accounts named here are looked into. Bank,
+# login-code and private mail is held back by code, which can miss some.
+enabled = false
+read = []
+# What you call them, for "open my school email": { school = "me@school.example" }
+names = {}
+
+[helper]
+# Whole jobs ("research X and make me a page about it") done in the background by
+# her own loop. A job gets web reading (needs reach.enabled), its own folder under
+# ~/Elaria Jobs and her easily undone commands; emails are only drafted.
+# The request and what it reads go to whichever model is thinking.
+enabled = false
+# Her own Chrome window (separate profile). Links and search boxes are free; any
+# other button waits for a spoken yes; passwords, cards, mail and banks are refused.
+browser = false
+# Use your normal, signed-in Chrome instead, in tabs she opens herself. Run
+# `assist chrome` once to connect it. What she reads there goes to her model.
+your_chrome = false
+# Let a job write and run code in a locked box: no internet, no home folder, only the
+# job's own folder. Needs bubblewrap (bwrap) and systemd.
+run_code = false
+# Let a job look for your files and code projects by name and work on copies. Code goes
+# back into a real project only after a spoken yes. What it reads goes to her model;
+# secrets and [privacy] never_send_to_cloud are left out.
+your_files = false
+# Let OpenRouter's big free models (OPENROUTER_API_KEY) plan and check jobs. They may keep
+# what they are sent, so they only get jobs that touch none of your files, chats,
+# signed-in pages or name; Google does those.
+open_models = false
+# Models to think with, best first; empty uses Groq's
+# with ELARIA_GROQ_API_KEY and Google's with GEMINI_API_KEY for pages and backup.
+# TAVILY_API_KEY lets her search the whole web; without it she uses Wikipedia.
+# Anything that speaks the chat-completions format works, a local server included.
+# key is the NAME of an environment variable, never the key itself:
+# brains = [{ model = "some-model", url = "http://127.0.0.1:11434/v1", key = "" }]
+brains = []
 
 [reach]
 # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.

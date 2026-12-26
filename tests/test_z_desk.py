@@ -56,6 +56,8 @@ class FakeMachine:
         if tool == "hyprctl":
             self.windows += 1
             return 0, "ok"
+        if argv[0] == "xdg-mime":
+            return 0, "org.kde.dolphin.desktop"
         raise AssertionError(f"unexpected command {argv}")
 
 

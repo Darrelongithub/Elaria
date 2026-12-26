@@ -222,7 +222,7 @@ def _deployment_drift_checks(repo_root: Path, home: Path, environ: dict, *,
                        if m not in text]
             checks.append(_check(
                 "hyprland binds", not missing,
-                (f"{hypr_cfg} carries the Elaria binds" if not missing else
+                (f"{hypr_cfg} carries the Tiema binds" if not missing else
                  f"{hypr_cfg} is missing bind(s) for: {', '.join(missing)} — "
                  "append the emitted snippet for your syntax "
                  "(ui/hyprland/elaria-binds.lua is the Lua-first one; "
@@ -840,11 +840,11 @@ def _memory_command(args, config) -> int:
 
 #: Each starts with her name, so the same recordings also test the name.
 ENROLL_LINES = (
-    "Elaria, what have I been working on this week?",
-    "Elaria, open my downloads folder and turn the volume down.",
-    "Elaria, remind me to call home tomorrow at six in the evening.",
-    "Elaria, tell me something interesting about the planet Jupiter.",
-    "Elaria, find my notes and read me the first part, please.",
+    "Tiema, what have I been working on this week?",
+    "Tiema, open my downloads folder and turn the volume down.",
+    "Tiema, remind me to call home tomorrow at six in the evening.",
+    "Tiema, tell me something interesting about the planet Jupiter.",
+    "Tiema, find my notes and read me the first part, please.",
 )
 
 
@@ -878,7 +878,7 @@ def _hotword_enroll(config, record=None, ask=None) -> int:
     try:
         model = OpenWakeWordModel.load(
             hotword.get("keyword_model"), hotword.get("keyword_melspec_model"),
-            hotword.get("keyword_embedding_model"))
+            hotword.get("keyword_embedding_model"), hotword.get("keyword_model_also"))
     except KeywordModelUnavailable as exc:
         model = None
         print(f"Your voice can still be learned, but not her name: {exc}")
@@ -929,11 +929,55 @@ def _hotword_enroll(config, record=None, ask=None) -> int:
     return 0
 
 
+def _hotword_learn(config, record=None, ask=None, takes: int = 20) -> int:
+    """Real recordings of her name: what the detector was never taught from."""
+    import wave
+
+    from .capture import frame_rms
+    from .denoise import Denoiser
+
+    record, ask = record or _record_pcm, ask or input
+    folder = Path(config.data_dir) / "persona" / "tiema-takes"
+    print(f"{takes} times: say \"Tiema\" once after each GO, the way you'd call her.\n"
+          "Change it up: near, far, quiet, loud, tired. Leave the usual noise on.\n"
+          f"The recordings stay on this laptop, in {folder}.")
+    ask("[Enter] to start ")
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    kept = 0
+    for number in range(1, takes + 1):
+        print(f"  {number:2}/{takes}  GO", end="", flush=True)
+        try:
+            pcm = record(config, 2.2)
+        except OSError as exc:
+            print(f"\nThe microphone can't be opened: {exc}", file=sys.stderr)
+            return 1
+        cleaner, voiced = Denoiser(), 0
+        for at in range(0, len(pcm) - 959, 960):
+            voiced += frame_rms(cleaner.feed(pcm[at:at + 960])) >= 0.004
+        if voiced * 0.03 < 0.2:
+            print("   didn't hear you")
+            continue
+        path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{number:02}.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(pcm)
+        path.chmod(0o600)
+        kept += 1
+        print("   ok")
+    print(f"\nKept {kept}. The name detector still has to be retrained on them.")
+    return 0 if kept else 1
+
+
 def _hotword_command(args, config) -> int:
     """Wake-knock package: status / arm / disarm / clip purge."""
     action = args.hotword_action
     if action == "enroll":
         return _hotword_enroll(config)
+    if action == "learn":
+        return _hotword_learn(config)
     params: dict = {}
     if action == "start" and getattr(args, "unsafe_energy_test", False):
         params["unsafe_energy_test"] = True
@@ -1520,7 +1564,7 @@ def _print_snapshot(snapshot: dict, *, messages: int = 12) -> None:
     conversation = snapshot.get("conversation") or {}
     counts = snapshot.get("counts") or {}
     mode = snapshot.get("class_mode") or {}
-    print("── Elaria · console ─────────────────────────────────────────")
+    print("── Tiema · console ─────────────────────────────────────────")
     company = snapshot.get("company") or {}
     if company.get("company"):
         print("company present — secrets and private plans withheld; "
@@ -1532,7 +1576,7 @@ def _print_snapshot(snapshot: dict, *, messages: int = 12) -> None:
     if snapshot.get("daemon", {}).get("running") is False:
         print(f"daemon down: {snapshot['daemon'].get('reason')}")
     for message in (conversation.get("messages") or [])[-messages:]:
-        who = "you" if message["role"] == "user" else "elaria"
+        who = "you" if message["role"] == "user" else "tiema"
         channel = f"[{message.get('channel', 'voice')}]"
         print(f"{who} {channel}: {message['text']}")
     knocks = snapshot.get("knocks") or []
@@ -1685,7 +1729,7 @@ def _talk_command(args, config) -> int:
         try:
             result = call(config.socket_path, "console.say", {"text": line},
                           timeout=120.0)
-            print(f"elaria [console]: {result['reply']}")
+            print(f"tiema [console]: {result['reply']}")
             speech = result.get("speech") or {}
             if speech.get("muted"):
                 print(f"  (voice silent: {speech.get('reason', 'class mode')})")
@@ -1755,7 +1799,7 @@ def _running_code_check(config) -> dict:
         return _check(name, True, "the running daemon started after the last code change")
     return _check(name, False,
                   "the running daemon started before the last code change, so it is still "
-                  "the old Elaria — systemctl --user restart assistant", warn_only=True)
+                  "the old Tiema — systemctl --user restart assistant", warn_only=True)
 
 
 def _voice_command(args, config) -> int:
@@ -2705,7 +2749,7 @@ def build_parser() -> argparse.ArgumentParser:
     (bugs.md BH-G4). On 3.11-3.13 the same string only crashed when that one
     subcommand's `--help` was formatted, so it went unnoticed.
     """
-    parser = argparse.ArgumentParser(prog="assist", description=f"Elaria assistant CLI v{__version__}")
+    parser = argparse.ArgumentParser(prog="assist", description=f"Tiema assistant CLI v{__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     relay_p = sub.add_parser("relay", help="inspect or freeze relay recovery metadata")
     relay_sub = relay_p.add_subparsers(dest="relay_action", required=True)
@@ -2745,6 +2789,15 @@ def build_parser() -> argparse.ArgumentParser:
     relay_archive.add_argument("fanout_id")
     relay_archive.add_argument("--confirm", action="store_true", required=True,
                                help="confirm the move into durable archive")
+    sub.add_parser("chrome", help="connect Tiema to your normal Chrome (once)")
+    mail = sub.add_parser("mail", help="let Tiema read your unread Gmail")
+    mail.add_argument("do", choices=["connect", "accounts"])
+    insta = sub.add_parser("instagram", help="connect Tiema's own Instagram account")
+    insta.add_argument("do", choices=["connect", "status"])
+    vault_p = sub.add_parser("vault", help="Tiema's locked backup online: set the password, back up now, see the copies, or get one back")
+    vault_p.add_argument("do", choices=["setup", "now", "status", "restore"])
+    vault_p.add_argument("--folder", help="restore: from backup files you downloaded from Cloudflare yourself")
+    sub.add_parser("browser", help="open Tiema's own browser yourself, to sign it in to something such as YouTube")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
     status_p = sub.add_parser("status", help="daemon health")
@@ -2816,7 +2869,7 @@ def build_parser() -> argparse.ArgumentParser:
         "demo", help="a demonstration confined to the demo sandbox")
     showoff_demo.add_argument("--action", default="list", choices=["list", "write"])
     showoff_demo.add_argument("--name", default="demo.txt")
-    showoff_demo.add_argument("--content", default="Elaria demo\n")
+    showoff_demo.add_argument("--content", default="Tiema demo\n")
     commitment_p = sub.add_parser(
         "commitment", help="commitment memory: follow-ups the USER set in motion")
     commitment_sub = commitment_p.add_subparsers(dest="commitment_action")
@@ -2914,6 +2967,14 @@ def build_parser() -> argparse.ArgumentParser:
         "chain", nargs="?", default="all",
         choices=("console", "wake", "voice", "event", "all"),
         help="one chain, or all four")
+    talk_p = sub.add_parser(
+        "conversation", help="conversation on or off: talk to her without saying her name")
+    talk_p.add_argument("action", nargs="?", default="toggle",
+                        choices=["on", "off", "toggle", "status"])
+    lock_p = sub.add_parser(
+        "lock", help="voice lock on or off; while she listens or talks, `press` dismisses her")
+    lock_p.add_argument("action", nargs="?", default="status",
+                        choices=["press", "on", "off", "status"])
     ptt_p = sub.add_parser("ptt", help="push-to-talk (bind press/release in Hyprland)")
     hotword_p = sub.add_parser(
         "hotword", help="wake-knock model (armed state, buffers, clips, watchdog)")
@@ -2932,6 +2993,8 @@ def build_parser() -> argparse.ArgumentParser:
              "listening")
     hotword_sub.add_parser(
         "enroll", help="learn your voice: five short sentences at the mic")
+    hotword_sub.add_parser(
+        "learn", help="record yourself saying her name, to teach the detector")
     hotword_sub.add_parser("stop", help="disarm and zero the RAM buffers")
     hotword_sub.add_parser("purge", help="delete saved wake clips now")
     ptt_p.add_argument("action", choices=["start", "stop", "cancel", "toggle"])
@@ -3189,7 +3252,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ph_notifs.add_argument("--json", action="store_true")
     ph_draft = phone_sub.add_parser(
-        "draft", help="draft a pending SMS reply in Elaria's voice (sends nothing)"
+        "draft", help="draft a pending SMS reply in Tiema's voice (sends nothing)"
     )
     ph_draft.add_argument("--thread", default=None, help="numeric KDE Connect thread id")
     ph_draft.add_argument("--json", action="store_true")
@@ -3241,6 +3304,34 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if args.command == "mail":
+            if args.do == "connect":
+                from .mailbox import connect_by_hand as connect_mail
+
+                return connect_mail(config.socket_path.parent / "mail.sock")
+            print(json.dumps(call(config.socket_path, "mail", {}, timeout=90), indent=2))
+            return 0
+        if args.command == "instagram":
+            from .insta_line import by_hand
+
+            return by_hand(args.do, config.config_path.parent / "instagram.env",
+                           config.section("instagram_line").get("enabled") is True)
+        if args.command == "vault":
+            from alive.link import LinkBackend, keys
+
+            from .vault import by_hand
+
+            home = config.config_path.parent
+            return by_hand(args.do, data_dir=config.data_dir, config_path=config.config_path, key_file=home / "vault.key", folder=args.folder,
+                           door=lambda: LinkBackend(str(config.section("whatsapp_line").get("url") or ""), keys(home / "whatsapp.env").get("ALIVE_MAC_KEY", "")))
+        if args.command == "chrome":
+            from .chrome_link import connect_by_hand
+
+            return connect_by_hand(config.socket_path.parent / "chrome.sock")
+        if args.command == "browser":
+            from .browser import by_hand
+
+            return by_hand(config.data_dir / "browser")
         if args.command == "doctor":
             report = run_doctor(config)
             print(json.dumps(report, indent=2) if args.json else "", end="")
@@ -3344,7 +3435,7 @@ def main(argv: list[str] | None = None) -> int:
                 from .presence import PresenceService
 
                 status = {"running": False, "mode": "down",
-                          "name": config.section("persona").get("name", "Elaria"),
+                          "name": config.section("persona").get("name", "Tiema"),
                           "connectivity": connectivity.as_dict(),
                           "connectivity_mode": connectivity.effective_mode,
                           "class_mode": PresenceService(config, store).status().as_dict(),
@@ -3807,6 +3898,17 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 0
 
+        if args.command == "conversation":
+            result = call(config.socket_path, "talk", {"action": args.action}, timeout=5.0)
+            print("In conversation: just talk." if result.get("talking")
+                  else "Conversation off. Say her name to start one.")
+            return 0
+        if args.command == "lock":
+            result = call(config.socket_path, "lock", {"action": args.action}, timeout=5.0)
+            print("Stopped. Nobody called her." if result.get("dismissed")
+                  else "Voice lock on: she answers only you." if result.get("locked")
+                  else "Voice lock off: she answers anyone near the laptop.")
+            return 0
         if args.command == "ptt":
             action = args.action
             if action == "toggle":

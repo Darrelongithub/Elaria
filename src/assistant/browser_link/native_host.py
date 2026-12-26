@@ -2,7 +2,7 @@
 
 Topology: Chrome launches this process as the native host
 (`com.elaria.arena_link`); its stdio is the framed extension channel.
-The Elaria daemon connects over a per-user Unix socket and issues the
+The Tiema daemon connects over a per-user Unix socket and issues the
 same framed ops; the host relays each op to the extension service
 worker over the native port and returns its reply. This process never
 touches the page itself — all browser effects happen in the extension

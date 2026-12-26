@@ -127,9 +127,9 @@ not part of this procedure. Historical Appendix A and its old hashes remain unch
 At accepted G (`1b7c132`), `--install` verifies the source pins and target ownership, then
 atomically replaces these three files in order, with mode 0700:
 
-1. `/home/darrel/.config/elaria-console-native-v4/native_launch.py` — SHA256 `1f575357774f3eade4fdf7cdc69ee36f2f3998ff94c61f77ab84f28bcbf56bb8`
-2. `/home/darrel/.config/elaria-console-native-v4/native_window.py` — SHA256 `e29800e8201e00b34b3d9c73af6b700f085da6ed50c69dcacbe16c0d4aa4771e`
-3. `/home/darrel/.config/hypr/elaria-console-launch.sh` — SHA256 `1a7a54a763039d296111c6ebd843b2f9f79f6152d595ae71fb4ea18293fb0413`
+1. `/home/darrel/.config/elaria-console-native-v4/native_launch.py` — SHA256 `9e28e399a7d1b977b432c794ce350c5f430071a45fe5bf5dfbf80ed9a35f29fd`
+2. `/home/darrel/.config/elaria-console-native-v4/native_window.py` — SHA256 `7e3cea6b5894cdfa1439fc06fd9d932302a6b1fbbc519f5ed9beefc4f3be5a2a`
+3. `/home/darrel/.config/hypr/elaria-console-launch.sh` — SHA256 `8d6ce2df7fc4d235fcb59559c5efc988a77e01fe4d81c104a1d68a8b85350488`
 
 The original G success output is exactly:
 `Installed native v4 bind target and private helpers; no config edit or window launch.`
@@ -282,7 +282,7 @@ current on-disk line 151 is active (the compositor may retain an earlier load). 
 unrelated actions automatically just to test root identity. Ask 34 below distinguishes static
 file evidence, loaded binding evidence, and unprovable source-line provenance.
 
-Current installer SHA: `c0a558a7116a38ef0b0abd68ca39f6994c93253f3b15f94ce81cc276ee8185fb`.
+Current installer SHA: `51cc2f6d3a578e24322243f4d1f870d468941c3e518e3946100b4971b3f8c85d`.
 It is copied in the four-file manifest and the literal fallback script. G helper hashes remain
 unchanged; accepted historical reports and their pins remain intact.
 

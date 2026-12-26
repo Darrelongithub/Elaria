@@ -1,4 +1,4 @@
-// Elaria Arena Link popup: visible designation, stop, status, and the
+// Tiema Arena Link popup: visible designation, stop, status, and the
 // read-only site survey (pilot step 0). Never displays message content:
 // survey reports are metadata-only by construction (lengths and
 // fingerprints), and this file renders counts/shapes only.

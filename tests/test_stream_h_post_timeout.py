@@ -192,7 +192,7 @@ def test_a_slow_leg_names_the_timeout_budget_from_voice_end(config, tmp_path,
                                                             monkeypatch):
     """W6 review of FALLBACK_TIMEOUT_S: a leg exceeding its budget names
     the timeout (verdict=timeout) — never a generic error — and the
-    budget is documented as running from voice-end."""
+    budget is documented as running from the leg's own start."""
     result, lines, calls = _run(
         config, tmp_path, monkeypatch,
         voice_end=True, fallback_text=RECOVERED,
@@ -201,5 +201,5 @@ def test_a_slow_leg_names_the_timeout_budget_from_voice_end(config, tmp_path,
     outcome = next(ln for ln in lines.splitlines() if "fallback.outcome" in ln)
     assert "timeout" in outcome.split(), \
         "the outcome line's verdict token must name the timeout"
-    assert "budget runs from voice-end" in outcome
+    assert "budget runs from its start" in outcome
     assert "saved-WAV fallback timed out after 0.1s" in " ".join(result.notes)

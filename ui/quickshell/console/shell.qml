@@ -1,4 +1,4 @@
-// Elaria · home — the console she lives in (blueprint §19, owner requirement c).
+// Tiema · home — the console she lives in (blueprint §19, owner requirement c).
 //
 // A DUMB RENDERER over `assist console --follow`, and deliberately so: every
 // verdict (class mode, knocks, plans, holding, the event's own state, whether
@@ -12,7 +12,7 @@
 //   * no field labels and no empty colon rows — counts become sentences, and a
 //     row with nothing in it is not on the page at all;
 //   * the transcript is prose at book measure, the speakers named as people
-//     ("Darrel said", "Elaria answered"), timestamps kept quiet;
+//     ("Darrel said", "Tiema answered"), timestamps kept quiet;
 //   * her input line is a passed note, not a command box;
 //   * state changes fade, they never flash; failures are plain language —
 //     never a stack trace, never a code, never admin red;
@@ -63,7 +63,7 @@ ShellRoot {
         // Her name and the word for this window, display only: the store keeps
         // role="user"/"assistant" and is never told either string.
         readonly property string ownerName: "Darrel"
-        readonly property string houseName: "Elaria · home"
+        readonly property string houseName: "Tiema · home"
 
         // ---- what the daemon told us last (shapes unchanged) ------------------
         property var snap: ({
@@ -201,7 +201,7 @@ ShellRoot {
             return parts[parts.length - 1] || ""
         }
         function speakerOf(message) {
-            if (message.role !== "user") return "Elaria answered"
+            if (message.role !== "user") return "Tiema answered"
             return panel.ownerName + (message.channel === "console" ? " wrote" : " said")
         }
         // `## 09:32 · Amina · seg 004 (recovered)` spoken as a heading, not a
@@ -282,7 +282,7 @@ ShellRoot {
             if (e.running) {
                 var secs = Math.floor(e.segment_elapsed_s || 0)
                 var into = Math.floor(secs / 60) + ":" + ("0" + (secs % 60)).slice(-2)
-                return "Elaria is listening — " + (e.active_speaker || "no one has the floor yet")
+                return "Tiema is listening — " + (e.active_speaker || "no one has the floor yet")
                         + ", " + into + " into this part."
             }
             if (e.document) return "the event is closed — " + (e.title || "no title") + "."

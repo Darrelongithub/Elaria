@@ -5,7 +5,7 @@ Binding policy posture (DISPATCH-ALIVE + DISPATCH-BUILD-3):
 * S-0 only on WhatsApp: approved UTILITY templates for every business-initiated
   or outside-24h send; deterministic fixed strings for in-window replies.
 * S-1 chatty/LLM mode stays OFF (Meta 15 Jan 2026 general-purpose AI policy
-  grey zone + Elaria's no-authority rule).
+  grey zone + Tiema's no-authority rule).
 * Outside the 24-hour customer service window, ONLY a template registered in
   ``S0_TEMPLATE_PACK`` may be sent, and ONLY to the owner's single E.164.
   Free-form cold sends are impossible in code (``OutsideServiceWindow``).
@@ -156,10 +156,10 @@ S0_TEMPLATE_PACK: dict[str, TemplateSpec] = {
         language=TEMPLATE_LANGUAGE,
         category=TEMPLATE_CATEGORY,
         body=(
-            "Elaria meeting reminder: you asked to remember {{1}} scheduled "
+            "Tiema meeting reminder: you asked to remember {{1}} scheduled "
             "for {{2}}. Reply here to queue a note for when your laptop is on."
         ),
-        footer="Elaria reminder line (queued until laptop is on)",
+        footer="Tiema reminder line (queued until laptop is on)",
         param_names=("meeting_topic", "scheduled_time"),
         sample_params=("project sync with Amina", "today at 19:00 EAT"),
         description="Scheduled meeting reminder from a stated commitment.",
@@ -170,10 +170,10 @@ S0_TEMPLATE_PACK: dict[str, TemplateSpec] = {
         language=TEMPLATE_LANGUAGE,
         category=TEMPLATE_CATEGORY,
         body=(
-            "Elaria deadline reminder: {{1}} is due {{2}}. "
+            "Tiema deadline reminder: {{1}} is due {{2}}. "
             "Reply here if you want an instruction queued for your laptop."
         ),
-        footer="Elaria reminder line (queued until laptop is on)",
+        footer="Tiema reminder line (queued until laptop is on)",
         param_names=("deadline_item", "due_time"),
         sample_params=("Distributed Systems lab report", "Friday 17:00 EAT"),
         description="Approaching deadline reminder from a stated commitment.",
@@ -184,10 +184,10 @@ S0_TEMPLATE_PACK: dict[str, TemplateSpec] = {
         language=TEMPLATE_LANGUAGE,
         category=TEMPLATE_CATEGORY,
         body=(
-            "Elaria reminder: you asked me to follow up on {{1}} at {{2}}. "
+            "Tiema reminder: you asked me to follow up on {{1}} at {{2}}. "
             "Reply here to queue an instruction until your laptop is on."
         ),
-        footer="Elaria reminder line (queued until laptop is on)",
+        footer="Tiema reminder line (queued until laptop is on)",
         param_names=("commitment_topic", "remind_time"),
         sample_params=("calling Dr. Kamau about lab results", "08:30 EAT"),
         description="General stated-commitment follow-up / reminder.",
@@ -198,10 +198,10 @@ S0_TEMPLATE_PACK: dict[str, TemplateSpec] = {
         language=TEMPLATE_LANGUAGE,
         category=TEMPLATE_CATEGORY,
         body=(
-            "Elaria knock update: {{1}} (already sent at {{2}}) is still "
+            "Tiema knock update: {{1}} (already sent at {{2}}) is still "
             "waiting for your review. Reply here to queue a note for your laptop."
         ),
-        footer="Elaria reminder line (queued until laptop is on)",
+        footer="Tiema reminder line (queued until laptop is on)",
         param_names=("knock_topic", "first_sent_time"),
         sample_params=("meeting with Amina", "06:55 EAT"),
         description="Outside-24h knock update citing an earlier reminder send.",
@@ -215,7 +215,7 @@ S0_TEMPLATE_PACK: dict[str, TemplateSpec] = {
             "Your reminder list has not been refreshed since {{1}}. "
             "Reminders are paused until your laptop syncs again."
         ),
-        footer="Elaria reminder line (queued until laptop is on)",
+        footer="Tiema reminder line (queued until laptop is on)",
         param_names=("last_synced_date",),
         sample_params=("2026-10-25",),
         description="One-shot notice when the mirrored commitments list is stale.",

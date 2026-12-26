@@ -97,7 +97,7 @@ def valid_draft_command(message):
 async def daemon_call(path: Path, method: str, params: dict, timeout: float) -> dict:
     """Bounded call. A lost response after send is uncertain, never retried."""
     if method not in {'status', 'console.say', 'undo.prepare', 'undo.apply',
-                      'hands.request', 'console.command'}:
+                      'hands.request', 'console.command', 'console.board', 'console.act'}:
         raise ValueError('bridge IPC method not allowed')
     if method == 'console.command' and not valid_draft_command(params):
         raise ValueError('invalid gated command')
@@ -122,7 +122,7 @@ async def daemon_call(path: Path, method: str, params: dict, timeout: float) -> 
                 return rpc_result(frame)
             raise EOFError()
     except (OSError, ValueError, TypeError, RecursionError, EOFError, TimeoutError, IPCFailure) as exc:
-        raise IPCFailure(uncertain=sent and (method in {'console.say', 'undo.apply', 'console.command'}
+        raise IPCFailure(uncertain=sent and (method in {'console.say', 'undo.apply', 'console.command', 'console.act'}
                          or method == 'hands.request' and params.get('action') != 'status')) from exc
     finally:
         await close_daemon(writer)
@@ -250,12 +250,11 @@ def reply_message(result: dict, request_id: int) -> dict:
         reply['error'] = '[EMPTY] No text reply from the daemon.'
     elif len(result['reply'].encode('utf-8')) > MAX_FRAME // 2:
         reply['error'] = '[BOUND] Reply exceeds the bridge display limit; not truncated.'
-    elif via in {'gemini', 'gemini-unparsed-command', 'showoff'} and result.get('model'):
+    elif (via == 'showoff' or re.fullmatch(r'gemini(-[a-z-]+)?', via)) and result.get('model'):
         reply.update(text=result['reply'], provenance='live-model')
-    elif via in {'local-intent', 'local-memory', 'local-awareness', 'local-hotword-checkin',
-                 'guest-deflection', 'showoff-refusal'}:
-        reply.update(text='[LOCAL DAEMON — not a model answer]\n' + result['reply'],
-                     provenance='local-daemon')
+    elif via in {'errand', 'guest-deflection', 'showoff-refusal'} or re.fullmatch(r'local-[a-z-]+', via):
+        # Done in plain code. Where it came from travels beside the reply, not in it.
+        reply.update(text=result['reply'], provenance='local-daemon')
     else:
         reply['error'] = '[UNCONFIRMED] Unrecognised reply provenance; not a model answer.'
     return reply
@@ -301,7 +300,7 @@ OBSERVED_PATTERNS = [
 
 
 def observed_intent(text):
-    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(),
+    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:tiema|elaria)\b[\s,!:.-]*", '', text.strip(),
                   flags=re.IGNORECASE)
     return next((kind for kind, pattern in OBSERVED_PATTERNS if pattern.match(text)), None)
 
@@ -321,25 +320,11 @@ CAPABILITIES = {
     'organise': 'Existing configured-root index/plan building; metadata writes, no apply here.',
 }
 BRIDGE_FACTS = (
-    'Bridge facts: text-only; no speech, file reader, calendar or messaging-send adapter. '
+    'Bridge facts: text-only; no speech. What she can do is decided by the daemon, not here. '
     'Status, console.say and the explicit undo prepare/apply review seam are the only RPCs used. '
     'Registry entries describe routes, not current readiness or permission. '
     'No prior model claim is confirmed. This answer does not probe or execute the daemon.'
 )
-CAPABILITY_QUERY = re.compile(
-    r"^(?:(?:what|which)\s+(?:can|could|do|will)\s+you\b|"
-    r"what\s+are\s+your\s+(?:capabilities|abilities|functions)\b|"
-    r"(?:can|could|would|will)\s+you\b|are\s+you\s+able\b|"
-    r"do\s+you\s+(?:support|have\s+access|know\s+how)\b)"
-)
-# Explicit finite request frames, NOT a semantic classifier or all-paraphrase guarantee.
-UNREGISTERED_REQUEST = re.compile(
-    r"^(?:please\s+)?(?:open|read|analyse|analyze|summarise|summarize|inspect|review|load|scan|"
-    r"schedule|reschedule|book|send|text|email|message|whatsapp|dm|notify|reply|"
-    r"create|delete|move|rename|copy|execute|run|install|launch|browse|download|upload|call)\b|"
-    r"^(?:please\s+)?(?:check|show|manage|update|access|what(?:'s| is))\b.*\bcalendar\b"
-)
-
 
 def capability_boundary(text):
     """Return only static registry/bridge facts, or None for the existing conversational path.
@@ -349,25 +334,18 @@ def capability_boundary(text):
     """
     if observed_intent(text):
         return None
-    normalized = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(),
-                        flags=re.IGNORECASE)
-    normalized = ' '.join(normalized.casefold().split()).rstrip('?.!')
-    namespace = re.match(r'^(capability|capabilities|help)(?:\s+(.*))?$', normalized)
-    question = CAPABILITY_QUERY.match(normalized)
-    unsupported = UNREGISTERED_REQUEST.search(normalized)
-    if not (namespace or question or unsupported):
+    # Requests used to be refused here before the daemon saw them ("open", "send",
+    # "can you..."). It now does many of them, and refuses the rest itself.
+    normalized = ' '.join(text.casefold().split()).rstrip('?.!')
+    namespace = re.match(r'^(capability|capabilities)(?:\s+(.*))?$', normalized)
+    if not namespace:
         return None
-    name = namespace[2] if namespace else None
-    if not name and question:
-        simple = re.fullmatch(r'(?:can|could|would|will) you (\w+)', normalized)
-        name = simple[1] if simple else None
+    name = namespace[2]
     if name in CAPABILITIES:
         heading = 'Registered route (not execution or readiness):'
         entries = [name]
     else:
-        heading = ('Capability boundary: unregistered requests are refused; no prior prose claim is confirmed. '
-                   'Fresh-file analysis, calendar and messaging-send requests are refused here. '
-                   'Registered routes only:')
+        heading = 'Registered routes; anything else is passed to the daemon, which says what it cannot do:'
         entries = list(CAPABILITIES)
     return ('[BRIDGE REGISTRY — deterministic, no model call]\n' + heading + '\n' +
             '\n'.join(f'- {name}: {CAPABILITIES[name]}' for name in entries) + '\n' + BRIDGE_FACTS)
@@ -522,6 +500,22 @@ def attribution(result, reply, text, observation):
     return rows
 
 
+VIEWS = ('chat', 'messages', 'activity', 'plans', 'work', 'knows', 'settings')
+ACTS = ('tell', 'settle', 'name', 'drop_reminder', 'tick', 'add', 'forget', 'stop_job', 'open_job', 'set', 'hear')
+BOARD_SECONDS = 2
+
+
+def valid_look(message):
+    return (set(message) == {'t', 'view', 'person'} and message['view'] in VIEWS
+            and isinstance(message['person'], str) and re.fullmatch('[0-9a-f]{0,16}', message['person']) is not None)
+
+
+def valid_act(message):
+    return (set(message) == {'t', 'id', 'do', 'on', 'text'} and message['do'] in ACTS
+            and type(message['id']) is int and 0 < message['id'] <= 2**53 - 1
+            and bounded_text(message['on'], 160) and bounded_text(message['text'], 4000, empty=True))
+
+
 def validate_send(message: dict) -> str | None:
     if set(message) - {'t', 'id', 'text', 'session', 'history'}:
         return 'Unsupported send fields; no turn sent.'
@@ -543,7 +537,7 @@ UNDO_FIELDS = {'op_id', 'plan_id', 'ts', 'op', 'src', 'dst',
 
 
 def undo_scope(text):
-    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(), flags=re.IGNORECASE)
+    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:tiema|elaria)\b[\s,!:.-]*", '', text.strip(), flags=re.IGNORECASE)
     # Existing scoped typed forms. Bare forms deliberately do NOT enter the new route.
     match = re.fullmatch(r'(?:undo\s+since|(?:rudisha|tenda upya)\s+tangu)\s+(\S+?)\s*[!.]*', text, re.IGNORECASE)
     if match:
@@ -652,6 +646,8 @@ class Bridge:
         self.undo_asks = {}  # connection-bound, memory only; daemon tokens never enter the browser
         self.review_private = False
         self.draft_ready = set()
+        self.looking = {}  # connection -> the screen it shows; screens hold no authority
+        self.board_due = {}  # connection -> set when its screen changed or a button was pressed
         self.hands_asks = {}  # connection-bound ephemeral tokens; never browser storage
         # Load only exact assets, never route a caller-controlled filesystem path.
         engine = (assets / 'elaria-visualizer.js').read_bytes()
@@ -684,7 +680,7 @@ class Bridge:
     def page(self):
         return ('''<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Elaria — local text wire</title><style>
+<title>Tiema — local text wire</title><style>
 html,body{margin:0;height:100%;background:#110d1c;color:#dbd2ed;font:12px monospace}
 body{overflow:hidden}
 iframe{display:block;border:0;width:100%;height:100%}
@@ -693,7 +689,7 @@ iframe[hidden]{display:none}
 background:#110d1c;color:#e3bd80;z-index:1}
 </style><script src="/bridge-client.js" defer></script></head><body>
 <p id="wire-error" role="alert" hidden></p>
-<iframe id="console" title="Elaria console"></iframe></body></html>''').encode()
+<iframe id="console" title="Tiema console"></iframe></body></html>''').encode()
 
     def process_request(self, connection, request):
         try:
@@ -813,6 +809,34 @@ background:#110d1c;color:#e3bd80;z-index:1}
                 await self.emit(ws, t='state', name='offline', reason=problem)
                 await ws.close(code=1013, reason='Daemon not live-ready; reconnect later')
                 return
+
+    async def boards(self, ws):
+        """What the open screen shows, sent when it changes. Apart from the chat: she may be busy there."""
+        due, sent = self.board_due[ws], None
+        while True:
+            due.clear()
+            with suppress(IPCFailure):
+                board = await self.rpc(self.socket_path, 'console.board', dict(self.looking[ws]), PROBE_SECONDS)
+                if board != sent:
+                    await self.emit(ws, t='board', board=board)
+                    sent = board
+            with suppress(TimeoutError):
+                await asyncio.wait_for(due.wait(), BOARD_SECONDS)
+
+    async def act(self, ws, message):
+        """One button on a screen. A lost answer is said to be lost and never tried again."""
+        done, say = False, 'I can’t reach her right now.'
+        try:
+            result = await self.rpc(self.socket_path, 'console.act',
+                                    {'do': message['do'], 'id': message['on'], 'text': message['text']}, TURN_SECONDS)
+            done, say = result.get('done') is True, str(result.get('say') or '')[:1000]
+        except IPCFailure as exc:
+            if exc.uncertain:
+                say = 'I lost track of that one. Check before you try again.'
+        with suppress(ConnectionClosed, TimeoutError):
+            await self.emit(ws, t='acted', id=message['id'], done=done, say=say)
+            if ws in self.board_due:
+                self.board_due[ws].set()
 
     async def prepare_undo(self, ws, request_id, scope):
         try:
@@ -1027,7 +1051,7 @@ background:#110d1c;color:#e3bd80;z-index:1}
             await ws.close(code=1013)
             return
         self.clients.add(ws)
-        monitor = event_task = None
+        monitor = event_task = board_task = None
         last_id = 0
         try:
             raw = await asyncio.wait_for(ws.recv(), 5)
@@ -1048,6 +1072,8 @@ background:#110d1c;color:#e3bd80;z-index:1}
                                                 'thinking' if self.busy else 'idle'))
             event_task = asyncio.create_task(self.events(ws))
             monitor = asyncio.create_task(self.health(ws))
+            self.looking[ws], self.board_due[ws] = {'view': 'chat', 'person': ''}, asyncio.Event()
+            board_task = asyncio.create_task(self.boards(ws))
             async for raw in ws:
                 message = json.loads(raw)
                 if isinstance(raw, str) and isinstance(message, dict) and 'command' in message:
@@ -1062,6 +1088,20 @@ background:#110d1c;color:#e3bd80;z-index:1}
                     task = asyncio.create_task(self.draft_command(ws, message))
                     self.turns.add(task)
                     task.add_done_callback(self.turns.discard)
+                    continue
+                if isinstance(raw, str) and isinstance(message, dict) and message.get('t') in ('look', 'act'):
+                    if not (valid_look if message['t'] == 'look' else valid_act)(message):
+                        await self.emit(ws, t='bye', reason='Invalid screen message.')
+                        return
+                    if message['t'] == 'look':
+                        self.looking[ws] = {'view': message['view'], 'person': message['person']}
+                        self.board_due[ws].set()
+                        continue
+                    if message['id'] > last_id:     # each press once
+                        last_id = message['id']
+                        task = asyncio.create_task(self.act(ws, message))
+                        self.turns.add(task)
+                        task.add_done_callback(self.turns.discard)
                     continue
                 if (not isinstance(raw, str) or not isinstance(message, dict)
                         or message.get('t') not in {'send', 'undo-decision', 'hands-control'} or type(message.get('id')) is not int
@@ -1105,13 +1145,15 @@ background:#110d1c;color:#e3bd80;z-index:1}
         except (ConnectionClosed, TimeoutError):
             pass
         finally:
-            tasks = [task for task in (monitor, event_task) if task is not None]
+            tasks = [task for task in (monitor, event_task, board_task) if task is not None]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self.clients.discard(ws)
             self.undo_asks.pop(ws, None)
             self.hands_asks.pop(ws, None)
+            self.looking.pop(ws, None)
+            self.board_due.pop(ws, None)
             # Do NOT cancel/replay the daemon turn when the browser disconnects.
 
     async def start(self):

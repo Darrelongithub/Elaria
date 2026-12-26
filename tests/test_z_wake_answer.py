@@ -1,6 +1,7 @@
 """A verified "Elaria, ..." is answered, and a dropped one doesn't deafen her."""
 from __future__ import annotations
 
+import array
 import asyncio
 import json
 import math
@@ -46,11 +47,14 @@ def daemon(config):
         d.asked.append(params)
         return {"reply": "ok"}
 
-    async def words(session_id, pcm):
+    async def words(session_id, pcm, line=None):
         d.clips.append(pcm)
         return "what time is it", 0.9
 
-    d._ask, d._wake_words = ask, words
+    async def no_line(called):          # the real one dials out
+        return None
+
+    d._ask, d._wake_words, d._wake_line = ask, words, no_line
     d._wake_called = lambda pcm: True
     yield d
     d.store.close()
@@ -240,3 +244,133 @@ def test_a_quiet_voice_is_heard_to_the_end_of_the_sentence(daemon):
     _run_hotword(daemon, PacedSource(quiet + SILENCE * 400))
     assert len(daemon.clips) == 1
     assert len(daemon.clips[0]) / 32000 >= 200 * FRAME_S - 0.2
+
+
+def test_the_transcriber_is_opened_early_only_for_her_name(config, monkeypatch):
+    opened = []
+
+    class Early(Live):
+        async def connect(self):
+            opened.append(self)
+
+    monkeypatch.setattr("assistant.asr.make_live_transport",
+                        lambda config: Early(("final", "Open it."), ("turn_complete", "")))
+    d = Daemon(config)
+    d.dictation._connectivity = lambda: None
+
+    async def go(name_heard):
+        called = asyncio.ensure_future(asyncio.sleep(0, name_heard))
+        line = asyncio.ensure_future(d._wake_line(called))
+        await asyncio.sleep(0.01)
+        early = list(opened)
+        assert all(live.sent == b"" for live in early)      # nothing leaves yet
+        words = await d._wake_words("s", b"\1" * 6400, line) if name_heard else None
+        await d._drop_line(line)
+        return early, words
+
+    assert asyncio.run(go(False)) == ([], None)
+    early, words = asyncio.run(go(True))
+    assert words == ("Open it.", None) and opened == early and len(early) == 1
+    assert early[0].sent and early[0].closed
+    d.store.close()
+
+
+def test_an_empty_room_is_not_examined_but_a_quiet_voice_is():
+    from assistant.wake_guard import WakeGuard
+
+    class Spotter:
+        name, SKIPS_A_QUIET_ROOM = "spotter", True
+        looks = 0
+
+        def score_window(self, pcm):
+            self.looks += 1
+            return 0.0
+
+    spotter = Spotter()
+    guard = WakeGuard(settings={})
+    guard.keyword_model, guard.armed = spotter, True
+    room, voice = speech_frame(100), speech_frame(160)      # a fan; barely above it
+    for _ in range(200):
+        guard.feed(room)
+    before = spotter.looks
+    for _ in range(100):
+        guard.feed(room)
+    assert spotter.looks == before
+    guard.feed(voice)
+    assert spotter.looks == before + 1
+
+
+class Hears:
+    """Knows the owner by loudness 3000; anything else is a stranger."""
+
+    def __init__(self):
+        self.seconds = []
+
+    def available(self):
+        return True
+
+    def score_owner(self, pcm):
+        import array
+
+        self.seconds.append(round(len(pcm) / 32000, 1))
+        loud = [abs(s) for s in array.array("h", pcm)]
+        return 0.5 if loud and sum(loud) / len(loud) > 1000 and max(loud) <= 3300 else 0.05
+
+
+def _called(scorer, name, after):
+    from assistant.wake_guard import WakeGuard
+
+    guard = WakeGuard(settings={"ecapa_high": 0.33, "ecapa_uncertain": 0.25}, scorer=scorer)
+    quiet = speech_frame(20)
+    for frame in [quiet] * 40 + [speech_frame(name)] * 27:
+        guard.note_frame(frame)
+    guard.trigger(keyword_score=0.9)
+    for frame in (after + [quiet] * 84)[:84]:
+        guard.note_frame(frame)
+    return guard.verify()["state"], guard
+
+
+def test_her_name_and_then_silence_is_judged_on_the_name():
+    scorer = Hears()
+    state, guard = _called(scorer, 3000, [])
+    assert state == "attending" and guard.only_called
+    assert scorer.seconds == [0.8]                  # the name, none of the silence
+
+
+def test_a_stranger_cannot_finish_the_owners_sentence():
+    state, _ = _called(Hears(), 3000, [speech_frame(9000)] * 60)
+    assert state == "idle"
+    state, guard = _called(Hears(), 3000, [speech_frame(3000)] * 60)
+    assert state == "attending" and not guard.only_called
+    assert _called(Hears(), 9000, [])[0] == "idle"
+
+
+# The sound plays some sixty times too fast, so the long wait needs room to spare.
+@pytest.mark.parametrize("wait_s, calls", [(3.0, 1), (24.0, 2)])
+def test_after_her_name_alone_she_waits_for_the_rest(daemon, wait_s, calls):
+    tones = []
+
+    async def tone():
+        tones.append(1)
+
+    daemon._wake_chime = tone
+    _arm(daemon)
+    guard = daemon.wake_guard
+    settle = guard.verify
+
+    def verify(**kw):
+        result = settle(**kw)
+        guard.only_called = True
+        return result
+
+    guard.verify = verify
+    # Her name is only ever heard in speech, not in the quiet between.
+    scripted = guard.keyword_model
+    hears = scripted.score_window
+    scripted.score_window = lambda pcm: hears(pcm) if max(array.array("h", pcm)) > 1000 else 0.0
+    room = [speech_frame(20)]
+    _run_hotword(daemon, PacedSource(
+        _owner_stream(84) + room * int(wait_s / FRAME_S)
+        + [speech_frame()] * (60 if calls == 1 else 160) + room * 100))
+    # After the long wait she had given up, so the words counted as a new call.
+    assert len(tones) == calls and len(daemon.asked) == 1

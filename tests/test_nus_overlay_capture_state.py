@@ -33,16 +33,16 @@ def test_capture_state_sequence_drives_surface_transitions():
 
     controller = NusSurfaceController()
     seen = []
-    for state in ("armed", "verifying", "open", "muted", "released"):
+    for state in ("armed", "verifying", "open", "thinking", "muted", "released"):
         cmd = controller.capture_state(state)
         seen.append((cmd.visible, cmd.capture_state))
-    assert seen == [(True, "idle"), (True, "verifying"), (True, "listening"),
-                    (True, "speaking"), (False, "idle")]
+    assert seen == [(False, "idle"), (True, "verifying"), (True, "listening"),
+                    (True, "thinking"), (True, "speaking"), (False, "idle")]
 
 
 def test_unknown_capture_state_hides_rather_than_lies():
     cmd = NusSurfaceController().capture_state("some-future-state")
     assert cmd.visible is False
     assert set(CAPTURE_STATE_VIEW) == {
-        "armed", "verifying", "open", "muted",
+        "armed", "thinking", "verifying", "open", "muted",
         "stalled", "unavailable", "released"}

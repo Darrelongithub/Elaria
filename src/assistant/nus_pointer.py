@@ -295,6 +295,13 @@ def _clean_point_target(raw: str, *, strip_demonstrative: bool = False) -> tuple
     return cleaned, role_hint
 
 
+#: What the microphone made of "circle" (heard 2026-12-24), only before "the word" or "the text".
+_MISHEARD = re.compile(r"^\s*(?:suckle|sickle|cycle|sakal|circo|cerco|sirkle|circles|circled)\s+(?=(?:for\s+me\s+)?the\s+(?:word|text)\b)", re.I)
+#: "Look at my screen and find the word blueprint and circle it."
+_FIND_AND = re.compile(r"^\s*(?:look\s+at\s+(?:my|the)\s+screen(?:\s+right\s+now)?,?\s+(?:and\s+)?)?(?:find|look\s+for|locate)\s+(?:me\s+)?(?P<what>.+?)"
+                       r"(?:\s+on\s+(?:my|the|this)\s+(?:screen|page))?,?\s+(?:and\s+)?(?:then\s+)?(?:circle|highlight|point\s+(?:at|to))\s+(?:it|that)\s*[?.!]*\s*$", re.I)
+
+
 def parse_point_instruction(text: str) -> PointInstruction | None:
     """Parse an explicit screen-pointing utterance, or return None.
 
@@ -306,9 +313,11 @@ def parse_point_instruction(text: str) -> PointInstruction | None:
     """
     if not isinstance(text, str):
         return None
-    stripped = text.strip()
+    stripped = _MISHEARD.sub("circle ", text.strip())
     if not stripped or stripped[0] in ('"', "'"):
         return None
+    if both := _FIND_AND.match(stripped):
+        stripped = f"circle {both['what']}"
     for tag, pattern in _POINT_PATTERNS:
         match = pattern.match(stripped)
         if match:

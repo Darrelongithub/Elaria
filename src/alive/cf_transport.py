@@ -181,6 +181,12 @@ class CFWhatsAppTransport:
                 f"refusing free-form session send: window opened {elapsed}s ago "
                 f"(outside the {SERVICE_WINDOW_SECONDS}s / 24h window)")
 
+    async def show_typing(self, message_id: str) -> None:
+        """Blue ticks and "typing…" the moment a message lands. WhatsApp clears it
+        after 25 s or with the reply. It says nothing, costs nothing and may fail."""
+        await self._send({"messaging_product": "whatsapp", "status": "read", "message_id": str(message_id),
+                          "typing_indicator": {"type": "text"}})
+
     async def send_service_reply(self, to_e164: str, text: str, *,
                                  now: datetime | None = None,
                                  attempt_key: str) -> dict:

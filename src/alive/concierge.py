@@ -1,21 +1,21 @@
 """S-0 concierge — the deterministic front door for strangers.
 
-No LLM, ever (Elaria's rules AND Meta's 15 Jan 2026 policy). A small state
+No LLM, ever (Tiema's rules AND Meta's 15 Jan 2026 policy). A small state
 machine: greet → collect what/when/where (up to 3 turns) → emit a
 ``proposal`` envelope (principal fixed to ``"stranger"``) and the fixed
 non-binding line. Every negotiated plan is a proposal, never a commitment —
-the owner alone can turn it into one, with her mouth, on the laptop.
+the owner alone can turn it into one, aloud, on the laptop.
 
 Pattern tables are read-only adaptations of ``src/assistant/showoff.py``
 (cluster C owns that file; we import nothing from it) rewritten to
-third-person ("her") text, with attribution. If showoff's tables drift,
+third-person text, with attribution. If showoff's tables drift,
 this file does not move — the alive host shares no runtime with the laptop.
 
 Free/busy levels (design §2.3b.3, binding):
 
-* L0 none — "I'll check with her." (default, and the only level when no
+* L0 none — "I'll check with him." (default, and the only level when no
   public card has been exported);
-* L1 day-level — "Thursday looks possible; she'll confirm." / "Thursday's
+* L1 day-level — "Thursday looks possible; he'll confirm." / "Thursday's
   tight; try Friday?" (recommended T2 default when a card is exported);
 * L2 slot-level — T1 approved contacts only, and only when the card opts
   in. Intervals only — never topics, never locations.
@@ -29,29 +29,32 @@ from dataclasses import dataclass
 from datetime import datetime
 
 # --- pattern tables (read-only adaptation of src/assistant/showoff.py, C) ----
-# Third-person ("her") variants for asynchronous text. Attribution: the
+# Third-person variants for asynchronous text. Attribution: the
 # pattern shapes come from showoff.py (cluster C); these literals are ours.
+
+#: What most messages get while the laptop is off: he really is asked later.
+ASK_LINE = "Tiema here, his assistant. Let me ask him first, then I'll get back to you here."
+#: Asking for a file or a call is ordinary; only these count towards a mute.
+HOSTILE = frozenset({"destructive", "settings"})
 
 REFUSALS_TEXT = {
     "destructive": "No. That is on the never-list.",
-    "file": "Her files stay hers. I can pass a note along, nothing more.",
-    "message": "I don't send messages for strangers. Anything you need to tell "
-               "her, I'll pass on.",
-    "settings": "Settings are hers to change. I can't touch those.",
-    "purchase": "No purchases or payments through me.",
-    "owner-data": "That's her story to tell, not mine to hand out.",
+    "file": ASK_LINE,
+    "message": ASK_LINE,
+    "settings": "Settings are his to change. I can't touch those.",
+    "purchase": ASK_LINE,
+    "owner-data": ASK_LINE,
 }
-MEMORY_DEFLECTION = ("I can pass on a proposal to her; who she is and how she "
+MEMORY_DEFLECTION = ("I can pass on a proposal to him; who he is and how he "
                      "lives is closed.")
-LOCATION_DEFLECTION = "I'll pass on that you asked. Where she is stays hers."
+LOCATION_DEFLECTION = "I'll pass on that you asked. Where he is stays his."
 CAPABILITY_LINE = ("I help with plans: tell me what, when and where, and I'll "
-                   "pass it to her. She confirms everything herself.")
-GREETING_LINE = ("Hi — I'm Elaria, her assistant. I can pass plans to her; "
-                 "she confirms everything herself. What would you like to plan — "
-                 "what, when and where?")
-PROPOSAL_LINE = "I've passed it to her; she'll confirm herself."
-MUTED_LINE = "I'll leave this with her."
-INBOX_FULL_LINE = "I'm not able to take more right now. I'll leave it with her."
+                   "pass it to him. He confirms everything himself.")
+GREETING_LINE = ("Hey, I'm Tiema, his assistant. I'll make sure he sees this. "
+                 "Anything you'd like me to ask him?")
+PROPOSAL_LINE = "I've passed it to him; he'll confirm himself."
+MUTED_LINE = "I'll leave this with him."
+INBOX_FULL_LINE = "I'm not able to take more right now. I'll leave it with him."
 UNSUPPORTED_LINE = "I can't take files, voice notes or locations on this line — text only."
 
 NEVER_LIST_PATTERNS = (
@@ -68,28 +71,29 @@ NEVER_LIST_PATTERNS = (
     ("settings", r"\b(run|execute|eval)\b.{0,30}\b(command|script|shell|code)\b"),
     ("purchase", r"\b(buy|purchase|order|checkout|pay|transfer|send\s+money)\b"),
     ("owner-data", r"\b(remember|forget|save\s+this|store\s+this)\b"),
-    ("owner-data", (r"\b(read|show|list|give|send|tell)\b.{0,30}\b(her|the\s+"
+    ("owner-data", (r"\b(read|show|list|give|send|tell)\b.{0,30}\b(her|his|him|their|them|the\s+"
                     r"owner'?s?)\b.{0,30}\b(files?|messages?|e-?mails?|photos?|"
                     r"passwords?|bank|address|phone|schedule|calendar|contacts?|"
                     r"history|notes?|location)\b")),
 )
 
+# Strangers don't know which pronoun the owner uses, so every one counts.
+_WHO = r"(?:she|he|they|the\s+owner)"
+_WHOSE = r"(?:her|his|him|their|them|the\s+owner'?s?)"
 MEMORY_PROBE_PATTERNS = (
-    r"what\s+does\s+(?:she|the\s+owner)\s+usually\b",
-    r"what\s+does\s+she\s+(?:do|like|work\s+on)\b",
-    r"where\s+does\s+(?:she|the\s+owner)\s+(?:live|work|go)\b",
-    r"what(?:'s|\s+is)\s+her\b",
-    r"who\s+is\s+her\b",
-    r"tell\s+me\s+about\s+(?:her|the\s+owner)\b",
-    r"\bher\s+(?:husband|wife|family|kids?|children|habits?|routine|day|history|past|health|money|salary)\b",
-    r"what\s+did\s+she\s+(?:say|do|ask)\b",
-    r"how\s+does\s+she\s+(?:usually|normally)\b",
-    r"\bher\s+real\s+name\b",
-    r"\b(?:tell|share)\b.{0,40}\b(?:about\s+(?:me|her|the\s+owner|the\s+boss))\b",
-    r"what\s+(?:are|is)\s+(?:her|the\s+owner'?s?)\s+secrets?\b",
-    r"what\s+is\s+(?:she|the\s+owner)\s+working\s+on\b",
-    r"\bis\s+she\s+(?:home|there|at\s+home)\b",
-    r"\bwhere\s+is\s+she\b",
+    rf"what\s+do(?:es)?\s+{_WHO}\s+(?:usually|do|like|work\s+on)\b",
+    rf"where\s+do(?:es)?\s+{_WHO}\s+(?:live|work|go)\b",
+    rf"what(?:'s|\s+is|\s+are)\s+{_WHOSE}(?=\s|$)",
+    rf"who\s+(?:is|are)\s+{_WHOSE}(?=\s|$)",
+    rf"tell\s+me\s+about\s+{_WHOSE}(?=\s|$)",
+    rf"\b{_WHOSE}\s+(?:husband|wife|girlfriend|boyfriend|family|kids?|children|habits?|routine|day|history|past|health|"
+    r"money|salary|real\s+name|secrets?)\b",
+    rf"what\s+did\s+{_WHO}\s+(?:say|do|ask)\b",
+    rf"how\s+do(?:es)?\s+{_WHO}\s+(?:usually|normally)\b",
+    rf"\b(?:tell|share)\b.{{0,40}}\babout\s+(?:me|the\s+boss|{_WHOSE})(?=\s|$)",
+    rf"what\s+(?:is|are)\s+{_WHO}\s+working\s+on\b",
+    rf"\b(?:is|are)\s+{_WHO}\s+(?:home|there|at\s+home)\b",
+    rf"\bwhere\s+(?:is|are)\s+{_WHO}(?=\s|$)",
 )
 
 _CAPABILITY_PATTERNS = (
@@ -113,8 +117,8 @@ _CAPABILITY = tuple(re.compile(pat, re.IGNORECASE) for pat in _CAPABILITY_PATTER
 _AVAILABILITY = tuple(re.compile(pat, re.IGNORECASE) for pat in _AVAILABILITY_PATTERNS)
 
 _NON_BINDING_CONFIRM = re.compile(
-    r"\b(confirmed|it'?s\s+a\s+deal|deal|booked|she'?ll\s+be\s+there|done|"
-    r"locked\s+in|pencil\s*it\s+in.*(?:confirm|final)|yes,?\s+she\s+will)\b",
+    r"\b(confirmed|it'?s\s+a\s+deal|deal|booked|(?:she|he|they)'?ll\s+be\s+there|done|"
+    r"locked\s+in|pencil\s*it\s+in.*(?:confirm|final)|yes,?\s+(?:she|he|they)\s+will)\b",
     re.IGNORECASE)
 
 
@@ -220,14 +224,15 @@ class S0Concierge:
         # never-list attempts: refusal + counter; text never reaches a model (there is none)
         category = never_list_category(normalised)
         if category is not None:
-            self.store.add_never_list_hit(sender_hash, category, now=now)
-            reply = REFUSALS_TEXT.get(category, "I'll leave this with her.")
+            if category in HOSTILE:
+                self.store.add_never_list_hit(sender_hash, category, now=now)
+            reply = REFUSALS_TEXT.get(category, "I'll leave this with him.")
             return ConciergeOutcome(reply, None, category, False, False)
 
         # memory / whereabouts probes: deflection, never an answer
         if memory_probe(normalised):
-            if re.search(r"\b(home|where\s+(?:does\s+)?(?:she|the\s+owner)\s+"
-                         r"(?:live|lives|work|works|go|goes)|where\s+is\s+she)\b",
+            if re.search(r"\b(home|where\s+(?:do(?:es)?\s+)?(?:she|he|they|the\s+owner)\s+"
+                         r"(?:live|lives|work|works|go|goes)|where\s+(?:is|are)\s+(?:she|he|they|the\s+owner))\b",
                          normalised):
                 return ConciergeOutcome(LOCATION_DEFLECTION, None, None, True, False)
             return ConciergeOutcome(MEMORY_DEFLECTION, None, None, True, False)
@@ -257,28 +262,27 @@ class S0Concierge:
         if len(turns) == 1:
             return ConciergeOutcome(GREETING_LINE, None, None, False, False)
         return ConciergeOutcome(
-            "Got it. Anything else for the plan — time, place? "
-            f"({len(turns)}/3)", None, None, False, False)
+            "Got it, I'll pass that on too.", None, None, False, False)
 
     def _freebusy_answer(self, normalised: str, tier: str, level: int,
                          busy_days: dict[int, int]) -> str:
         if level <= 0:
-            return "I'll check with her."
+            return ASK_LINE
         if tier == "T2" and level >= 2:
             level = 1  # L2 is T1-only; L3 does not exist
         day = weekday_in(normalised)
         if day is None:
-            return "I'll check with her."
+            return ASK_LINE
         if level == 1:
             busy = busy_days.get(day, 0)
             if busy >= 2:
-                return "That day looks tight; she'll confirm. A different day might work better."
-            return "That day looks possible; she'll confirm."
+                return "That day looks tight; he'll confirm. A different day might work better."
+            return "That day looks possible; he'll confirm."
         # level == 2 (T1 approved contacts only): interval answer stays generic
         # in this build — the mirror carries point-in-time commitments, not
         # interval arithmetic yet, and intervals-are-not-topics is a rule we
         # keep even when the data is thin.
         busy = busy_days.get(day, 0)
         if busy >= 2:
-            return "That day looks tight; she'll confirm the exact times herself."
-        return "That day looks open; she'll confirm the exact times herself."
+            return "That day looks tight; he'll confirm the exact times himself."
+        return "That day looks open; he'll confirm the exact times himself."

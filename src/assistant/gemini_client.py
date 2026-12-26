@@ -35,6 +35,7 @@ from .config import voice_model as configured_voice_model
 from .cost import estimate_tokens, iso_now, shadow_cost_usd
 from .fixtures import FixtureStore, fixture_key
 from .journal_log import error_text, log_event
+from .listener import as_written, say_as
 from .model_registry import assert_model_permitted, verified_free_tier_rpm
 from .voice_catalogue import (
     live_catalogue,
@@ -85,6 +86,75 @@ async def _live_session(manager):
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(manager.__aexit__(None, None, None), LIVE_CLOSE_S)
+
+
+class _WarmLines:
+    """Live sessions opened before there is anything to say.
+
+    Dialling takes over a second and hanging up half of one, out of a render of
+    three. These live on a thread of their own, since a session belongs to the
+    event loop that opened it. Unused ones are closed after `KEEP_S`.
+    """
+
+    KEEP_S, MOST = 40.0, 2
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._loop = None
+        self._lines: list = []          # (key, opened at, future of (manager, session))
+
+    def _on_loop(self, coroutine):
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(target=self._loop.run_forever, daemon=True,
+                                 name="voice-lines").start()
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+
+    def open(self, key, dial) -> None:
+        async def opened():
+            manager = dial()
+            return manager, await asyncio.wait_for(manager.__aenter__(), LIVE_CONNECT_S)
+
+        with self._lock:
+            fresh = [line for line in self._lines if line[0] == key
+                     and time.monotonic() - line[1] < self.KEEP_S / 2]
+        for _ in range(self.MOST - len(fresh)):
+            line = (key, time.monotonic(), self._on_loop(opened()))
+            with self._lock:
+                self._lines.append(line)
+            self._on_loop(self._expire(line))
+
+    async def _expire(self, line) -> None:
+        await asyncio.sleep(self.KEEP_S)
+        with self._lock:
+            if line not in self._lines:
+                return
+            self._lines.remove(line)
+        await self._hang_up(line[2])
+
+    @staticmethod
+    async def _hang_up(future) -> None:
+        with contextlib.suppress(Exception):
+            manager, _session = await asyncio.wrap_future(future)
+            await asyncio.wait_for(manager.__aexit__(None, None, None), 5.0)
+
+    def run(self, key, work, timeout_s: float):
+        """`work(session)` on an open line, or LookupError if there is none."""
+        with self._lock:
+            line = next((line for line in self._lines if line[0] == key), None)
+            if line is None:
+                raise LookupError("no open line")
+            self._lines.remove(line)
+
+        async def go():
+            try:
+                _manager, session = await asyncio.wrap_future(line[2])
+                return await work(session)
+            finally:
+                self._on_loop(self._hang_up(line[2]))       # nobody waits for goodbye
+
+        return self._on_loop(go()).result(timeout_s)
 
 
 def _run_coroutine_sync(factory, timeout_s: float = 60.0):
@@ -237,6 +307,7 @@ class _SdkTransport:
                 f"--extra live` (or pip install -U 'assistant[live]')."
             )
         self._client = genai.Client(api_key=api_key)
+        self._warm = _WarmLines()
 
     def generate(self, model: str, contents, config: dict,
                  on_first_token: Callable[[], None] | None = None) -> dict:
@@ -323,6 +394,30 @@ class _SdkTransport:
             },
         }
 
+    @staticmethod
+    def _voice_config(voice_name: str):
+        from google.genai import types
+
+        # The dict form of Content composes in the SDK and survives simple
+        # test doubles for `google.genai.types` that only stub the classes
+        # below (no `Content`/`Part` attributes).
+        return types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction={"parts": [{"text": _READ_VERBATIM_INSTRUCTION}]},
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                )
+            ),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+        )
+
+    def warm_audio(self, model: str, voice_name: str) -> None:
+        """Open lines for `generate_audio` to use soon. Nothing is sent on them."""
+        config = self._voice_config(voice_name)
+        self._warm.open((model, voice_name),
+                        lambda: self._client.aio.live.connect(model=model, config=config))
+
     def generate_audio(self, model: str, text: str, voice_name: str, *,
                        on_chunk=None) -> dict:
         """Native audio from a LIVE model (Stage A fix).
@@ -351,23 +446,12 @@ class _SdkTransport:
         (the W6 whale was synthesized-but-unheard time). The speech service
         never passes a playback sink while the fidelity gate is pending.
         """
-        from google.genai import types
+        config = self._voice_config(voice_name)
+        # Speech is about 0.08 s a letter. One render of 49 letters came back 44 s
+        # long with a perfect transcript (2026-12-25): she would have hung there.
+        longest_s = 6.0 + 0.2 * len(text)
 
-        # The dict form of Content composes in the SDK and survives simple
-        # test doubles for `google.genai.types` that only stub the classes
-        # below (no `Content`/`Part` attributes).
-        config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction={"parts": [{"text": _READ_VERBATIM_INSTRUCTION}]},
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
-                )
-            ),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-        )
-
-        async def render() -> dict:
+        async def render(line=None) -> dict:
             pcm = bytearray()
             transcription_parts: list[str] = []
             transcription_finished = False
@@ -375,8 +459,8 @@ class _SdkTransport:
             rate = 24000
             tokens_in = 0
             tokens_out = 0
-            async with _live_session(
-                    self._client.aio.live.connect(model=model, config=config)) as session:
+            async with (contextlib.nullcontext(line) if line is not None else _live_session(
+                    self._client.aio.live.connect(model=model, config=config))) as session:
                 sent = False
                 if hasattr(session, "send_client_content"):
                     try:
@@ -429,6 +513,8 @@ class _SdkTransport:
                             match = re.search(r"rate=(\d+)", mime)
                             if match:
                                 rate = int(match.group(1))
+                            if len(pcm) / 2 / rate > longest_s:
+                                raise LiveStalled(f"the render ran on past {longest_s:.0f}s of sound")
                     output = getattr(content, "output_transcription", None)
                     if output is not None:
                         fragment = getattr(output, "text", None)
@@ -459,17 +545,24 @@ class _SdkTransport:
         # Speech arrives about as fast as it is spoken, so its length bounds it.
         total_s = min(30.0, 9.0 + 0.1 * len(text))
 
-        async def bounded() -> dict:
+        async def bounded(line=None) -> dict:
             try:
                 async with asyncio.timeout(total_s):
-                    return await render()
+                    return await render(line)
             except LiveStalled:
                 raise
             except TimeoutError as exc:
                 raise LiveStalled(f"the render took over {total_s:.0f}s") from exc
 
+        result = None
+        if on_chunk is None:
+            # An open line may have gone stale; then dial as usual.
+            with contextlib.suppress(Exception):
+                result = self._warm.run((model, voice_name), bounded, 32.0)
+                if not (result.get("pcm") and result.get("completed")):
+                    result = None
         try:
-            result = _run_coroutine_sync(bounded, timeout_s=32.0)
+            result = result or _run_coroutine_sync(bounded, timeout_s=32.0)
         except LiveStalled:
             if on_chunk is not None:
                 raise           # part of it was already heard: never say it twice
@@ -1059,6 +1152,23 @@ class GeminiClient:
             "voices": catalogue.get("voices", []),
         }, "voice": validation}
 
+    def warm_voice(self) -> None:
+        """Dial ahead for the next `generate_voice`, in the approved voice only."""
+        request = self.voice_request("")
+        dial = getattr(self._transport, "warm_audio", None)
+        if dial is None or not request["voice_allowed"] or not self.can_speak():
+            return
+        assert_model_permitted(request["model"])
+        dial(request["model"], request["voice_name"])
+        self.voice_catalogue()      # the first render of the day waits for this
+
+    async def warm_chat(self) -> None:
+        """Have the connection open before the question: a cold one adds a second."""
+        client = getattr(self._transport, "_client", None)
+        if self.mode == "live" and client is not None:
+            await asyncio.wait_for(
+                client.aio.models.get(model=self.config.model_for_role("chat")), 3.0)
+
     def generate_voice(self, text: str, *, voice: str | None = None,
                        correlation_id: str = "-",
                        on_chunk=None) -> dict:
@@ -1107,7 +1217,9 @@ class GeminiClient:
             for try_no in range(4):
                 try:
                     response = self._transport.generate_audio(
-                        model, text, request["voice_name"], **audio_kwargs)
+                        model, say_as(text), request["voice_name"], **audio_kwargs)
+                    if isinstance(response, dict) and response.get("transcription"):
+                        response["transcription"] = as_written(text, response["transcription"])
                     break
                 except Exception as exc:  # same backoff posture as text calls
                     if try_no == 3 or not _is_retryable(exc):
@@ -1204,9 +1316,64 @@ class GeminiClient:
         generate_async = getattr(self._transport, "generate_async", None)
         if not callable(generate_async):
             raise TypeError("async chat selected without an async transport")
-        return await generate_async(
-            model, contents, gen_config, on_first_token=on_first_token,
-            deadline=deadline)
+        gemini = self.config.section("gemini")
+        backup = str(gemini.get("chat_backup") or "")
+        if (not backup or backup == model or on_first_token is None
+                or model != self.config.model_for_role("chat")):
+            return await generate_async(
+                model, contents, gen_config, on_first_token=on_first_token,
+                deadline=deadline)
+        assert_model_permitted(backup)
+        return await self._first_to_speak(
+            [model, backup], float(gemini.get("chat_backup_after_s", 1.5)),
+            lambda name, spoke: generate_async(name, contents, gen_config,
+                                               on_first_token=spoke, deadline=deadline),
+            on_first_token)
+
+    @staticmethod
+    async def _first_to_speak(models: list[str], after_s: float, ask,
+                              on_first_token: Callable[[], None]) -> dict:
+        """Ask the second model when the first is slow; keep whoever starts first.
+
+        The same request to one model took 0.7 s or 5 s at random, and another
+        answered in one all along (measured 2026-12-24).
+        """
+        spoke: asyncio.Queue[str] = asyncio.Queue()
+        tasks: dict[str, asyncio.Task] = {}
+
+        def start(name: str) -> None:
+            tasks[name] = asyncio.ensure_future(ask(name, lambda: spoke.put_nowait(name)))
+            # Done without a word (an error, an empty reply) also counts as news.
+            tasks[name].add_done_callback(lambda _task: spoke.put_nowait(name))
+
+        def failed(name: str) -> bool:
+            task = tasks[name]
+            return task.done() and (task.cancelled() or task.exception() is not None)
+
+        try:
+            start(models[0])
+            try:
+                winner = await asyncio.wait_for(spoke.get(), after_s)
+            except TimeoutError:
+                winner = None
+            if winner is None or failed(winner):
+                if winner is not None and not _is_retryable(tasks[winner].exception()):
+                    return tasks[winner].result()       # raises what went wrong
+                start(models[1])
+                winner = await spoke.get()
+                while failed(winner) and not all(failed(name) for name in tasks):
+                    winner = await spoke.get()
+                if all(failed(name) for name in tasks):
+                    return tasks[models[0]].result()
+            on_first_token()
+            if winner != models[0]:
+                log_event("chat.backup", verdict="used",
+                          detail=f"model_version={winner}; {models[0]} had not started")
+            return await tasks[winner]
+        finally:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     def _transport_generate(self, model: str, contents, gen_config: dict,
                             on_first_token: Callable[[], None] | None = None) -> dict:

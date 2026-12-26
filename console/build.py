@@ -105,12 +105,12 @@ def gate_verbatim(path):
 
 
 def main():
-    for f in (("src", "shell.js"), ("elaria-visualizer.js",), ("vendor", "three.min.js")):
+    for f in (("src", "shell.js"), ("src", "rooms.js"), ("elaria-visualizer.js",), ("vendor", "three.min.js")):
         gate_js(os.path.join(HERE, *f))
     gate_verbatim(os.path.join(HERE, "elaria-visualizer.js"))
     gate_glsl(os.path.join(HERE, "elaria-visualizer.js"))
 
-    css = read("src", "shell.css")
+    css = read("src", "shell.css") + "\n" + read("src", "rooms.css")
     markup = read("src", "shell.html")
     js = read("src", "shell.js")
     three = read("vendor", "three.min.js")
@@ -122,7 +122,7 @@ def main():
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
         '<meta name="color-scheme" content="dark">\n'
-        "<title>Elaria</title>\n"
+        "<title>Tiema</title>\n"
         "<!--\n"
         "  Elaria console shell v6 - one self-contained file.\n"
         "  zero external references, zero network calls, no api key touched.\n"
@@ -134,6 +134,7 @@ def main():
         + inline("three.min.js", three) + "\n"
         + inline("elaria-visualizer.js", engine) + "\n"
         + inline("shell.js", js) + "\n"
+        + inline("rooms.js", read("src", "rooms.js")) + "\n"
         "</body>\n</html>\n"
     )
 

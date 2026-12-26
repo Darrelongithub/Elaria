@@ -2,7 +2,7 @@
 # Literal-pin fallback, kept in a file rather than pasted through chat formatting.
 # Trust this file from the selected immutable release, just like its manifest.
 # Default: verification only. Optional explicit --install or --check-installed.
-expected='c0a558a7116a38ef0b0abd68ca39f6994c93253f3b15f94ce81cc276ee8185fb'
+expected='51cc2f6d3a578e24322243f4d1f870d468941c3e518e3946100b4971b3f8c85d'
 case "${1-}" in
     ''|--install|--check-installed) ;;
     *) printf '%s\n' 'STOP exit=2 reason=unsupported_action'; exit 2 ;;

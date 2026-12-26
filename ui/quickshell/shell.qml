@@ -1,4 +1,4 @@
-// Elaria overlay — a floating dictation pill (§3.9, Phase 2).
+// Tiema overlay — a floating dictation pill (§3.9, Phase 2).
 //
 // DUMB RENDERER BY DESIGN (§1.1): all state decisions live in
 // assistant/overlay.py (tested headless). This file only binds:

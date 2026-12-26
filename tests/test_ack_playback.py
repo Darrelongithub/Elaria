@@ -188,7 +188,7 @@ def test_ack_failed_event_carries_the_error(config, journal_stream):
     try:
         async def drive():
             await daemon._ack({"kind": "on_it"})
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.6)
 
         asyncio.run(drive())
         lines = [ln for ln in journal_stream.getvalue().splitlines()

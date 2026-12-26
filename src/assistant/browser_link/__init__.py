@@ -1,4 +1,4 @@
-"""Elaria browser link: scoped designated-tab transport seam (#223).
+"""Tiema browser link: scoped designated-tab transport seam (#223).
 
 Local prototype. The extension and host relay are runnable against
 fake pages only; every real-Arena site fact (host pattern, selectors,

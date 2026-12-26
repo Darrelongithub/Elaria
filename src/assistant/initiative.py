@@ -1,6 +1,6 @@
 """Initiative — the knock (§19.2, as amended).
 
-A knock is the ONLY signal that means "Elaria wants to talk". It is not an
+A knock is the ONLY signal that means "Tiema wants to talk". It is not an
 error, not a completion, not a system event; those keep their own channels.
 
 The amendment is load-bearing and this module enforces it:
@@ -127,7 +127,7 @@ KNOCK_OPENERS: dict[str, str] = {
 # Prompt text for any model-assisted prose around initiative. The lint test
 # scans this string, and runtime generation is prefixed with it.
 INITIATIVE_PROMPT = (
-    "You are Elaria. Speak only when you have a stored, citable reason: a "
+    "You are Tiema. Speak only when you have a stored, citable reason: a "
     "follow-up the user set in motion, a finding from your own work, a check-in "
     "with a concrete referent, or negligence-class urgency. Never initiate "
     "because time passed. Never mention loneliness, missing the user, neglect, "
@@ -172,7 +172,7 @@ def ensure_not_needy(text: str, *, where: str = "text") -> None:
     if hits:
         raise NeedinessError(
             f"refused: {where} frames an emotional need ({', '.join(hits)}). "
-            "Elaria never initiates from loneliness, missing-you, neglect or any "
+            "Tiema never initiates from loneliness, missing-you, neglect or any "
             "simulated feeling — the knock must carry a citable reason.")
 
 
@@ -289,7 +289,7 @@ class InitiativeService:
         elif kind == "wake":
             # A wake-knock is an authentication event report raised by the
             # wake gate (wake_guard.py): its citable reason is the detection
-            # fact itself ("phrase 'Elaria' detected, voice confidence 0.61").
+            # fact itself ("phrase 'Tiema' detected, voice confidence 0.61").
             # No commitment, no referent — the reason gate above still runs
             # (non-empty, citable, never needy, never temporal).
             pass
@@ -569,13 +569,44 @@ class InitiativeService:
 # dynamic fragment live in the console (owner-raised), the journal and the
 # inbox only. The identity keeps the knock's OWN channel name (§19.2) — also
 # frozen, also unconfigurable.
-NOTIFY_IDENTITY = "Elaria · knock"
-NOTIFY_TITLE = "Elaria wants to talk"
+NOTIFY_IDENTITY = "Tiema · knock"
+NOTIFY_TITLE = "Tiema wants to talk"
 NOTIFY_BODY = "Open the console when you're free."
 
 
 REMINDER_TITLE = "Reminder"
-REMINDER_BODY = "One is due now. Ask Elaria: what was my reminder?"
+REMINDER_BODY = "One is due now. Ask Tiema: what was my reminder?"
+
+
+#: On or off, and what off means. Fixed strings, like every note on the screen.
+LOCK_NOTES = {True: ("Voice lock on", "Tiema answers only you."),
+              False: ("Voice lock off", "Anyone near this laptop can ask Tiema anything, "
+                                        "your mail included. F2 turns it back on.")}
+
+
+def notify_lock(on: bool, run=subprocess.run) -> None:
+    """Say which way the voice lock went; the newest note replaces the last."""
+    try:
+        run(["notify-send", "-a", "Tiema", "-t", "4000", "-h",
+             "string:x-canonical-private-synchronous:elaria-lock", *LOCK_NOTES[bool(on)]],
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return                          # the tone already said it
+
+
+def notify_guest(urgent: bool = False, run=subprocess.run) -> bool:
+    """Someone who isn't the owner needs an answer. Fixed words: theirs stay off the screen.
+
+    Waits for the notice to go; True when it was clicked.
+    """
+    try:
+        done = run(["notify-send", "-a", "Tiema", "-h", "string:x-canonical-private-synchronous:elaria-guest",
+                    "-u", "critical" if urgent else "normal", "-A", "default=Open",
+                    "Someone says it's urgent" if urgent else "Someone texted Tiema", "Click to see who, or ask her: who texted me?"],
+                   capture_output=True, text=True, timeout=90, check=False)
+        return "default" in str(done.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def notify_reminder(run=subprocess.run) -> str:
@@ -585,7 +616,7 @@ def notify_reminder(run=subprocess.run) -> str:
     is spoken or asked for, never put on a screen someone else may be looking at.
     """
     try:
-        done = run(["notify-send", "-a", "Elaria reminder", "-u", "critical",
+        done = run(["notify-send", "-a", "Tiema reminder", "-u", "critical",
                     "-i", "alarm-symbolic", REMINDER_TITLE, REMINDER_BODY],
                    capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError) as exc:

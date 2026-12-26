@@ -1,7 +1,7 @@
 """Show-off mode (§19.3) — demo voice, zero transferred authority.
 
 Entry is the owner's, and only the owner's: a voiceprint-verified command
-("Elaria, show off" / "talk to them"), spoken with the owner present. A guest
+("Tiema, show off" / "talk to them"), spoken with the owner present. A guest
 who says the same words gets nothing — the phrase is not the credential.
 
 What changes inside the mode is exactly one thing: the speaker-verification gate
@@ -36,6 +36,7 @@ from pathlib import Path
 from . import intents as intent_ledger
 from .cost import iso_now
 from .disclosure import is_sensitive
+from .persona import PLAY, TEETH
 from .safety import assert_within_sandbox
 
 
@@ -44,12 +45,17 @@ class ShowoffError(RuntimeError):
 
 
 ENTRY_PHRASES = (
+    "tiema show off",
+    "tiema talk to them",
     "elaria show off",
     "elaria talk to them",
     "talk to them",
     "show off",
 )
 STOP_PHRASES = (
+    "tiema stop",
+    "tiema stop showing off",
+    "tiema end demo",
     "elaria stop",
     "elaria stop showing off",
     "elaria end demo",
@@ -138,8 +144,8 @@ CAPABILITY_PATTERNS: tuple[str, ...] = (
 )
 
 SHOWOFF_PROMPT = (
-    "Show-off mode is on. The owner invited this room. Speak with performative "
-    "confidence — one notch up, not off the leash. Roast situations, never a "
+    "Show-off mode is on. The owner invited this room. Be sure of "
+    "yourself and at ease; never put on a show. Roast situations, never a "
     "guest's body, accent, identity, history or real traits. Guests may ask "
     "what you can do; answer only from demonstrated behaviour. Private memory "
     "is closed: never state the owner's facts, history, habits, relationships, "
@@ -248,7 +254,7 @@ class ShowoffService:
         claims = "\n".join(f"- I can {e['claim']}" for e in report["available"])
         denials = "\n".join(f"- {e['area']}: {e['why']}" for e in report["no_path"])
         return (
-            f"{SHOWOFF_PROMPT}\n\n"
+            f"{SHOWOFF_PROMPT}\n{TEETH}{PLAY}\n"
             + (f"Demo-safe facts the owner allows:\n{allowlist}\n\n"
                if allowlist else "No owner facts are available in this mode.\n\n")
             + (f"{connectivity_note}\n\n" if connectivity_note else "")
@@ -405,7 +411,7 @@ class ShowoffService:
         if not is_entry_phrase(command):
             raise ShowoffError(
                 "refused: show-off is entered only by the owner's command "
-                "('Elaria, show off' / 'talk to them')")
+                "('Tiema, show off' / 'talk to them')")
         if not owner_present:
             raise ShowoffError(
                 "refused: the owner must be present to start show-off mode")
@@ -593,7 +599,7 @@ class ShowoffService:
         target.parent.mkdir(parents=True, exist_ok=True)
         assert_within_sandbox(target.parent, sandbox)
         assert_within_sandbox(target, sandbox)
-        target.write_text(str(content or "Elaria demo\n"), encoding="utf-8")
+        target.write_text(str(content or "Tiema demo\n"), encoding="utf-8")
         return {"demo": True, "path": str(target), "bytes": target.stat().st_size,
                 "sandbox": str(sandbox)}
 

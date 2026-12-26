@@ -215,7 +215,7 @@ def fetch(
     """Execute one bounded, journal-first, fail-closed fetch."""
     cfg = config or ReachConfig(enabled=True)
     robots = robots_cache or RobotsCache(ttl_s=cfg.robots_cache_ttl_s)
-    ua = f"Elaria-Reach/0.1 (+{cfg.user_agent_contact})"
+    ua = f"Tiema-Reach/0.1 (+{cfg.user_agent_contact})"
     timeout = httpx.Timeout(cfg.total_timeout_s, connect=cfg.connect_timeout_s)
     max_bytes = min(cfg.max_wire_bytes, cfg.max_decoded_bytes)
     deadline = time.monotonic() + cfg.total_timeout_s

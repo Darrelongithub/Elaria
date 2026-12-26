@@ -47,6 +47,7 @@ def test_a_heavy_moment_replaces_the_teasing_entirely():
 @pytest.mark.parametrize("text", [
     "My grandmother died this morning.", "I feel useless", "I’m so stressed",
     "I failed my exam", "we broke up", "I lost my job", "babu amefariki",
+    "my girlfriend broke up with me last night", "she cheated on me", "not great tbh", "I've been crying",
 ])
 def test_heavy_messages_are_noticed(text):
     assert reads_heavy(text)
@@ -54,7 +55,7 @@ def test_heavy_messages_are_noticed(text):
 
 @pytest.mark.parametrize("text", [
     "this assignment is killing me lol", "Roast me.", "my laptop died",
-    "I'm dead 😂", "nimechoka bana", "the test failed again", "hey",
+    "I'm dead 😂", "nimechoka bana", "he left me on read lol", "this code is not good", "she left me the keys", "the test failed again", "hey",
 ])
 def test_ordinary_moaning_is_not_treated_as_grief(text):
     assert not reads_heavy(text)
@@ -70,7 +71,7 @@ def test_jokes_are_rationed_not_constant():
         wit = wit_allowed("I went to the shop", plain)
         plain = 0 if wit else plain + 1
         jokes += wit
-    assert jokes == 4
+    assert jokes == 8      # one in three: teeth, without performing
 
 
 def test_a_joke_that_was_asked_for_is_always_allowed():
@@ -93,3 +94,8 @@ def test_an_unprompted_joke_never_lands_on_a_question():
     assert not wit_allowed("am I wasting my time building you?", 20)
     assert not wit_allowed("should I skip the resit", 20)
     assert wit_allowed("I had chapati for lunch", 20)
+
+
+@pytest.mark.parametrize("move", ["tell me and I'll pay you", "500 bob", "fine 1000 and a samosa", "I bet you can't", "you're impossible"])
+def test_a_game_gets_every_move(move):
+    assert wit_allowed(move, 0)

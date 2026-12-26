@@ -33,6 +33,7 @@ applies the same phone-number redaction as ``alive.journal``).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -76,6 +77,7 @@ _FREE_TEXT = ("error", "detail", "reason")
 _KV_SNAPSHOT_KEYS = (
     "clock_suspect", "platform_blocked", "inbox_full_acked",
     "t1_hashes_cache", "t1_hashes_cached_at", "stale_notified", "heartbeat_at",
+    "laptop_seen",
 )
 
 
@@ -164,18 +166,19 @@ def config_from_env(env) -> AliveConfig:
         wa_token=str(_env_get(env, "ALIVE_WA_TOKEN", "")),
         wa_app_secret=str(_env_get(env, "ALIVE_WA_APP_SECRET", "")),
         verify_token=str(_env_get(env, "ALIVE_VERIFY_TOKEN", "")),
+        owner_texts=_env_bool(env, "ALIVE_OWNER_TEXTS", True),
         paid_templates_enabled=_env_bool(env, "ALIVE_PAID_TEMPLATES_ENABLED", False),
         max_templates_per_day=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_DAY", 3),
         max_templates_per_month=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_MONTH", 30),
         max_service_replies_per_day=_env_int(
-            env, "ALIVE_MAX_SERVICE_REPLIES_PER_DAY", 100),
+            env, "ALIVE_MAX_SERVICE_REPLIES_PER_DAY", 150),
         max_service_replies_per_month=_env_int(
             env, "ALIVE_MAX_SERVICE_REPLIES_PER_MONTH", 900),
         content_retention_hours=_env_int(env, "ALIVE_CONTENT_RETENTION_HOURS", 72),
         metadata_retention_days=_env_int(env, "ALIVE_METADATA_RETENTION_DAYS", 30),
         owner_messages_per_day=_env_int(env, "ALIVE_OWNER_MESSAGES_PER_DAY", 200),
         stranger_turns_per_day_per_sender=_env_int(
-            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 20),
+            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 100),
         stranger_messages_per_month=_env_int(
             env, "ALIVE_STRANGER_MESSAGES_PER_MONTH", 800),
         late_grace_seconds=_env_int(env, "ALIVE_LATE_GRACE_SECONDS", 30 * 60),
@@ -503,6 +506,13 @@ async def _finish_committed(message_id: str, deps: CFDeps, now: datetime) -> Non
              error=str(exc), at=iso_z(now))
 
 
+async def _show_typing(message_id: str, deps: CFDeps, now: datetime) -> None:
+    try:
+        await asyncio.wait_for(deps.transport.show_typing(message_id), 4)
+    except Exception as exc:
+        _log(deps, "typing_not_shown", level="warn", error=type(exc).__name__, at=iso_z(now))
+
+
 async def push_unpushed(deps: CFDeps, now: datetime, limit: int = 100) -> dict:
     pushed = failed = 0
     for row in await deps.store.unpushed_envelopes(limit=limit):
@@ -607,7 +617,8 @@ async def _handle_cf_message(message: dict, deps: CFDeps, now: datetime) -> dict
         envelope=envelope_field, envelope_gate=gate,
         reply=reply_field,
         reply_requires_envelope=commit.envelope is not None,
-        reply_fallback=fallback_field)
+        reply_fallback=fallback_field,
+        reply_due_iso=iso_z(now + timedelta(seconds=commit.reply_wait_s)) if commit.reply_wait_s else "")
 
     acceptance = await deps.store.accept_batch(plan)
     if acceptance.fingerprint != fingerprint:
@@ -617,7 +628,9 @@ async def _handle_cf_message(message: dict, deps: CFDeps, now: datetime) -> dict
 
     # Committed. From here nothing turns into a 5xx; the sweep finishes
     # anything deferred.
-    await _finish_committed(message_id, deps, now)
+    # The laptop is awake and will word the answer: show that at once, alongside.
+    waiting = acceptance.created and commit.envelope is not None and (bool(commit.reply_wait_s) or accepted_reply is None)
+    await asyncio.gather(_finish_committed(message_id, deps, now), *([_show_typing(message_id, deps, now)] if waiting else []))
     if not acceptance.created:
         return {"outcome": "duplicate"}
     if (acceptance.created and commit.envelope is not None
@@ -799,9 +812,10 @@ async def handle_scheduled(deps: CFDeps, now: datetime | None = None) -> dict:
         ("reminder_logs", lambda: push_ready_logs(
             config=config, store=deps.store, backend=deps.backend,
             logger=deps.logger, now=now)),
-        ("reminders", lambda: reminders_tick(
+        # With no owner on the line, nothing of the owner's goes to that number.
+        *([("reminders", lambda: reminders_tick(
             backend=deps.backend, config=config, store=deps.store,
-            transport=deps.transport, logger=deps.logger, now=now)),
+            transport=deps.transport, logger=deps.logger, now=now))] if config.owner_texts else []),
         ("heartbeat", lambda: _heartbeat_if_due(deps, now)),
         ("purge", lambda: deps.store.purge(
             now, content_hours=config.content_retention_hours,

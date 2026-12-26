@@ -241,7 +241,7 @@ DEFAULTS: dict = {
         # live models.list by `assist voice models` / doctor-on-owner-machine.
         "model_transcribe_batch": "gemini-3.5-transcribe",
         # INTERIM speaking voice (owner choice 2026-10-20). Flare is the only
-        # voice Elaria ever speaks with; offline is text-only and the local Piper
+        # voice Tiema ever speaks with; offline is text-only and the local Piper
         # voice is dormant (see [tts]). Native audio is produced by a LIVE model,
         # never by a TTS-preview model: Flare is a Live voice, and
         # `gemini-2.5-flash-preview-tts` rejects it with
@@ -259,6 +259,10 @@ DEFAULTS: dict = {
         "escalation_ladder": ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
         "escalate_after_failures": 2,
         "max_scaffold_calls": 6,
+        # A second model to ask when the chat model has not started answering
+        # after this long. Whichever starts first is used. "" = never.
+        "chat_backup": "",
+        "chat_backup_after_s": 1.5,
         # BUG F / Bug 8 (2026-10-20): the old single 4 s total-turn bound
         # cancelled `asyncio.to_thread(generate)` — which does NOT stop the
         # worker thread. The call completed and hit the ledger while the
@@ -484,7 +488,7 @@ DEFAULTS: dict = {
     # verdict, and RAM-only buffers + MADV_DONTDUMP keep the audio out of
     # crashes and logs. No energy fallback is a wake path.
     "hotword": {
-        "phrase": "Elaria",
+        "phrase": "Tiema",
         # Listen for her name from login. Off: only after `assist hotword start`.
         "autostart": False,
         # Capture sample rate for the wake path (BH-K20: read by the
@@ -504,11 +508,17 @@ DEFAULTS: dict = {
         # Real keyword spotter (.onnx). Empty/missing => `hotword start`
         # refuses cleanly. There is no energy/loudness fallback.
         "keyword_model": "",
+        # A second trained head: another name she answers to. Empty = none.
+        "keyword_model_also": "",
         # openWakeWord v0.5.1 3-model ONNX pipeline (melspectrogram.onnx +
         # embedding_model.onnx + trained head above), CPU only.
         "keyword_melspec_model": "",
         "keyword_embedding_model": "",
         "keyword_threshold": 0.5,
+        # True: anybody's "Tiema" gets a tone and the floor, and the voice
+        # lock judges the request. False: only the owner's voice wakes her.
+        "anyone_can_call": False,
+        "call_threshold": 0.7,
         "keyword_window_s": 1.0,
         # ECAPA backend (hardware-side): a command `cmd <clip.wav>` printing
         # {"embedding": [...]} (cosine vs ecapa_reference) or {"score": 0..1}.
@@ -627,7 +637,7 @@ DEFAULTS: dict = {
         "play_sound": True,
     },
     "persona": {
-        "name": "Elaria",
+        "name": "Tiema",
         "candour": 0.7,
         "verbosity": "normal",
         "humour": "witty",
@@ -693,7 +703,7 @@ DEFAULTS: dict = {
     },
     "tools": {"shell": "confirm"},
     "voice_test": {
-        "keyword": "Elaria",
+        "keyword": "Tiema",
         # The biometric template: where it lives and what produced it. `doctor`
         # validates size, JSON, schema, dimension, model AND file mode against
         # these (VB-9) — it no longer asks only whether the file exists.
@@ -742,7 +752,7 @@ DEFAULTS: dict = {
         # activation — T0 citation, systemd.timer(5)).
         "nightly_oncalendar": "03:17",
         # Capacity floor: `remote_free` below this raises exactly one knock
-        # reading "Elaria wants to talk" with ZERO content. It is the designed
+        # reading "Tiema wants to talk" with ZERO content. It is the designed
         # pressure gauge — never a silent auto-delete, which does not exist.
         # FINAL (census 2026-10-31) = 10 GB, i.e. 50% of the 20 GB free tier.
         # Expressed as `remote_free`, which on a 20 GB tier is equivalent to
@@ -801,10 +811,44 @@ DEFAULTS: dict = {
         "reduced_motion": False,
         "ttl_ms": 12000,
     },
+    # Her own WhatsApp number (phone_line.py, src/alive). Keys: scripts/whatsapp_keys.py.
+    "whatsapp_line": {
+        "enabled": False,
+        "url": "",
+        "every_s": 5,
+        "owner_texts": True,
+        "console": False,
+    },
+    # Her own Instagram account (insta_line.py). Key: `assist instagram connect`.
+    "instagram_line": {
+        "enabled": False,
+        "every_s": 4,
+    },
     # Plain-code actions on this laptop (desk.py): find and open files, apps,
     # sound, brightness, media, reminders, playbooks. Off by default.
     "desk": {
         "enabled": False,
+        "screen": False,
+        "mouse": False,
+        "whatsapp": False,
+        "country_code": "",
+    },
+    # Whole jobs done in the background by her own loop (agent.py). Off by default.
+    # brains: models to think with, best first; empty means Google's.
+    "helper": {
+        "enabled": False,
+        "browser": False,
+        "your_chrome": False,
+        "run_code": False,
+        "your_files": False,
+        "open_models": False,
+        "brains": [],
+    },
+    # Reading unread Gmail through the owner's Chrome (mailbox.py). Off by default.
+    "mail": {
+        "enabled": False,
+        "read": [],
+        "names": {},
     },
     # Phase-0 internet fetcher (BUILD-7, Agent REACH). Disabled by default.
     "reach": {

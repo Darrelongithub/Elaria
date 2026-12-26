@@ -1,5 +1,5 @@
 {
-  // Elaria alive layer — always-on Cloudflare Worker (Python Workers).
+  // Tiema alive layer — always-on Cloudflare Worker (Python Workers).
   // Owner deploy runbook: README.md in this directory. Nothing in this file
   // creates an account, a database or a bucket; the placeholder database_id
   // below must be replaced with the id of the D1 database the OWNER creates
@@ -12,6 +12,8 @@
   "compatibility_flags": [
     "python_workers"
   ],
+  "workers_dev": true,
+  "preview_urls": false,
   "d1_databases": [
     {
       "binding": "DB",
@@ -34,10 +36,12 @@
   "vars": {
     // Non-secret caps only (defaults shown; AliveConfig enforces ceilings).
     // The owner number and every credential are Worker *secrets* — see README.
+    // "false" treats every number as a guest, the owner's included.
+    "ALIVE_OWNER_TEXTS": "true",
     "ALIVE_PAID_TEMPLATES_ENABLED": "false",
     "ALIVE_MAX_TEMPLATES_PER_DAY": "3",
     "ALIVE_MAX_TEMPLATES_PER_MONTH": "30",
-    "ALIVE_MAX_SERVICE_REPLIES_PER_DAY": "100",
+    "ALIVE_MAX_SERVICE_REPLIES_PER_DAY": "150",
     "ALIVE_MAX_SERVICE_REPLIES_PER_MONTH": "900",
     "ALIVE_CONTENT_RETENTION_HOURS": "72",
     "ALIVE_METADATA_RETENTION_DAYS": "30"

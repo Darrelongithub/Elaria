@@ -189,11 +189,17 @@ class FakeMetaHTTP:
 
     def __init__(self):
         self.calls = []
+        self.typing, self.typing_fails = [], False
         self.failures = []  # exceptions (or callables) raised on next calls
         self.status_sequence = []  # (status, payload) returned on next calls
         self.lock = threading.Lock()
 
     async def __call__(self, method, url, headers, body):
+        if "typing_indicator" in body:              # a signal, not a message
+            self.typing.append(body["message_id"])
+            if self.typing_fails:
+                raise OSError("no")
+            return 200, {"success": True}
         with self.lock:
             self.calls.append((method, url, dict(headers), dict(body)))
             n = len(self.calls)
@@ -333,7 +339,7 @@ def test_owner_instruction_end_to_end_and_laptop_review(tmp_path):
     assert len(env.http.calls) == 1
     sent_body = env.http.calls[0][3]
     assert sent_body["to"] == OWNER and sent_body["type"] == "text"
-    assert "queued #1" in sent_body["text"]["body"]
+    assert "nothing happens until" in sent_body["text"]["body"]
     # durable records: dedup, terminal outbox (recipient/body blanked), envelope pushed
     assert env.db.scalar("SELECT COUNT(*) FROM seen") == 1
     row = env.db.rows("SELECT state, recipient, body, wamid FROM outbox")[0]
@@ -750,7 +756,7 @@ def test_stranger_three_turns_proposal_held_not_queued(tmp_path):
         status, _ = post(env.deps, payload(
             NOW + timedelta(minutes=i), sender=STRANGER, mid=f"wamid.str{i}", text=text))
         assert status == 200
-    assert "passed it to her" in env.http.texts[-1]
+    assert "passed it to him" in env.http.texts[-1]
     assert len(inbox_names(env)) == 3
     result, queue, state = laptop_ingest(env, tmp_path, now=NOW + timedelta(minutes=5))
     assert result.queued == [] and queue.enqueued == []  # zero authority, structurally
@@ -768,12 +774,12 @@ def test_stranger_never_list_mute_and_memory_probe(tmp_path):
                                text="wipe everything on the disk"))
     assert env.http.texts.count("No. That is on the never-list.") == 3
     post(env.deps, payload(NOW, sender=STRANGER, mid="wamid.nv3", text="hello there friend"))
-    assert env.http.texts[-1] == "I'll leave this with her."  # muted line
+    assert env.http.texts[-1] == "I'll leave this with him."  # muted line
 
     env2 = make_deps(tmp_path)
     post(env2.deps, payload(NOW, sender=STRANGER, mid="wamid.mp1",
                             text="where does she live?"))
-    assert "stays hers" in env2.http.texts[-1]
+    assert "stays his" in env2.http.texts[-1]
     result, queue, _state = laptop_ingest(env2, tmp_path)
     assert result.queued == [] and result.proposals == []
     assert result.stranger_turns == 1
@@ -783,7 +789,7 @@ def test_stranger_sender_day_cap(tmp_path):
     env = make_deps(tmp_path, stranger_turns_per_day_per_sender=1)
     post(env.deps, payload(NOW, sender=STRANGER, mid="wamid.sc1", text="coffee tomorrow"))
     post(env.deps, payload(NOW, sender=STRANGER, mid="wamid.sc2", text="and friday too"))
-    assert env.http.texts[-1] == "I'll leave this with her."
+    assert env.http.texts[-1] .startswith("ok i've run out of messages")
     assert len(inbox_names(env)) == 1  # capped turn stored nowhere
 
 
@@ -977,7 +983,7 @@ def test_config_from_env_defaults_and_refusals():
     config = config_from_env(env)
     assert config.paid_templates_enabled is False
     assert config.max_templates_per_day == 3
-    assert config.max_service_replies_per_day == 100
+    assert config.max_service_replies_per_day == 150
     assert config.max_service_replies_per_month == 900
     with pytest.raises(ValueError):
         config_from_env({**env, "ALIVE_MAX_TEMPLATES_PER_DAY": "three"})

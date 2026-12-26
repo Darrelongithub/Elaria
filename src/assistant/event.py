@@ -528,7 +528,7 @@ class SleepInhibitor:
 
             self._proc = self._popen(
                 ["systemd-inhibit", "--what=sleep:idle:handle-lid-switch",
-                 "--who=assist", "--why=Elaria event capture", "--mode=block",
+                 "--who=assist", "--why=Tiema event capture", "--mode=block",
                  "sleep", "infinity"],
                 **child_kwargs())
             time.sleep(0.05)

@@ -122,7 +122,9 @@ def test_session_holders_enumerate_live_slots(config, monkeypatch):
         assert row["live"] is True
         assert row["session_id"] == daemon._ptt_session_id
         assert row["age_s"] is not None
-        assert status["session_holders"] == holders
+        later = status["session_holders"]           # read a moment after, so a little older
+        assert 0 <= later[0].pop("age_s") - row.pop("age_s") < 5
+        assert later == holders
         assert status["dictation_active"] is True
         assert status["ptt_session_id"] == daemon._ptt_session_id
     finally:

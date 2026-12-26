@@ -42,10 +42,10 @@ ShellRoot {
         loops: Animation.Infinite
     }
     property string captureState: "idle"
-    property int targetX: 24
-    property int targetY: 24
-    property int targetWidth: 220
-    property int targetHeight: 56
+    property int targetX: 0
+    property int targetY: 0
+    property int targetWidth: 152
+    property int targetHeight: 152
 
     PanelWindow {
         id: nusSurface
@@ -71,25 +71,37 @@ ShellRoot {
         // Positive allow list with zero allowed rects: fully click-through.
         mask: Region {}
 
-        // The pill: a dumb renderer of the daemon's capture.state.
-        // No decision logic here — text and colour bind to the state
-        // string the daemon last sent; transitions only.
-        Rectangle {
+        // The orb: a dumb renderer of the daemon's capture.state. No decision
+        // logic here. These are loops of the console's own orb, filmed by
+        // scripts/render_orb.py, and they only run while on the screen.
+        Item {
+            id: orb
             anchors.fill: parent
-            radius: 16
-            color: root.captureState === "listening" ? "#1d4ed8"
-                 : root.captureState === "verifying" ? "#b45309"
-                 : root.captureState === "speaking" ? "#047857"
-                 : root.captureState === "stalled" ? "#b91c1c"
-                 : root.captureState === "unavailable" ? "#b91c1c"
-                 : "#111827"
-            opacity: root.captureState === "idle" ? 0.55 : 0.92
+            readonly property bool bad: root.captureState === "stalled" || root.captureState === "unavailable"
+            readonly property string mood: root.captureState === "speaking" ? "speaking"
+                : root.captureState === "thinking" || root.captureState === "verifying" ? "thinking" : "listening"
 
-            Text {
-                anchors.centerIn: parent
-                text: "Elaria · " + root.captureState
-                color: "#f9fafb"
-                font.pixelSize: 15
+            // Loaded when she is called and let go afterwards: about 27 MB of frames.
+            Loader {
+                anchors.fill: parent
+                active: root.surfaceVisible
+                sourceComponent: Item {
+                    Repeater {
+                        model: ["listening", "thinking", "speaking"]
+                        AnimatedSprite {
+                            required property string modelData
+                            anchors.fill: parent
+                            source: "orb/" + modelData + ".webp"
+                            frameWidth: 152; frameHeight: 152
+                            frameCount: 96
+                            frameRate: 20
+                            interpolate: true
+                            running: opacity > 0
+                            opacity: orb.mood !== modelData ? 0 : orb.bad ? .35 : 1
+                            Behavior on opacity { NumberAnimation { duration: 350 } }
+                        }
+                    }
+                }
             }
         }
     }

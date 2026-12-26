@@ -38,6 +38,7 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-C1 | `reach/egress.py` | robots.txt 3xx treated as "no rules" → fetch proceeds against a redirected `Disallow:` (fail-open) | FIXED in [REACH-WIRE](reports/RPT-REACH-WIRE.md) (fixture-tested) |
 | BUG-C2 | `alive_sync.py`, `alive/envelope.py` | Signed envelopes deduped by filename, not envelope ID — rename-copy replays an instruction into `awaiting_approval` | OPEN |
 | BUG-C3 | `alive/webhook.py`, `heartbeat.py` | Monthly WhatsApp service-message cap counts only stranger turns; owner acks uncounted (runbook invariant unenforced) | OPEN |
+| BUG-V8 | `tests/test_z_wake_answer.py` | `test_after_her_name_alone_she_waits_for_the_rest[9.0-2]` failed now and then. Its stand-in for the name spotter heard her name in silence, so the second call opened at a random moment and could end before the words came. It also covers the older listener; the one in use has its own test for a second call | FIXED 2026-12-25 — the stand-in only hears speech, 8 of 8 under load; not a fault in her |
 | BUG-C4 | `backup.py` | `flipped→trashed` trim never re-verifies remote hash — vanished remote copy still trimmed (CLI shields; module contract doesn't) | FIXED 2026-12-24 — trim and purge both reconfirm the remote by hash first |
 
 ## P2 — edge-case wrong
@@ -49,6 +50,7 @@ after the bug ID. Status: OPEN · FIX-IN-FLIGHT · FIXED (PR#).
 | BUG-A12 | `provider_router.py`, `cost.py` | Personality calls ledgered `is_user_turn=False`, `cost_usd=0.0`; provider rpm/tpm/tpd caps parsed, never enforced | OPEN |
 | BUG-B11 | `safety_journal.py`, `safety.py` | `JournalLog.verify()` overwrites duplicate action IDs; overwrite of dangling symlinks allowed | OPEN |
 | BUG-B12 | `hands/core.py`, test AST check | AST safety test misses `from subprocess import …`/subpackages; single-step mismatches double-counted to halt | OPEN |
+| BUG-C-LIVE | `console/src/shell.js`, `console/bridge.py` | The console on main could not connect: the bridge requires `configureTransport`/`onDraftEvent`, which the shell never had, so the live page showed only an error. The bridge also refused "open/send/read/can you…" before the daemon saw them and dropped `local-desk` and other newer replies as unrecognised. | FIXED 2026-12-24 (feat/screen-control); `live-contract-test.js` runs the real shell against the real contract. The installed Win+Space launcher is still pinned to an older commit. |
 | BUG-C5 | `alive_sync.py` | Future-dated heartbeat = "awake" forever (negative age) | FIXED earlier (row was stale) |
 | BUG-C6 | `alive/mirror.py`, `concierge.py` | Free/busy answers count past-due commitments (also leaks coarse past counts to strangers) | OPEN |
 
@@ -123,3 +125,7 @@ alive receipt bookkeeping gap · S-C5 backup purge target when
 suspects, zero found in: WhatsApp 24h-window gate, atomic template
 cap, phone verb allowlist, rclone command surface. Hunters: A core,
 B embodied, C edges — all read-only, no fixes in-hunt.
+
+## Seen once, not explained
+
+- `test_z_judge_wiring.py::test_arm_duplicate_and_stop_lifecycle` failed twice on 2026-12-25 while the laptop was busy (load about 9), then passed 3 times running and in the full suite. Probably timing; not investigated.

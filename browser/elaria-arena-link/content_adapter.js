@@ -1,4 +1,4 @@
-// Elaria Arena Link — content adapter (isolated world, injected on demand
+// Tiema Arena Link — content adapter (isolated world, injected on demand
 // by the service worker via chrome.scripting files injection).
 //
 // PROTOTYPE. Every selector, role marker, completion marker, stable-id

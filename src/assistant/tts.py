@@ -10,7 +10,7 @@ Owner decisions 2026-10-20, in order:
    on the Waybar, overlay, notification and log surfaces. `voice_route()` is the
    single place that decides, and `offline_voice = "none"` is the shipped truth.
 
-The original hard rule (Elaria sounds identical online and offline; Gemini
+The original hard rule (Tiema sounds identical online and offline; Gemini
 supplies text only; a missing local voice degrades to text/silence and never to
 a second cloud voice) is what this module returns to when
 `[tts] online_voice = "local"` is set - one switch, no re-plumbing. Until then
@@ -35,18 +35,20 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .voice_shade import Shade, shaded
 from .config import canonical_voices, resolve_voice
 from .config import voice_model as config_voice_model
 from .journal_log import log_event
-from .listener import LocalListener, same_speech
+from .listener import LocalListener, is_swahili, listen_for, same_speech, same_swahili, say_as
 from .proc import child_kwargs
 
 # The ack strings are load-bearing for audibility, not style. This voice cannot
@@ -157,14 +159,15 @@ def speech_words(text: str) -> list[str]:
 
 
 def split_speech(text: str) -> list[str]:
-    """Two halves of a long reply, cut between sentences; else the text itself."""
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+", str(text or "").strip()) if s]
-    if len(text) < 70 or len(sentences) < 2:
+    """A long reply in up to four parts, cut between sentences; else the text itself."""
+    parts = [s for s in re.split(r"(?<=[.!?])\s+", str(text or "").strip()) if s]
+    if len(text) < 70 or len(parts) < 2:
         return [text]
-    lengths = [len(s) for s in sentences]
-    cut = min(range(1, len(sentences)),
-              key=lambda i: abs(sum(lengths[:i]) - sum(lengths[i:])))
-    return [" ".join(sentences[:cut]), " ".join(sentences[cut:])]
+    # Join the shortest neighbours until the parts are few and worth a call each.
+    while len(parts) > 2 and (len(parts) > 4 or min(map(len, parts)) < 25):
+        at = min(range(len(parts) - 1), key=lambda i: len(parts[i]) + len(parts[i + 1]))
+        parts[at:at + 2] = [f"{parts[at]} {parts[at + 1]}"]
+    return parts
 
 
 def transcription_verdict(source: str, audio: dict) -> tuple[bool, str]:
@@ -296,7 +299,8 @@ class ChunkedPlayback:
     """
 
     def __init__(self, candidates: list[list[str]], *, rate: int = 24000,
-                 session_id: str | None = None, popen_factory=None):
+                 session_id: str | None = None, popen_factory=None, shade=None):
+        self._shade = shade         # her pitch and pace (voice_shade.py), or None
         self._candidates = [list(c) for c in candidates]
         self._rate = int(rate)
         self._session_id = session_id
@@ -339,7 +343,7 @@ class ChunkedPlayback:
         if self._drained or self._interrupted:
             return
         try:
-            self._buffer.extend(pcm)
+            self._buffer.extend(self._shade.feed(pcm) if self._shade else pcm)
             while len(self._buffer) >= self._slice_bytes:
                 if not self._spawn():
                     self._drained = True
@@ -390,6 +394,8 @@ class ChunkedPlayback:
         whole-wav fallback (audio is never lost).
         """
         played = False
+        if self._shade is not None and self.first_slice_mark is not None and not self._drained and not self._interrupted:
+            self._buffer.extend(self._shade.end())
         if (self._buffer and self.first_slice_mark is not None
                 and not self._drained and not self._interrupted):
             try:
@@ -580,6 +586,9 @@ class SpeechService:
         # can drain them (cutoff < 100 ms contract).
         self._popen_factory = popen_factory or subprocess.Popen
         self._active_players: set = set()
+        #: How many times she was cut off, and the players of whole files now running.
+        self._cuts = 0
+        self._file_players: set = set()
         settings = config.section("tts") if config else {}
         cache_setting = settings.get("cache_dir")
         self.cache_dir = (Path(cache_setting).expanduser() if cache_setting
@@ -866,12 +875,25 @@ class SpeechService:
         """Cache path for `text` under the ACTIVE route's own audio identity."""
         route = route or self.voice_route()[0]
         if route == "gemini":
-            return self._cache_path(text, self.descriptor(), "gemini-native-audio",
+            return self._cache_path(say_as(text), self.descriptor(), "gemini-native-audio",
                                     identity=self.cloud_cache_identity())
         backend = self._make_backend()
         return self._cache_path(text, self.descriptor(), backend.name)
 
     # -- interim online voice (Gemini native audio) --------------------------------
+    def prepare(self, text: str) -> bool:
+        """Render a line she will want later. True if that took a call."""
+        if self.voice_route()[0] != "gemini" or self._route_cache_path(text).exists():
+            return False
+        self.synthesize(text)
+        return True
+
+    def warm_line(self) -> None:
+        """Open the cloud voice's line ahead of a reply. Says and sends nothing."""
+        client = self._gemini_client()
+        if client is not None and hasattr(client, "warm_voice"):
+            client.warm_voice()
+
     def _gemini_client(self):
         """Lazy: only built when the interim online voice is actually selected."""
         if self._client is not None or self.config is None:
@@ -984,7 +1006,7 @@ class SpeechService:
                               "through the daemon, which owns the mode")
         gemini = self.config.section("gemini")
         return "gemini", (f"INTERIM: {gemini.get('voice', 'Flare')} via Gemini native audio "
-                          "is Elaria's only spoken voice; offline is text-only")
+                          "is Tiema's only spoken voice; offline is text-only")
 
     def _unavailable(self, detail: str) -> tuple[str, str]:
         """Cloud voice missing is a reported silence, never a local workaround."""
@@ -1023,7 +1045,14 @@ class SpeechService:
         if said and said != speech_words(text)[:len(said)]:
             same, _detail = same_speech(text, str(audio.get("transcription")))
             return (True, "transcript matches as spoken") if same else (False, why)
-        heard = self.listener.hear(audio["pcm"], int(audio.get("sample_rate") or 24000))
+        if is_swahili(text) and hasattr(self.listener, "hear_swahili"):
+            heard = self.listener.hear_swahili(audio["pcm"], int(audio.get("sample_rate") or 24000))
+            if heard is not None:
+                return (True, "heard locally, in Kiswahili") if same_swahili(text, heard) else (
+                    False, f"{why}; a local listener heard {heard[:80]!r}")
+        heard = listen_for(self.listener, audio["pcm"],
+                           int(audio.get("sample_rate") or 24000),
+                           lambda said: same_speech(text, said)[0])
         if heard is None:
             return False, why
         same, detail = same_speech(text, heard)
@@ -1031,7 +1060,7 @@ class SpeechService:
                       else f"{why}; a local listener {detail}")
 
     def _render_one(self, client, text: str) -> tuple[dict, bool, str]:
-        audio = client.generate_voice(text, correlation_id="voice")
+        audio = self._take_parts(client, [text])[0]
         ok, why = self._render_verdict(text, audio)
         if not ok and self._can_retry_render(audio):
             # One more take: a refused render is nearly always bad luck, and
@@ -1042,18 +1071,18 @@ class SpeechService:
         return audio, ok, why
 
     def _render_parts(self, client, text: str) -> tuple[dict, bool, str]:
-        """Render `text`, a long reply as two halves at once.
+        """Render `text`, a long reply as several parts at once.
 
-        A render takes as long as the speech lasts, so two halves are ready in
-        half the time. Both must pass the gate before either is played: half a
-        reply can mean the opposite of the whole one.
+        A render takes as long as the speech lasts, so parts are ready sooner.
+        All must pass the gate before any is played: half a reply can mean the
+        opposite of the whole one. Parts that came without a transcript are
+        joined and listened to once, since listening costs the same each time.
         """
         parts = split_speech(text)
         if len(parts) == 1:
             return self._render_one(client, text)
-        with ThreadPoolExecutor(max_workers=len(parts),
-                                thread_name_prefix="voice") as pool:
-            done = list(pool.map(lambda part: self._render_one(client, part), parts))
+        takes = self._take_parts(client, parts)
+        done = self._judge_parts(client, parts, takes)
         for audio, ok, why in done:
             if not ok:
                 return audio, ok, why
@@ -1063,6 +1092,68 @@ class SpeechService:
         pause = b"\x00\x00" * int(rate * 0.12)
         return ({"pcm": pause.join(audio["pcm"] for audio, _ok, _why in done),
                  "sample_rate": rate}, True, done[-1][2])
+
+    #: A part this far behind the first one is asked for again. One in eight
+    #: stalled for 16 s when measured; the others took three.
+    LAGGARD_S = 2.5
+    #: Nothing back by now: half take 2.3 s, one in ten over 3, the worst 12.
+    STALLED_S = 3.2
+
+    def _take_parts(self, client, parts: list[str]) -> list[dict]:
+        """Every part at once. A straggler gets a second try, and the first back wins."""
+        pool = ThreadPoolExecutor(max_workers=len(parts) * 2, thread_name_prefix="voice")
+
+        def ask(part):
+            return pool.submit(client.generate_voice, part, correlation_id="voice")
+
+        try:
+            tries = [[ask(part)] for part in parts]
+            wait([t[0] for t in tries], timeout=self.STALLED_S, return_when=FIRST_COMPLETED)
+            wait([t[0] for t in tries], timeout=self.LAGGARD_S)
+            for part, mine in zip(parts, tries, strict=True):
+                if not mine[0].done():
+                    mine.append(ask(part))
+            takes = []
+            for mine in tries:
+                left = set(mine)
+                while left:
+                    done, left = wait(left, return_when=FIRST_COMPLETED)
+                    good = next((f for f in done if f.exception() is None), None)
+                    if good is not None:
+                        takes.append(good.result())
+                        break
+                    if not left:
+                        raise next(iter(done)).exception()
+            return takes
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _judge_parts(self, client, parts: list[str], takes: list[dict]) -> list:
+        verdicts = [transcription_verdict(part, take)
+                    for part, take in zip(parts, takes, strict=True)]
+        unheard = [i for i, (ok, _why) in enumerate(verdicts)
+                   if not ok and isinstance(takes[i], dict) and takes[i].get("pcm")
+                   and not takes[i].get("interrupted")
+                   and not speech_words(takes[i].get("transcription") or "")]
+        rates = {int(takes[i].get("sample_rate") or 24000) for i in unheard}
+        if len(unheard) > 1 and len(rates) == 1:
+            rate = rates.pop()
+            words = " ".join(parts[i] for i in unheard)
+            heard = listen_for(
+                self.listener,
+                (b"\x00\x00" * int(rate * 0.3)).join(takes[i]["pcm"] for i in unheard), rate,
+                lambda said: same_speech(words, said)[0])
+            same, detail = same_speech(words, heard or "")
+            if same:
+                for i in unheard:
+                    verdicts[i] = (True, f"heard locally: {detail}")
+        done = []
+        for part, take, (ok, why) in zip(parts, takes, verdicts, strict=True):
+            if not ok:
+                ok, why = self._render_verdict(part, take)
+            done.append((take, ok, why) if ok or not self._can_retry_render(take)
+                        else self._render_one(client, part))
+        return done
 
     def _can_retry_render(self, audio) -> bool:
         """Only retake when we could actually hear the first one."""
@@ -1239,7 +1330,26 @@ class SpeechService:
             return [parts] if parts and shutil.which(parts[0]) else []
         return [[c] for c in ("pw-play", "paplay", "aplay") if shutil.which(c)]
 
-    def _play_with_detail(self, path: Path, *, synth_mark: float | None = None,
+    #: How the owner likes her voice: (semitones, pace). Changed from the console.
+    shade: tuple[float, float] = (0.0, 1.0)
+
+    def _play_with_detail(self, path: Path, **about) -> dict:
+        """`_play_one`, with her voice as the owner set it. What is on disk stays as it was made."""
+        if self.shade == (0.0, 1.0):
+            return self._play_one(path, **about)
+        try:
+            with wave.open(str(path), "rb") as kept:
+                if (kept.getnchannels(), kept.getsampwidth()) != (1, 2):
+                    return self._play_one(path, **about)
+                rate, pcm = kept.getframerate(), kept.readframes(kept.getnframes())
+            with tempfile.TemporaryDirectory(prefix="tiema-voice-") as folder:
+                made = Path(folder) / "now.wav"
+                self.write_wav(made, shaded(pcm, rate, *self.shade), rate)
+                return self._play_one(made, **about)
+        except (wave.Error, OSError, EOFError):
+            return self._play_one(path, **about)
+
+    def _play_one(self, path: Path, *, synth_mark: float | None = None,
                           session_id: str | None = None) -> dict:
         """Play `path`, trying each candidate player in order.
 
@@ -1260,6 +1370,7 @@ class SpeechService:
                     "returncode": None, "error": self.last_voice_error}
         attempts: list[str] = []
         last: dict = {}
+        cuts = self._cuts
         for command in candidates:
             argv = [*command, str(path)]
             # VB-10: the player is spawned with PR_SET_PDEATHSIG in its own
@@ -1269,7 +1380,7 @@ class SpeechService:
             protect = self._player_runner is subprocess.run
             spawn_mark = time.monotonic()
             try:
-                result = self._player_runner(
+                result = (self._play_file if protect else self._player_runner)(
                     argv, capture_output=True,
                     timeout=self._playback_timeout_s(path),
                     **(child_kwargs() if protect else {}))
@@ -1280,6 +1391,9 @@ class SpeechService:
                         "returncode": None, "error": err}
                 continue
             returncode = getattr(result, "returncode", 0)
+            if self._cuts != cuts:
+                return {"played": False, "player": command[0], "argv": argv,
+                        "returncode": returncode, "error": "speech interrupted"}
             if returncode == 0:
                 if session_id is not None:
                     since = ("" if synth_mark is None else
@@ -1301,6 +1415,19 @@ class SpeechService:
         self.last_voice_error = "; ".join(attempts)[:400]
         return {**last, "played": False,
                 "error": self.last_voice_error or "playback failed"}
+
+    def _play_file(self, argv, *, capture_output: bool, timeout: float, **how):
+        """`subprocess.run`, but `interrupt_speech` can reach the player."""
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **how) as process:
+            self._file_players.add(process)
+            try:
+                out, err = process.communicate(timeout=timeout)
+            except BaseException:
+                process.kill()
+                raise
+            finally:
+                self._file_players.discard(process)
+        return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
     def play_audio(self, path: Path) -> bool:
         return bool(self._play_with_detail(path).get("played"))
@@ -1325,7 +1452,8 @@ class SpeechService:
         if not candidates:
             return None
         player = ChunkedPlayback(candidates, rate=rate, session_id=session_id,
-                                 popen_factory=self._popen_factory)
+                                 popen_factory=self._popen_factory,
+                                 shade=None if self.shade == (0.0, 1.0) else Shade(*self.shade, rate))
         self._active_players.add(player)
         return player
 
@@ -1335,6 +1463,10 @@ class SpeechService:
         latency scene card measures it on hardware. The turn-state reset
         (duplex gate, task bookkeeping) is the daemon caller's job."""
         results = []
+        self._cuts += 1             # what is still being made is not to be played
+        for process in list(self._file_players):
+            process.terminate()
+            results.append({"cutoff_ms": 0.0})
         for player in list(self._active_players):
             self._active_players.discard(player)   # an interrupted queue is dead
             try:
@@ -1354,6 +1486,7 @@ class SpeechService:
     def speak(self, text: str, *, play: bool = True,
               session_id: str | None = None) -> SpeechResult:
         route, why = self.voice_route()
+        cuts = self._cuts
         if route == "silent":
             # Muted on purpose and reported as such - an intentional silence the
             # caller can show, not an error to chase and not a local voice sneaking
@@ -1392,11 +1525,11 @@ class SpeechService:
         if result.synth_mark is None:
             result.synth_mark = time.monotonic()
         if player is not None:
-            self._active_players.discard(player)
             if player.first_slice_mark is not None:
                 detail = player.close(
                     timeout_s=(self._playback_timeout_s(Path(result.audio_path))
                                if result.audio_path else 30.0))
+                self._active_players.discard(player)    # it could be cut off until now
                 result.streamed = True
                 result.first_slice_mark = player.first_slice_mark
                 if detail.get("played"):
@@ -1416,6 +1549,10 @@ class SpeechService:
                 result.error = detail.get("error") or None
             else:
                 player.close(timeout_s=1.0)   # nothing arrived (cache hit)
+                self._active_players.discard(player)
+        if self._cuts != cuts:
+            result.error = "speech interrupted"
+            return result
         if play and result.audio_path:
             route_after, why_after = self.voice_route()
             if route_after == "silent":

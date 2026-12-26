@@ -57,8 +57,10 @@ import json
 import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from .capture import frame_rms
 from .config import DEFAULTS
@@ -139,6 +141,9 @@ OUTCOME_STALLED = "stalled"
 # Direction of the change: UP (1.5 -> 1.75). Fail closed. At 1.5 s the
 # held-out margin was +0.032 — a coin flip on the next utterance.
 MIN_WINDOW_S = 1.75
+#: How far before the hit her name can begin; how much of it can land after;
+#: and how much speech is enough to judge a voice by (measured: 1.3 s).
+NAME_S, CALL_SPILL_S, ENOUGH_SPEECH_S = 1.4, 0.5, 1.3
 
 # Round J defect 3: the BH-H15 replay rule, applied to the closed command
 # window. `showoff.py` refuses `source != mic` / `live_mic=False` /
@@ -246,19 +251,24 @@ class OpenWakeWordModel:
     #: Frames between looks. One look costs about 24 ms and a frame lasts 30,
     #: so looking at every frame falls behind the microphone.
     EVERY_FRAMES = 4
+    #: Not looking at a room where nothing stands out from its own background.
+    SKIPS_A_QUIET_ROOM = True
     MEL_WINDOW = 76
     MEL_STEP = 8
     DEFAULT_HEAD_FRAMES = 16
 
     def __init__(self, head_path, melspec_path, embedding_path,
-                 sessions=None):
+                 sessions=None, also=""):
         self.path = str(head_path)
+        #: A second name to answer to, over the same embeddings.
+        self.also = str(also or "")
+        self._also = None
         self.melspec_path = str(melspec_path)
         self.embedding_path = str(embedding_path)
         self._sessions = sessions  # (melspec, embedding, head) for tests
 
     @classmethod
-    def load(cls, head_path, melspec_path, embedding_path):
+    def load(cls, head_path, melspec_path, embedding_path, also=""):
         for label, raw in (("keyword_model", head_path),
                            ("keyword_melspec_model", melspec_path),
                            ("keyword_embedding_model", embedding_path)):
@@ -276,7 +286,8 @@ class OpenWakeWordModel:
                 "wake word paused: onnxruntime is unavailable — run "
                 "`uv sync --extra voice`; energy fallback is not a wake "
                 "path") from exc
-        return cls(head_path, melspec_path, embedding_path)
+        also = str(also or "").strip()
+        return cls(head_path, melspec_path, embedding_path, also=also if also and Path(also).is_file() else "")
 
     def _load_sessions(self):
         if self._sessions is None:
@@ -294,6 +305,8 @@ class OpenWakeWordModel:
             self._sessions = (make(self.melspec_path),
                               make(self.embedding_path),
                               make(self.path))
+            if self.also:
+                self._also = make(self.also)
         return self._sessions
 
     @staticmethod
@@ -385,10 +398,10 @@ class OpenWakeWordModel:
             return 0.0
         head_s = self._load_sessions()[2]
         feed = feed_in[None, :, :].astype(np.float32)
-        out = head_s.run(
-            None, {self._input_name(head_s, "input"): feed})[0]
+        heads = [head_s] + ([self._also] if self._also is not None else [])
+        outs = [head.run(None, {self._input_name(head, "input"): feed})[0] for head in heads]
         try:
-            return max(0.0, min(1.0, float(np.asarray(out).flatten()[0])))
+            return max(0.0, min(1.0, max(float(np.asarray(out).flatten()[0]) for out in outs)))
         except (TypeError, ValueError, IndexError) as exc:
             raise KeywordModelUnavailable(
                 f"keyword model output unusable: {exc}") from exc
@@ -706,7 +719,7 @@ class TriggerRecord:
     pending_disposition: str = DISP_DISCARDED
     clip_saved: bool = False
     unsafe_energy: bool = False
-    phrase: str = "Elaria"
+    phrase: str = "Tiema"
 
     @property
     def discarded(self) -> bool:
@@ -792,6 +805,9 @@ class WakeGuard:
     buffers, one metadata record, back to idle.
     """
 
+    #: Louder than the background by this much and it might be somebody speaking.
+    STANDS_OUT: ClassVar[float] = 1.25
+
     settings: dict = field(default_factory=dict)
     store: object = None
     initiative: object = None
@@ -799,7 +815,7 @@ class WakeGuard:
     showoff: object = None               # .status() -> {"active": bool}
     scorer: object = None                # VoiceScorer
     keyword_model: object = None
-    phrase: str = "Elaria"
+    phrase: str = "Tiema"
     now: object = None
     # SILENCE HOTFIX rule 2/3: the energy floor below which audio is silence
     # ([voice] silence_floor). The wake path's endpointing is the SAME shared
@@ -815,6 +831,7 @@ class WakeGuard:
         # BH-K23: the keyword model scores a trailing WINDOW of the ring,
         # not the single 30 ms frame just received (no spotter can hear a
         # phrase in one frame). Capped by the ring residence (<= 2.0 s).
+        self._levels: deque = deque(maxlen=333)     # ten seconds of loudness, no audio
         self.keyword_window_bytes = bytes_for(min(
             2.0, max(0.05, float(s.get("keyword_window_s", 1.0)))))
         self.pending = PendingWindow(float(s.get("pending_window_s", 2.5)))
@@ -873,6 +890,8 @@ class WakeGuard:
         self._hit: dict = {}
         self._wake_clip: bytes = b""
         self._session_head: bytes = b""
+        #: The verified window held her name and nothing else yet.
+        self.only_called = False
         self._replay_guard = ReplayGuard(
             self.store if hasattr(self.store, "get_state")
             and hasattr(self.store, "set_state") else None)
@@ -915,7 +934,8 @@ class WakeGuard:
                             + ", ".join(missing)
                             + ". There is no energy fallback and no half-armed "
                             "pipeline.")
-                    model = OpenWakeWordModel.load(head, melspec, embedding)
+                    model = OpenWakeWordModel.load(
+                        head, melspec, embedding, self.settings.get("keyword_model_also"))
                 else:
                     model = OnnxKeywordModel.load(self.settings.get("keyword_model"))
             if not isinstance(model, OnnxKeywordModel) and \
@@ -1019,12 +1039,16 @@ class WakeGuard:
         # score the trailing window so hit timing is not shifted past the
         # phrase. The frame is already in the ring; `speech_rms` (0.01) keeps
         # its role in `speech_seconds()` and `SilenceLadder`.
-        if frame_rms(frame) <= 0.0:
+        level = frame_rms(frame)
+        self._levels.append(level)
+        if level <= 0.0:
             return None
         self._since_look += 1
         if self._since_look < getattr(self.keyword_model, "EVERY_FRAMES", 1):
             return None
         self._since_look = 0
+        if getattr(self.keyword_model, "SKIPS_A_QUIET_ROOM", False) and self._quiet_room():
+            return None
         window = self.ring.snapshot()[-self.keyword_window_bytes:] or frame
         try:
             score = float(self.keyword_model.score_window(window))
@@ -1042,6 +1066,19 @@ class WakeGuard:
         if self.window_due():
             return self.verify()
         return None
+
+    def _quiet_room(self) -> bool:
+        """Has the last window been nothing but this room's steady background?
+
+        Against the quietest tenth of the last ten seconds, not a fixed level:
+        this laptop's owner can be quieter than another room's fan.
+        """
+        window = max(1, self.keyword_window_bytes // bytes_for(0.03))
+        if len(self._levels) < window * 2:
+            return False
+        levels = list(self._levels)
+        floor = sorted(levels)[len(levels) // 10]
+        return max(levels[-window:]) < floor * self.STANDS_OUT
 
     # -- state machine -----------------------------------------------------
     def trigger(self, *, keyword_score: float,
@@ -1077,8 +1114,10 @@ class WakeGuard:
 
         Round J contract, in order:
 
-        1. The wake clip is never scored (defect 1): the scorer sees the
-           command window only, exactly as it was captured.
+        1. What was said AFTER the name is what is checked, with the silence
+           cut off (defect 1: a word is too little to know a voice by). Only
+           when too little followed is the name counted in: somebody who says
+           "Tiema" and waits used to be judged on the silence, and refused.
         2. A replayed / recorded / non-live window is a silent discard,
            exactly like an impostor (defect 3) — checked before any scoring
            call is even considered.
@@ -1120,7 +1159,7 @@ class WakeGuard:
                          else OUTCOME_DISCARDED),
                 detail="no command window: nothing was scored")
 
-        # -- the one verification: command audio, never the wake word -------
+        # -- the one verification: the speech, not the silence around it ----
         scout = self.scorer
         try:
             available = bool(scout is not None and scout.available())
@@ -1128,7 +1167,12 @@ class WakeGuard:
             available = False
         if available:
             try:
-                value = scout.score_owner(pending_pcm)
+                after = self._speech_in(pending_pcm)
+                self.only_called = len(after) < bytes_for(CALL_SPILL_S)
+                value = scout.score_owner(
+                    after if len(after) >= bytes_for(ENOUGH_SPEECH_S)
+                    else self._speech_in(self._wake_clip[-bytes_for(NAME_S):] + pending_pcm)
+                    or pending_pcm)
             except Exception:
                 value = None
             if (isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -1161,6 +1205,17 @@ class WakeGuard:
             confidence=confidence, score=score, stage=STAGE_COMMAND,
             pending_speech_s=pending_speech_s, unsafe=False,
             outcome=OUTCOME_DISCARDED, detail="not the owner: discarded silently")
+
+    def _speech_in(self, pcm: bytes) -> bytes:
+        """`pcm` from its first spoken frame to its last. Silence has no voice."""
+        step = bytes_for(0.03)
+        levels = [frame_rms(pcm[at:at + step]) for at in range(0, len(pcm) - step + 1, step)]
+        room = sorted(self._levels or levels or [0.0])
+        gate = max(0.003, room[len(room) // 10] * 3)
+        loud = [i for i, level in enumerate(levels) if level >= gate]
+        if not loud:
+            return b""
+        return pcm[loud[0] * step:(loud[-1] + 1) * step]
 
     def _settle(self, *, confidence: str, score: float | None, stage: str,
                 pending_speech_s: float, unsafe: bool, outcome: str,

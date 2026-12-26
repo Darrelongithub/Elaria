@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import envelope as envelope_mod
-from .concierge import S0Concierge, asks_availability
+from .concierge import ASK_LINE, ConciergeOutcome, S0Concierge, asks_availability
 from .config import (
     PLATFORM_BLOCKED_CODES,
     AliveConfig,
@@ -60,6 +60,9 @@ if TYPE_CHECKING:  # annotations only: keep sqlite-backed store out of the
 # call sites below: both pull in the filesystem/SQLite host stack, which the
 # Cloudflare deployment (``alive.cf_worker``) must not import. Behaviour on
 # the single-host path is unchanged.
+
+#: How long the laptop has to word an answer to a guest before the plain one goes.
+GUEST_WAIT_S = 40
 
 GRAPH_SIGNATURE_HEADER = "X-Hub-Signature-256"
 
@@ -265,10 +268,8 @@ def _expiry(now: datetime, hours: int) -> str:
 def _ack_text(envelope: dict, config: AliveConfig) -> str:
     body = str(envelope.get("body", "")).strip().replace("\n", " ")
     preview = body[:80] + ("…" if len(body) > 80 else "")
-    expires = envelope.get("expires_at")
-    return (f"Got it — queued #{envelope.get('seq')}. The laptop is off, so "
-            f"nothing happens until it's on. {preview} "
-            f"Expires {expires}.")
+    return (f"Got it, but the laptop is off, so nothing happens until it's on. "
+            f"I'll keep it for {config.expiry_hours // 24} days: {preview}")
 
 
 def _cached_t1_hashes(config, store, backend, now) -> set[str]:
@@ -391,6 +392,8 @@ class _Commit:
     def __init__(self):
         self.envelope: tuple[str, bytes] | None = None
         self.reply = False
+        #: Seconds the laptop has to answer better before the queued reply goes.
+        self.reply_wait_s = 0
         self.events: list[tuple[str, dict]] = []
 
     def log(self, event: str, **fields) -> None:
@@ -524,7 +527,7 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             if (store.kv_get("inbox_full_acked", "0") or "0") != now.strftime("%Y-%m-%d"):
                 store.kv_set("inbox_full_acked", now.strftime("%Y-%m-%d"))
                 notice = ("I'm not able to take more right now. "
-                          "I'll leave it with her.")
+                          "I'll leave it with him.")
             _accept(message_id, sender, notice, store=store, now=now, commit=commit)
             commit.log("owner_cap_reached", level="warn")
             return {"outcome": "capped", "tier": tier}
@@ -534,9 +537,17 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
             config=config, store=store, kind=kind,
             id_=message_id, sender=sender, sent_at=sent_at,
             body_text=body_text, now=now,
-            suspected=suspected_injection(text_body) if text_body else False)
+            suspected=suspected_injection(text_body) if text_body else False,
+            # Somebody else's words, passed on: not a command from the owner.
+            extra={"forwarded": True} if any((message.get("context") or {}).get(k) for k in ("forwarded", "frequently_forwarded")) else None)
         envelope = staged[0]
-        ack = (_ack_text(envelope, config) if kind == "instruction" else
+        from .cf_link import SEEN, awake
+
+        # While the laptop is on it answers for itself, with what it really did,
+        # and nothing is sent before that.
+        here = kind == "instruction" and awake(store.kv_get(SEEN), now)
+        ack = (None if here else
+               _ack_text(envelope, config) if kind == "instruction" else
                "I can't take files, voice notes or locations on this line — text only.")
         _accept(message_id, sender, ack, store=store, now=now, commit=commit,
                 staged=staged)
@@ -549,7 +560,9 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
     sender_day = store.increment(f"sender:{sender_hash[:16]}", tier="T2", now=now)
     if sender_day > config.stranger_turns_per_day_per_sender:
         store.increment("not_stored", tier="T2", now=now)
-        _accept(message_id, sender, "I'll leave this with her.",
+        # Said once: a flood must not spend every reply there is.
+        first = sender_day == config.stranger_turns_per_day_per_sender + 1
+        _accept(message_id, sender, "ok i've run out of messages for today, whatsapp only gives me so many. talk tomorrow?" if first else None,
                 store=store, now=now, commit=commit)
         commit.log("stranger_cap_reached", sender_hash=sender_hash[:16])
         return {"outcome": "capped", "tier": tier}
@@ -558,12 +571,20 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
     if month > config.stranger_messages_per_month:
         commit.log("month_cap_reached", level="warn")
         _accept(message_id, sender,
-                "I'm not able to take more right now. I'll leave it with her.",
+                "I'm not able to take more right now. I'll leave it with him.",
                 store=store, now=now, commit=commit)
         return {"outcome": "capped", "tier": tier}
 
+    from .cf_link import SEEN, awake
+
+    here = extracted_kind == "text" and awake(store.kv_get(SEEN), now)
     concierge = S0Concierge(store, config)
-    if extracted_kind != "text":
+    if here:
+        # The laptop words the answer; this one goes only if it doesn't.
+        kind, body_text = "stranger_turn", text_body
+        outcome = ConciergeOutcome(ASK_LINE, None, None, False, False)
+        commit.reply_wait_s = GUEST_WAIT_S
+    elif extracted_kind != "text":
         kind = "unsupported"
         body_text = f"unsupported message type: {msg_type}"
         outcome = None
@@ -579,7 +600,11 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
         else:
             kind, body_text = "stranger_turn", text_body
 
-    extra = {"tier": tier}
+    extra = {"tier": tier, "waiting": here, "said": text_body[:2000] if text_body else "",
+             "name": str(message.get("_profile_name", ""))[:60],
+             "reply_to": envelope_mod.seal(sender, message_id, config.mac_key)}
+    if outcome is not None and not here:
+        extra["replied"] = outcome.reply[:300]      # what they were told, so she knows it when the laptop is back
     if outcome is not None:
         extra["never_list_category"] = outcome.never_list_category
         extra["memory_probe"] = outcome.memory_probe

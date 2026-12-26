@@ -68,7 +68,7 @@ def main():
         state['done'] = True
         os.write(result_fd, json.dumps({'passed': passed, 'looks': rows,
                                        'cross_origin_denied': state['cross'] is True,
-                                       'title': window.get_title() == 'ELARIA',
+                                       'title': window.get_title() == 'TIEMA',
                                        'fresh_cookie_empty': state.get('fresh_cookie') is True}).encode() + b'\n')
         Gtk.main_quit()
 
@@ -143,7 +143,7 @@ fetch({}).then(()=>{{window.probe.http=false}}).catch(()=>{{window.probe.http=tr
                             rows.append(row)
                             def fresh_cookie(value):
                                 state['fresh_cookie'] = value == 'true'
-                                finish(state['cross'] and state['fresh_cookie'] and window.get_title() == 'ELARIA')
+                                finish(state['cross'] and state['fresh_cookie'] and window.get_title() == 'TIEMA')
                             evaluate(fresh, "JSON.stringify(location.protocol==='http:' && document.cookie==='')", fresh_cookie)
                 evaluate(foreign, 'JSON.stringify(window.probe || {})', cross)
         evaluate(view, SNAPSHOT, snapshot)

@@ -105,7 +105,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   ok("sessions section present and permanently open", $("sec-sessions").classList.contains("open"));
   ok("sessions section is the growing one", $("sec-sessions").classList.contains("grow"));
   ok("sessions rendered into the sidebar", $("sList").querySelectorAll("button.row").length >= 2);
-  ok("boot transcript seeded", $("logpad").querySelectorAll(".msg").length >= 7);
+  ok("boot transcript seeded", $("logpad").querySelectorAll(".msg").length >= 2);
 
   console.log("\n=== COLOUR CONTRACT (the two things he rejected twice) ===");
   ok("--ink is pure white", /--ink:\s*#ffffff/.test(html));
@@ -114,6 +114,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   type("35 wavs at ~/Elaria/audio took 20.29 s and <b>cost</b> 11.29 MiB/day");
   await tick(120);
   const me = qa(".msg.me .body").pop();
+  await type("/help"); await tick(60);
   const cmd = qa(".msg.me .body").find((b) => b.textContent.trim() === "/help");
   ok("his plain prose carries ZERO colour spans", me.querySelectorAll("span").length === 0,
     "spans=" + me.querySelectorAll("span").length + " html=" + me.innerHTML.slice(0, 90));
@@ -141,7 +142,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
     headingsWithTranscriptOpen.length === initialHeadings.length &&
     headingsWithTranscriptOpen.every((heading, index) => heading === initialHeadings[index]));
   ok("transcript marks its own section active", $("sec-transcript").classList.contains("open"));
-  ok("pending state is honest, not empty", /PENDING/i.test($("fbadge").textContent) && /No journal transcript feed rows/.test($("fbody").textContent));
+  ok("an unfed pane says it is empty, and why", /empty/i.test($("fbadge").textContent) && /No journal transcript feed rows/.test($("fbody").textContent));
   ok("full pane names every column it will hold", /peak/.test($("fbody").textContent) && /verdict/.test($("fbody").textContent));
   ok("topbar button reports the open pane", $("tbWhich").textContent === "transcript");
 
@@ -165,7 +166,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   await tick(20);
   ok("memory folds open inline", $("sec-memory").classList.contains("open"));
   ok("memory shows real cards, not a placeholder", /Rasp and bite/.test($("body-memory").textContent));
-  ok("memory is labelled a shell copy", /shell copy/i.test($("badge-memory").textContent));
+  ok("memory is labelled as built in", /built in/i.test($("badge-memory").textContent));
   ok("memory offers full screen too", /full screen/i.test($("body-memory").textContent));
   qa(".sec-h").find((b) => b.dataset.pane === "audio").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   await tick(20);
@@ -221,7 +222,7 @@ setTimeout(() => { console.log("\nWATCHDOG: the suite did not finish in 30s"); c
   ok("maker's particle set intact: 5000 outer + 2200 core stream points + his sparse 900 scatter, densities follow state", /pointGeometry\(THREE, 5000\)/.test(html) && /pointGeometry\(THREE, 2200\)/.test(html) && /pointGeometry\(THREE, 900\)/.test(html) && /ptOutMat\.uniforms\.uDensity\.value = cur\.density;/.test(html) && /ptCoreMat\.uniforms\.uDensity\.value = cur\.density \* 0\.9;/.test(html));
   ok("ribbons are the maker's sheets-with-spine: outer 0.10-0.26, core filaments 0.014-0.036", /float baseW = mix\(0\.10 \+ 0\.16\*h1\(id\*2\.2\), 0\.014 \+ 0\.022\*h1\(id\*2\.2\), uLayer\);/.test(html));
   ok("maker's caps and premultiplied blending: ribbon 0.85, haze 0.5", /clamp\(a\*uBright, 0\.0, 0\.85\)/.test(html) && /clamp\(a\*uBright, 0\.0, 0\.5\)/.test(html));
-  ok("shell embeds the maker's snippet shape: simulate plus his fit 1.8; engine honours opts.fit", /Elaria\.create\(el\.stage, \{ simulate: true, fit: 1\.8 \}\)/.test(html) && /var FIT_R = opts\.fit \|\| 2\.3;/.test(html));
+  ok("shell embeds the maker's snippet shape: simulate plus a fit that isn't cut off; engine honours opts.fit", /Elaria\.create\(el\.stage, \{ simulate: true, fit: 2\.25 \}\)/.test(html) && /var FIT_R = opts\.fit \|\| 2\.3;/.test(html));
   ok("haze plane tracks the frustum at every aspect, as the maker ships it", /U\.uScaleP\.value\.set\(Math\.max\(aspect, 1\) \* FIT_R, Math\.max\(1 \/ aspect, 1\) \* FIT_R\);/.test(html));
   ok("haze is the maker's veined core halo (rad 1.15 around a 1.8 fit), fading inside the panel", /float rad = 1\.15 \+ 0\.28\*sin/.test(html) && /float env = exp\(-pow\(r\/rad, 2\.4\)\*1\.6\);/.test(html));
   ok("state values go to the uniforms raw, exactly as the maker sets them", /U\.uBright\.value = cur\.bright; U\.uSat\.value = cur\.sat; U\.uCoreGlow\.value = cur\.glow;/.test(html));

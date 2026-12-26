@@ -1,4 +1,4 @@
-"""Child-process hygiene: nothing Elaria spawns may outlive her (VB-10).
+"""Child-process hygiene: nothing Tiema spawns may outlive her (VB-10).
 
 Two processes touch the audio system on her behalf — a player for spoken acks
 and `pw-record` for the microphone. Both used to be ordinary children: `kill -9`

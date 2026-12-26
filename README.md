@@ -1,4 +1,6 @@
-# Elaria — personal AI assistant
+# Tiema — personal AI assistant
+
+She was called Elaria until 2026-12-26. The repo, folder, services and other internal names still are.
 
 A local-first daemon on Fedora/Hyprland that transcribes by hotkey, organises
 files invasively but reversibly, calls Gemini only when code genuinely can't
@@ -162,7 +164,7 @@ No key yet? Everything still runs — `GEMINI_MODE` defaults to **mock**
 
 | Piece | Where | Notes |
 |---|---|---|
-| `assist-voice-test` (§13.10) | `src/assistant/voicetest.py` | Ring buffer (never persisted), LED (terminal + Waybar state file), event log `{ts, keyword_score, speaker_score, latency_ms}`, one-key/`label` labelling, accuracy `report` with threshold suggested *from labelled impostor data*, `corpus-check`/`enroll` for ECAPA sidecars. Models are pluggable: `--source synthetic` runs anywhere today; real keyword inference uses the same ONNX adapter as the daemon (`--extra voice` + a trained “Elaria” `.onnx`); ECAPA stays an external command. Wake is paused at 0 takes; the default harness is plumbing only. Baseline: consistency **0.96**, **3.9h** negative corpus. |
+| `assist-voice-test` (§13.10) | `src/assistant/voicetest.py` | Ring buffer (never persisted), LED (terminal + Waybar state file), event log `{ts, keyword_score, speaker_score, latency_ms}`, one-key/`label` labelling, accuracy `report` with threshold suggested *from labelled impostor data*, `corpus-check`/`enroll` for ECAPA sidecars. Models are pluggable: `--source synthetic` runs anywhere today; real keyword inference uses the same ONNX adapter as the daemon (`--extra voice` + a trained “Tiema” `.onnx`); ECAPA stays an external command. Wake is paused at 0 takes; the default harness is plumbing only. Baseline: consistency **0.96**, **3.9h** negative corpus. |
 | Daemon (`assistd`) | `daemon.py` | asyncio, systemd `--user`, Unix socket `0600` NDJSON, no TCP. Handlers: `status/cost/ack/halt/resume/ptt.start/stop/result/ask` (`ptt.stop` acks the release immediately; `ptt.result` returns the transcript when it exists, optionally waiting). Startup recovery reports uncommitted journal intents (§4.2). |
 | `assist` CLI | `cli.py` | Thin IPC client; `doctor/status/cost/halt/resume/ask/ptt`; `status --waybar` emits Waybar JSON. `doctor`/`cost` work with the daemon down. |
 | Gemini client + harness | `gemini_client.py` | Models by role, per-model RPM limiter, backoff, **ledger write on every call**, cheapest-first with escalation only on *verified* failure (§17: `escalate_after_failures=2`, `max_scaffold_calls=6`). |
@@ -175,7 +177,7 @@ No key yet? Everything still runs — `GEMINI_MODE` defaults to **mock**
 | **Dictation (Phase 1)** | `transcribe.py`, `live_client.py`, `cleanup.py`, `inbox.py`, `clipboard.py` | PTT session: `pw-record` frames → WAV sink (raw always kept) + rolling 30s buffer + VAD gate → Live manual-activity streaming with interim events; disconnect/GoAway → resumption + tail replay; unrecoverable → batch on the saved WAV. Silence ladder emits ONE soft check-in per segment, per-mode thresholds. Cleanup pass with diff-gate + language gate (raw is the record); note lands in the markdown inbox + `wl-copy`. `assist dictate` (Enter-to-stop in a terminal; until-quiet when stdin is not a TTY), `assist transcribe FILE.wav`, `assist events` (overlay feed; `assist events --recent N` replays the stored persona step-log — `ptt.lifecycle`, `capture.stats` — after a hardware run, no live tail needed). Live-session fixtures are recordable *sequences* (hashes only — no audio in git). |
 
 | **Surfaces (Phase 2)** | `waybar.py`, `overlay.py`, `ui/` | Event-driven Waybar (`assist status --waybar --follow`: idle/listening/transcribing/halted/mock/offline, last-transcript + queue/voice tooltip, click=PTT, right-click=halt) + voice-test LED module. Overlay state machine in tested Python (`assist events --overlay`); `ui/quickshell/shell.qml` is a dumb binder (layer-shell, `WlrKeyboardFocus.None` — tests static-guard the QML). Hyprland binds in both Lua/.conf syntaxes. |
-| **Offline mode + one voice (Phase 8)** | `modes.py`, `tts.py`, `offline_queue.py`, `asr.py` | `assist mode auto|online|offline` distinguishes detected `OFFLINE` from deliberate `FORCED_OFFLINE`; Waybar/status show it and an in-progress session is finished before a parked switch applies. **INTERIM + AMENDED (owner decisions 2026-10-20 — the one-voice rule is deferred, not cancelled):** online conversation and replies are voiced by **Gemini native audio, `[gemini] voice = "Flare"`** — the only voice Elaria ever speaks with in normal operation. **Offline mode has no voice output at all**: replies land as text on the Waybar, overlay, notification and log surfaces. The owned local Piper voice (`en_GB-southern_english_female-low`) stays wired but **dormant** behind config, so the endgame — one locally owned voice in every mode, adopted in a single switch — needs no re-plumbing: `[tts] online_voice = "local"` (every mode) or `offline_voice = "local"` (offline speech back). A missing key, `GEMINI_MODE=mock`, or any cloud failure produces **reported silence** (`muted: true` plus the reason in `assist voice status`), never a hidden fallback and never a mystery. Nothing routes speech to a second cloud voice. Acks keep the §18 shape — one cached file lookup — warmed off the hot path, and online that file is Flare audio. Native Piper length scale only, never time-stretching; the dormant path is untouched. Offline dictation uses faster-whisper/whisper.cpp behind the §12.7 seam, always saves WAV, and queues low-confidence redo/cleanup. Tier 1/2, chat and other cloud work queue in SQLite; reconnect drains automatic items, gates downloads/external actions behind approval, and speaks a short summary. See [`docs/voice-audition.md`](docs/voice-audition.md). |
+| **Offline mode + one voice (Phase 8)** | `modes.py`, `tts.py`, `offline_queue.py`, `asr.py` | `assist mode auto|online|offline` distinguishes detected `OFFLINE` from deliberate `FORCED_OFFLINE`; Waybar/status show it and an in-progress session is finished before a parked switch applies. **INTERIM + AMENDED (owner decisions 2026-10-20 — the one-voice rule is deferred, not cancelled):** online conversation and replies are voiced by **Gemini native audio, `[gemini] voice = "Flare"`** — the only voice Tiema ever speaks with in normal operation. **Offline mode has no voice output at all**: replies land as text on the Waybar, overlay, notification and log surfaces. The owned local Piper voice (`en_GB-southern_english_female-low`) stays wired but **dormant** behind config, so the endgame — one locally owned voice in every mode, adopted in a single switch — needs no re-plumbing: `[tts] online_voice = "local"` (every mode) or `offline_voice = "local"` (offline speech back). A missing key, `GEMINI_MODE=mock`, or any cloud failure produces **reported silence** (`muted: true` plus the reason in `assist voice status`), never a hidden fallback and never a mystery. Nothing routes speech to a second cloud voice. Acks keep the §18 shape — one cached file lookup — warmed off the hot path, and online that file is Flare audio. Native Piper length scale only, never time-stretching; the dormant path is untouched. Offline dictation uses faster-whisper/whisper.cpp behind the §12.7 seam, always saves WAV, and queues low-confidence redo/cleanup. Tier 1/2, chat and other cloud work queue in SQLite; reconnect drains automatic items, gates downloads/external actions behind approval, and speaks a short summary. See [`docs/voice-audition.md`](docs/voice-audition.md). |
 
 **Definitions of done:** Phase 0 — `assist doctor/status/cost` ✓ · keyless
 tests ✓. Phase 1 — “you dictate a note and it appears” ✓ in mock/simulated
@@ -230,7 +232,16 @@ forced-offline zero-network behaviour, the single-voice route plus
 reported silence in both modes, and reconnect drain with external work
 still approval-gated. 196 tests, all offline and keyless.
 
-### Hands-free: "Elaria, ..."
+### Hands-free: "Tiema, ..."
+
+With `[hotword] anyone_can_call = true`, anybody's "Tiema" gets a tone and the floor, and the
+voice lock judges the request. After an answer she keeps listening for 12 seconds, no name
+needed; "that's all" or a quiet spell ends it with a falling tone. `assist conversation` (bind it to
+a key) switches a conversation on or off by hand; it ends by itself after two quiet minutes.
+
+**F2** (`assist lock press`) turns the voice lock off and on; it is on again whenever she starts.
+With it off, anyone near the laptop can ask her anything. While she is listening, thinking or
+talking, F2 means "nobody called you" instead: she stops at once and the lock stays as it was.
 
 `assist hotword enroll` learns your voice from five sentences (audio stays in memory; only a
 voiceprint is kept), then `assist hotword start`, or `[hotword] autostart = true`. Say her name
@@ -254,6 +265,55 @@ No model call for any of these, and each reply reports what was checked afterwar
 - Reminders, alarms and timers, once or repeating (daily, on set weekdays, every few hours). The popup never shows the content (the
   notification privacy rule); her voice says it, or ask "what was my reminder?".
 - Playbooks: after something works, "save that as study mode", then "study mode".
+- Screen control (`[desk] screen = true`): "click Save in Kate", "type hello in the
+  search box", "press ctrl+s", "scroll down", "switch to Chrome", "move it to
+  workspace 3", or a whole job: "in kcalc, work out 12 times 9". Controls are
+  pressed by name through the accessibility bus. Sending, deleting, paying and the
+  like wait for a yes; terminals, password managers and password boxes are refused.
+  SUPER+Escape stops a job between steps. A whole job sends that window's button
+  names and box contents to Gemini, except in chat, mail and bank windows. An
+  ordinary Chrome window hides its controls unless started with
+  `--force-renderer-accessibility`.
+- **Clicking by sight** (`[desk] mouse`): when an app doesn't name its buttons, she
+  reads the window on this laptop and clicks the words asked for. Words written
+  twice, or a covered window, get no click; risky words wait for a yes.
+- **Whole jobs** (`[helper]`): "research X and make me a page about it". With
+  `run_code` she writes and runs code in a locked box (no internet, no home folder).
+  With `your_files` she works on copies of files you name and of your code projects;
+  code goes back into the real project only after your yes, and the old versions are
+  kept in the job's folder under `~/Elaria Jobs`.
+  A stronger model plans each job, helps when it is stuck and checks the result; what
+  went wrong is kept as a short lesson in `lessons.jsonl` for the next job like it.
+  Google's models do that. With `open_models` and an `OPENROUTER_API_KEY`, OpenRouter's
+  free models step in when those are used up, only for jobs that touch nothing of yours.
+- **Your old chats** (`scripts/learn_from_chats.py`): ordinary things she can use when she
+  talks to you. Health, love, faith, family and money sit in a separate table no model
+  is given: ask "what did I say about my health" and she opens them in a window here.
+- **Unread Gmail** (`[mail]`, `assist mail connect`): a small extension of its own, added to
+  each Chrome profile with mail she should read. It can fetch Gmail and nothing else. Only
+  accounts named in `read` are looked into.
+- **Building with Arena**: "get Arena to build me a budget app". She writes the full prompt and
+  a list of checks, copies it and opens the site; you paste, send and download. "Arena is
+  done": she runs what it made in her locked box, clicks through it, and writes the next
+  prompt from what failed. She never drives the site herself, its terms forbid that, and
+  nothing private goes in a prompt because prompts there can be published.
+- **Scheduled jobs and a brief**: "every Friday at 6pm, research new phones and make me a
+  page", "brief me every weekday at 7", "brief me" for one now. The brief is the day's
+  reminders plus what matters in unread mail; bank, login-code and private mail is only
+  counted. "What jobs are scheduled", "cancel my morning brief". What was missed while the
+  laptop was off is done when it is next on.
+- **She learns from you**: "from now on keep it short" is a rule she follows when she talks
+  and works; "when I say study time, open Spotify and mute the laptop" is a phrase; "no, I
+  meant Spotify" is done at once and learned the second time. Loose words she has twice
+  understood the same way need no model after that, and a job plan that worked is used
+  again. "What have you learned?" lists it, "forget that rule" drops the last one. It is all
+  in `learned.json`, yours to edit; rules go to her models, so private ones are refused.
+- **A scorecard** (`scripts/scorecard.py`): ten practice jobs with known answers, so a
+  change to her can be measured. `--plain` leaves out the planning and checking.
+- WhatsApp (`[desk] whatsapp = true`): "Mum's number is 0712 345 678", then
+  "WhatsApp Mum: on my way". She reads it back and sends only after a yes, from her
+  own browser window, which needs linking to your phone once. Tested against a
+  stand-in page only, not yet against the real WhatsApp.
 
 She asks only when the request can't be done without the answer (a reminder with no time).
 `assist tasks` shows time, model calls and questions asked for each request.
@@ -333,9 +393,9 @@ assist knock status               # posture: budget = "none"
 assist commitment add "chase the tax office"   # the user's own follow-up
 ```
 
-A knock is the **only** signal that means "Elaria wants to talk". It has its own
+A knock is the **only** signal that means "Tiema wants to talk". It has its own
 Waybar state (`✦` / `·wants to talk`), its own notification identity
-(`Elaria · knock`) and its own short sound (`ui/sounds/knock.wav`). Errors,
+(`Tiema · knock`) and its own short sound (`ui/sounds/knock.wav`). Errors,
 completions and system events never borrow it, and an AST test enforces that
 `knock_signal.emit` is reachable only from the two knock handlers.
 
@@ -370,7 +430,7 @@ assist showoff exit          # owner hotkey / local stop
 assist showoff demo --action write --name notes.txt
 ```
 
-**Entry is voice-only, and it is the owner's.** "Elaria, show off" / "talk to
+**Entry is voice-only, and it is the owner's.** "Tiema, show off" / "talk to
 them", spoken with the owner present and verified against the enrolled
 voiceprint. There is deliberately no CLI `enter`: the phrase is not the
 credential, so a guest who says the same words gets nothing. A voiceprint score

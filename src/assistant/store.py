@@ -284,7 +284,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   text TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'waiting',  -- waiting | done | cancelled | failed
   tries INTEGER NOT NULL DEFAULT 0,
-  every TEXT                               -- weekdays as digits (0 Monday) or +seconds
+  every TEXT,                              -- weekdays as digits (0 Monday) or +seconds
+  kind TEXT NOT NULL DEFAULT ''            -- '' a reminder | job | brief
 );
 
 -- One row per request: how long it took and what it cost. No text is kept here.
@@ -404,6 +405,8 @@ class Store:
                 self._conn.execute("ALTER TABLE doc_chunks ADD COLUMN embedding BLOB")
             if "every" not in {r[1] for r in self._conn.execute("PRAGMA table_info(reminders)")}:
                 self._conn.execute("ALTER TABLE reminders ADD COLUMN every TEXT")
+            if "kind" not in {r[1] for r in self._conn.execute("PRAGMA table_info(reminders)")}:
+                self._conn.execute("ALTER TABLE reminders ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
             # GAP-3 migration: extraction provenance so truncation and parse
             # failures are recorded facts instead of silent losses (I1/I9).
             doc_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(documents)")}
@@ -1481,11 +1484,11 @@ class Store:
         return [dict(row) for row in rows]
 
     # -- reminders and the task log -------------------------------------------
-    def add_reminder(self, due: float, text: str, every: str | None = None) -> int:
+    def add_reminder(self, due: float, text: str, every: str | None = None, kind: str = "") -> int:
         with self._lock:
             row = self._conn.execute(
-                "INSERT INTO reminders (due, text, every) VALUES (?, ?, ?)",
-                (due, text, every))
+                "INSERT INTO reminders (due, text, every, kind) VALUES (?, ?, ?, ?)",
+                (due, text, every, kind))
             self._conn.commit()
         return int(row.lastrowid)
 
@@ -1497,10 +1500,16 @@ class Store:
                 (due_by if due_by is not None else 1e18,)).fetchall()
         return [dict(row) for row in rows]
 
+    def past_reminders(self, limit: int = 15) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM reminders WHERE status = 'done' AND kind = '' ORDER BY due DESC LIMIT ?",
+                                      (int(limit),)).fetchall()
+        return [dict(row) for row in rows]
+
     def last_reminder(self) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM reminders WHERE status = 'done' ORDER BY due DESC LIMIT 1"
+                "SELECT * FROM reminders WHERE status = 'done' AND kind = '' ORDER BY due DESC LIMIT 1"
             ).fetchone()
         return dict(row) if row else None
 
@@ -1515,7 +1524,7 @@ class Store:
         """Keep this one as finished and move the series on, in one step."""
         with self._lock:
             self._conn.execute(
-                "INSERT INTO reminders (due, text, status, tries) SELECT due, text, ?, tries"
+                "INSERT INTO reminders (due, text, status, tries, kind) SELECT due, text, ?, tries, kind"
                 " FROM reminders WHERE id = ? AND status = 'waiting'", (status, reminder_id))
             self._conn.execute(
                 "UPDATE reminders SET due = ?, tries = 0 WHERE id = ? AND status = 'waiting'",
