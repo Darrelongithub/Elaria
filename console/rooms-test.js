@@ -41,9 +41,16 @@ const board = (more) => ({ owner: 'Sam', private: false, focus: null, now: { mic
     await c.click(c.$('go-messages'));
     assert.deepEqual(last('look'), { t: 'look', view: 'messages', person: 'ab12' });
     assert.equal(room().querySelector('.say.them .words').textContent, '<b>hey</b>');
+    // his own name for someone
+    await c.click([...room().querySelectorAll('.who-is .tiny')].find((b) => b.textContent === 'rename'));
+    const nm = room().querySelector('[data-key="name:ab12"]'); nm.value = 'Mercy'; nm.dispatchEvent(new c.window.Event('input'));
+    nm.form.dispatchEvent(new c.window.Event('submit', { cancelable: true, bubbles: true })); await c.tick(20);
+    assert.deepEqual({ ...last('act'), id: 0 }, { t: 'act', id: 0, do: 'name', on: 'ab12', text: 'Mercy' });
+    feed({ t: 'acted', id: last('act').id, done: true, say: 'Saved as Mercy.' }); await c.tick(20);
+    assert(!room().querySelector('[data-key="name:ab12"]'));
     await c.click(c.$('go-knows')); feed({ t: 'board', board: board({ facts: [{ id: 4, kind: 'profile', text: 'Studies physics' }] }) });
     const forget = () => room().querySelector('.facts .tiny');
-    await c.click(forget()); assert.equal(last('act').do, 'tell', 'one click forgets nothing');
+    await c.click(forget()); assert.equal(last('act').do, 'name', 'one click forgets nothing');
     await c.click(forget()); assert.equal(last('act').do, 'forget'); assert.equal(last('act').on, '4');
 
     await c.click(c.$('go-activity')); feed({ t: 'board', board: board({ happened: [{ at: now, where: 'instagram', who: 'Amy', text: 'hey', id: 'ab12' }, { at: now, where: 'voice', who: 'you', text: 'open maps' }] }) });

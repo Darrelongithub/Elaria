@@ -30,6 +30,7 @@ dependencies = [
     # targets install wheels, no source builds; <19 is the kwarg wall.
     "av>=15.1,<19",
     "piper-tts",
+    "cryptography>=43",      # locks the online backup (vault.py)
 ]
 
 [project.optional-dependencies]

@@ -278,9 +278,9 @@ def test_one_persons_crash_does_not_cost_the_next_their_answer(front):
 
 
 def test_a_flood_from_one_person_stops_costing_replies(line):  # noqa: F811
-    for i in range(45):
+    for i in range(105):
         write(line, f"hey {i}", f"wamid.f{i}")
-    assert len(line.env.http.texts) == 41
+    assert len(line.env.http.texts) == 101 and "run out of messages" in line.env.http.texts[-1]       # told once, then quiet
 
 
 def test_the_laptop_hears_of_a_message_at_once(front, monkeypatch):
@@ -404,3 +404,26 @@ def test_banter_that_goes_wrong_is_not_put_to_him(tmp_path):
     assert "ask him" not in reply.lower() and not new and not desk.waiting()
     reply, new = desk.hear("a", ["is sam free tonight"], "Brian")
     assert reply == ASK_FIRST and new                          # a real question still reaches him
+
+
+def test_he_can_tell_and_name_anyone_who_wrote_today(tmp_path):
+    from assistant import board
+    clock = [1_800_000_000.0]
+    made = []
+    desk = Reception(tmp_path / "g.json", "Sam", lambda p: made.append(p) or json.dumps({"reply": "mm", "ask": ""}), now=lambda: clock[0])
+    desk.hear("k1", ["hii"], "M")
+    assert not desk.waiting()
+    do, people, words = for_owner("tell M I'll be late", desk)
+    assert (do, people[0][0], words) == ("tell", "k1", "I'll be late")
+    assert for_owner("tell M to call me", desk)[2] == "call me"
+    do, people, new = for_owner("rename M to Mercy Atieno", desk)
+    assert (do, new) == ("name", "Mercy Atieno") and desk.rename(people[0][0], new) == "Mercy Atieno"
+    assert for_owner("tell mercy hi there", desk)[1][0][0] == "k1" and for_owner("tell m hi there", desk)[1]     # either name
+    assert for_owner("save mercy atieno as Mercy", desk)[0] == "name" and for_owner("change Mercy's name to Mercy A", desk)[2] == "Mercy A"
+    desk.hear("k1", ["yo"], "M")                                # their own name coming back changes nothing
+    row = board.people(desk)[0]
+    assert row["name"] == "Mercy Atieno" and row["own"] == "M" and "Mercy" not in made[-1]          # and they never see it
+    for other in ("rename report.pdf to final", "save the essay as whales", "tell me a joke", "tell John I'm here"):
+        assert for_owner(other, desk) is None
+    clock[0] += 2 * 86400                                       # past the day WhatsApp allows
+    assert for_owner("tell Mercy hi there", desk) is None and for_owner("rename Mercy to Mercy", desk)

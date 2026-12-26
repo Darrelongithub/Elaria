@@ -562,7 +562,7 @@ def _decide(*, message: dict, message_id: str, sender: str, sender_hash: str,
         store.increment("not_stored", tier="T2", now=now)
         # Said once: a flood must not spend every reply there is.
         first = sender_day == config.stranger_turns_per_day_per_sender + 1
-        _accept(message_id, sender, "I'll leave this with him." if first else None,
+        _accept(message_id, sender, "ok i've run out of messages for today, whatsapp only gives me so many. talk tomorrow?" if first else None,
                 store=store, now=now, commit=commit)
         commit.log("stranger_cap_reached", sender_hash=sender_hash[:16])
         return {"outcome": "capped", "tier": tier}

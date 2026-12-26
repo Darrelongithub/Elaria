@@ -12,6 +12,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from .reception import shown
+
 VIEWS = ("chat", "messages", "activity", "plans", "work", "knows", "settings")
 #: The bridge reads one line of at most 64 KB.
 MOST_BYTES = 48_000
@@ -38,7 +40,8 @@ def people(reception, chosen: str = "") -> list[dict]:
         kept = sorted(reception.people.items(), key=lambda one: -one[1]["at"])[:20]
         rows = []
         for who, person in kept:
-            row = {"id": tag(who), "name": _cut(person.get("name"), 60), "place": person.get("place") or "WhatsApp",
+            row = {"id": tag(who), "name": _cut(shown(person), 60), "place": person.get("place") or "WhatsApp",
+                   **({"own": _cut(person.get("name"), 60)} if person.get("label") and person.get("name") != person["label"] else {}),
                    "at": person["at"], "asks": [{"text": _cut(a["text"], 200), "at": a.get("at", 0)} for a in person["asks"][-5:]],
                    "last": None}
             turns = [{"who": {"Them": "them", "Tiema": "her"}.get(t["who"], "you"), "text": _cut(t["text"], 600), "at": t.get("at", 0)}
@@ -56,7 +59,7 @@ def his_answers(reception, most: int = 40) -> list[dict]:
     if reception is None:
         return []
     with reception._lock:
-        rows = [{"id": tag(who), "name": _cut(person.get("name"), 60), "place": person.get("place") or "WhatsApp", "text": _cut(t["text"], 600), "at": t.get("at", 0)}
+        rows = [{"id": tag(who), "name": _cut(shown(person), 60), "place": person.get("place") or "WhatsApp", "text": _cut(t["text"], 600), "at": t.get("at", 0)}
                 for who, person in reception.people.items() for t in person["turns"] if t["who"] not in ("Them", "Tiema")]
     return sorted(rows, key=lambda row: row["at"])[-most:]
 
@@ -113,7 +116,7 @@ def happened(reception, chat, done: list[dict], reminded, most: int = 80) -> lis
     if reception is not None:
         with reception._lock:
             for who, person in reception.people.items():
-                name, place = _cut(person.get("name"), 40) or "someone", str(person.get("place") or "WhatsApp").lower()
+                name, place = _cut(shown(person), 40) or "someone", str(person.get("place") or "WhatsApp").lower()
                 rows += [{"at": t["at"], "where": place, "who": {"Them": name, "Tiema": f"tiema to {name}"}.get(t["who"], f"you to {name}"),
                           "text": _cut(t["text"], 240), "id": tag(who)} for t in person["turns"][-most:] if t.get("at")]
     for m in chat:

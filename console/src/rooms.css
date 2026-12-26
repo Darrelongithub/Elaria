@@ -65,6 +65,7 @@ body[data-room="messages"] .cwrap { display: none; }
 .who-is { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 13px 20px; border-bottom: 1px solid var(--line2); } .who-is b { color: var(--name); font-size: 14px; }
 .talk { display: flex; flex: 1; flex-direction: column; gap: 14px; min-height: 0; padding: 18px 20px; overflow-y: auto; } .talk > :first-child { margin-top: auto; }
 .when { color: var(--dimmer); font-size: 12px; text-align: center; }
+.who-is.naming .field { flex: 1; }
 .person.own b { color: var(--path); } .folk .when, .folk > .quiet { margin: 10px 11px 6px; font-size: 11.5px; }
 .ideas .quiet { align-self: center; } .idea[aria-pressed="true"] { border-color: var(--name); color: var(--name); }
 .say { padding-left: 13px; border-left: 1px solid rgba(255, 255, 255, .2); } .say .top { justify-content: flex-start; } .say b { color: var(--name); font-size: 12px; } .say time { color: var(--dimmer); }

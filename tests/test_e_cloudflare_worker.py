@@ -789,7 +789,7 @@ def test_stranger_sender_day_cap(tmp_path):
     env = make_deps(tmp_path, stranger_turns_per_day_per_sender=1)
     post(env.deps, payload(NOW, sender=STRANGER, mid="wamid.sc1", text="coffee tomorrow"))
     post(env.deps, payload(NOW, sender=STRANGER, mid="wamid.sc2", text="and friday too"))
-    assert env.http.texts[-1] == "I'll leave this with him."
+    assert env.http.texts[-1] .startswith("ok i've run out of messages")
     assert len(inbox_names(env)) == 1  # capped turn stored nowhere
 
 
@@ -983,7 +983,7 @@ def test_config_from_env_defaults_and_refusals():
     config = config_from_env(env)
     assert config.paid_templates_enabled is False
     assert config.max_templates_per_day == 3
-    assert config.max_service_replies_per_day == 100
+    assert config.max_service_replies_per_day == 150
     assert config.max_service_replies_per_month == 900
     with pytest.raises(ValueError):
         config_from_env({**env, "ALIVE_MAX_TEMPLATES_PER_DAY": "three"})

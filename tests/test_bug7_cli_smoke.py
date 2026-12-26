@@ -52,6 +52,7 @@ def _smoke_table(tmp_path: Path) -> list[list[str]]:
         ["mail", "connect"],
         ["mail", "accounts"],
         ["instagram", "status"],
+        ["vault", "status"],
         ["doctor", "--json"],
         ["relay", "arm", "--file", str(tmp_path / "missing-relay.json"), "--confirm"],
         ["relay", "status"],

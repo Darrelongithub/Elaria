@@ -127,7 +127,7 @@
   }
   /* Two threads that belong to no guest: you and her, and what went out in your name. */
   const MINE = '0', SAYS = '1';
-  let sendTo = '', fresh = null;                // fresh: just sent, not on the board yet
+  let naming = '', sendTo = '', fresh = null;                // fresh: just sent, not on the board yet
   function ownRow(id, name, mark, last) {
     const b = button('', 'person own', () => { person = id; go('messages'); });
     if (id === person) b.setAttribute('aria-current', 'true');
@@ -168,7 +168,11 @@
   const QUICK = ['Yes, that works', 'I can’t make it, another day?', 'I’ll text you myself later'];
   function thread(p) {
     const box = h('div', 'thread');
-    box.append(h('header', 'who-is', h('b', '', nameOf(p)), via(p), p.notes && p.notes.length ? h('span', 'quiet', p.notes.join(' · ')) : null));
+    if (naming === p.id) {
+      box.append(h('header', 'who-is naming', field('name:' + p.id, 'your name for ' + nameOf(p) + '…', async (v) => { if (await act('name:' + p.id, 'name', p.id, v)) { naming = ''; draw(true); } }, 'save'),
+        button('cancel', 'tiny', () => { naming = ''; drafts.delete('name:' + p.id); draw(true); })));
+    } else box.append(h('header', 'who-is', h('b', '', nameOf(p)), via(p), p.own ? h('span', 'quiet', 'calls themselves ' + p.own) : null,
+      button('rename', 'tiny', () => { naming = p.id; draw(true); const i = document.querySelector('[data-key="name:' + p.id + '"]'); if (i) i.focus(); }), p.notes && p.notes.length ? h('span', 'quiet', p.notes.join(' · ')) : null));
     const talk = h('div', 'talk');
     let last = '';
     (p.turns || []).forEach((t) => {

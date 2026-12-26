@@ -21,7 +21,7 @@ from alive.sync import SyncRemoteUnreachable
 from . import helper, tooluse, workings
 from .alive_sync import AliveSyncConfig, AliveSyncState, ingest, prune_remote
 from .journal_log import log_event
-from .reception import URGENT
+from .reception import URGENT, shown
 
 #: Kinds of `desk.Step` a WhatsApp message may use without a yes.
 FROM_THE_PHONE = frozenset({"remind", "reminders", "reminded"})
@@ -154,7 +154,7 @@ class PhoneLine:
     def tell(self, who: str, words: str) -> str:
         """The owner's own answer to someone waiting, as they said it."""
         person = self.reception.people[who]
-        name, (to, mid) = person["name"] or "them", person.get("to") or ("", "")
+        name, (to, mid) = shown(person) or "them", person.get("to") or ("", "")
         try:
             gone = self._write_to(to, mid, f"{self.reception.owner} says: {words}", key=f"{mid}:{len(person['turns'])}:{int(person['at'])}")
         except Exception as exc:

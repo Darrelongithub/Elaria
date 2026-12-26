@@ -2970,10 +2970,14 @@ class Daemon:
             return {"done": True, "say": ""}
         if self.disclosure.company():
             return {"done": False, "say": "Not while someone is with you."}
-        if do in ("tell", "settle"):
+        if do in ("tell", "settle", "name"):
             who = next((k for k in (self._front_desk.people if self._front_desk else ()) if board.tag(k) == wanted), None)
             if who is None:
                 return {"done": False, "say": "I can't find that person any more."}
+            if do == "name":
+                if not re.search(r"[^\W\d_]", words):
+                    return {"done": False, "say": "Give them a name first."}
+                return {"done": True, "say": f"Saved as {self._front_desk.rename(who, words)}."}
             if do == "settle":
                 self._front_desk.settle(who)
                 return {"done": True, "say": "Cleared. I didn't text them."}
@@ -3990,7 +3994,7 @@ class Daemon:
 
     async def _for_guests(self, text: str) -> str | None:
         """"Who texted me?" and "tell Brian I'm free at 6"; None for anything else."""
-        from .reception import for_owner
+        from .reception import for_owner, shown
 
         line = self._phone if self._phone is not None and self._phone.reception is not None else self._insta
         if line is None or (asked := for_owner(text, line.reception)) is None:
@@ -4000,7 +4004,10 @@ class Daemon:
             return ("That's private. Ask me when we're alone." if self.disclosure.company()
                     else line.reception.summary())
         if len(people) > 1:
-            return f"Which one: {' or '.join(p['name'] or 'the one with no name' for _, p in people[:4])}?"
+            return f"Which one: {' or '.join(shown(p) or 'the one with no name' for _, p in people[:4])}?"
+        if do == "name":
+            was = shown(people[0][1])
+            return f"{was} is {line.reception.rename(people[0][0], words)} now."
         if people[0][0].startswith("ig:"):
             line = self._insta
         if line is None:
@@ -4257,6 +4264,24 @@ class Daemon:
     async def _tasks(self, params: dict) -> dict:
         limit = max(1, min(1000, int(params.get("limit") or 200)))
         return {"tasks": self.store.task_log(limit)}
+
+    async def _vault_loop(self) -> None:
+        """Once a day, a locked copy of her memory goes online, once the owner has set its password."""
+        from . import vault
+
+        key_file, wait = self.config.config_path.parent / "vault.key", 300
+        while True:
+            await asyncio.sleep(wait)
+            wait = 1800
+            if (self._phone is None or self.mode_manager.status(refresh=False).is_offline
+                    or not vault.due(key_file, self.store.get_state("vault_at"), time.time())):
+                continue
+            try:
+                sheet = await asyncio.to_thread(vault.back_up, self.config.data_dir, self.config.config_path, key_file, self._phone.backend)
+                self.store.set_state("vault_at", str(sheet["made"]))
+                log_event("vault.made", detail=f"parts={sheet['parts']}; bytes={sheet['size']}")
+            except Exception as exc:
+                log_event("vault.failed", level="warn", detail=type(exc).__name__)
 
     async def _knock_due_loop(self) -> None:
         """Wake the user's own commitments when they come due (§19.2).
@@ -8710,6 +8735,7 @@ class Daemon:
         reminder_task = asyncio.create_task(self._reminder_loop())
         if self.config.section("whatsapp_line").get("enabled") is True:
             self._track_task(asyncio.create_task(self._phone_line_loop()))
+            self._track_task(asyncio.create_task(self._vault_loop()))
         if self.config.section("instagram_line").get("enabled") is True:
             self._track_task(asyncio.create_task(self._insta_line_loop()))
         if self._hotword_wanted or self.config.section("hotword").get("autostart") is True:     # off for now can be on later

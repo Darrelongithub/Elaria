@@ -79,6 +79,11 @@ def name_of(claimed) -> str:
     return name if re.search(r"[^\W\d_]", name) else ""
 
 
+def shown(person: dict) -> str:
+    """What the owner calls them, or else the name they came with. For the owner's eyes: never put to a model or a guest."""
+    return person.get("label") or person.get("name") or ""
+
+
 #: Someone else "he" or "she" may be, once a chat is about the guest's own life.
 _SOMEONE = re.compile(r"\b(?:my|this|that|a|an|some|the|her|our)\s+(?:\w+\s+)?(?:bro(?:ther)?|sis(?:ter)?|mum|mom|dad|father|mother|parents?|cousin|uncle|aunt(?:ie)?|"
                       r"friends?|bestie|boyfriend|girlfriend|bf|gf|ex|crush|husband|wife|guy|girl|dude|man|woman|boss|teacher|lecturer|prof(?:essor)?|"
@@ -524,20 +529,41 @@ class Reception:
         self.read_at = self.now()
         if not rows:
             return "Nobody is waiting for you."
-        told = [f"{p['name'] or 'Someone'}{' on Instagram' if p.get('place') == FRIENDLY else ''}: {'; '.join(map(_as_told, p['asks'][-3:]))}." for _, p in rows[:4]]
+        told = [f"{shown(p) or 'Someone'}{' on Instagram' if p.get('place') == FRIENDLY else ''}: {'; '.join(map(_as_told, p['asks'][-3:]))}." for _, p in rows[:4]]
         more = f" And {len(rows) - 4} more." if len(rows) > 4 else ""
-        who = rows[0][1]["name"].split()[0] if len(rows) > 1 and rows[0][1]["name"] else "them"
+        who = shown(rows[0][1]).split()[0] if len(rows) > 1 and shown(rows[0][1]) else "them"
         return " ".join(told) + more + f" To answer, say \"tell {who}\" and your answer."
 
     def meant(self, said: str) -> list[tuple[str, dict]]:
-        """The people waiting that "them" or a name could mean."""
+        """The people "them" or a name could mean: whoever waits, or else anyone who wrote within the day
+        (WhatsApp and Instagram let her write no later than that)."""
         rows, name = self.waiting(), said.casefold().strip()
         if name in ("them", "him", "her", "that person", "whoever that was"):
             # Only just after hearing who wrote: "tell him..." is usually about someone else.
             return rows if self.now() - self.read_at < 600 else []
         if name in ("me", "us"):
             return []
-        return [r for r in rows if name and name in (r[1]["name"].casefold(), r[1]["name"].casefold().split(" ")[0])]
+        with self._lock:
+            lately = [(k, p) for k, p in self.people.items() if any(t["who"] == "Them" and self.now() - t.get("at", 0) < 86400 for t in p["turns"][-60:])]
+        return self.named(name, rows) or self.named(name, lately)
+
+    def named(self, name: str, rows=None) -> list[tuple[str, dict]]:
+        """People by the owner's name for them first, then by their own."""
+        name = name.casefold().strip()
+        if rows is None:
+            with self._lock:
+                rows = sorted(self.people.items(), key=lambda one: -one[1]["at"])
+        for of in (lambda p: shown(p).casefold(), lambda p: p["name"].casefold()):
+            if found := [r for r in rows if name and name == of(r[1])] or [r for r in rows if name and name == of(r[1]).split(" ")[0]]:
+                return found
+        return []
+
+    def rename(self, who: str, name: str) -> str:
+        """The owner's own name for someone; nothing takes it back to theirs."""
+        with self._lock:
+            self.people[who]["label"] = name_of(name)
+            self._save()
+            return shown(self.people[who])
 
     def settle(self, who: str) -> None:
         """The owner has seen to it another way: nothing is sent."""
@@ -564,10 +590,18 @@ _TELL = re.compile(r"\W*(?:please\s+|(?:tiema|elaria)[,.]?\s+)*(?:tell|reply\s+t
 _SAY = re.compile(r"\W*(?:say|reply|answer)\s+(.{2,300}?)\s+to\s+(them|him|her)\W*", _I)
 
 
+_NAME = re.compile(r"\W*(?:please\s+|(?:tiema|elaria)[,.]?\s+)*(?:rename\s+(?P<a>.{1,40}?)\s+(?:to|as)|save\s+(?P<b>.{1,40}?)(?:'s\s+(?:name|contact|number))?\s+as|change\s+(?P<c>.{1,40}?)(?:['’]s)?\s+(?:contact\s+)?name\s+to)\s+"
+                   r"(?P<new>[^\W\d_][\w' -]{0,30}?)\W*", _I)
+
+
 def for_owner(text: str, desk: Reception) -> tuple[str, list, str] | None:
     """("list", [], "") or ("tell", people it could mean, the words); None when it is neither."""
     if _LIST.fullmatch(text):
         return "list", [], ""
+    if m := _NAME.fullmatch(text):
+        who = re.sub(r"^(?:the\s+)?(?:contact|person)\s+|\s+(?:on|from|in)\s+(?:whatsapp|instagram|ig)$", "", m["a"] or m["b"] or m["c"], flags=_I)
+        people = desk.named(who)
+        return ("name", people, m["new"]) if people else None      # otherwise it's a file, or a stranger
     if m := _SAY.fullmatch(text):
         who, words = m[2], m[1]
     elif m := _TELL.fullmatch(text):
@@ -576,8 +610,9 @@ def for_owner(text: str, desk: Reception) -> tuple[str, list, str] | None:
         return None
     people = desk.meant(who)
     for _, person in people:            # "tell Brian Otieno yes": the surname isn't part of the answer
-        rest = person["name"].split(" ")[1:]
+        rest = shown(person).split(" ")[1:]
         if len(rest) and words.casefold().startswith(" ".join(rest).casefold() + " "):
             words = words[len(" ".join(rest)) + 1:]
             break
+    words = re.sub(r"^to\s+(?=(?!me\b|you\b|him\b|her\b|the\b|my\b)[a-z])", "", words)      # "tell her to call me"
     return ("tell", people, words) if people else None

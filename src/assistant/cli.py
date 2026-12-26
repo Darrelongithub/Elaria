@@ -2794,6 +2794,9 @@ def build_parser() -> argparse.ArgumentParser:
     mail.add_argument("do", choices=["connect", "accounts"])
     insta = sub.add_parser("instagram", help="connect Tiema's own Instagram account")
     insta.add_argument("do", choices=["connect", "status"])
+    vault_p = sub.add_parser("vault", help="Tiema's locked backup online: set the password, back up now, see the copies, or get one back")
+    vault_p.add_argument("do", choices=["setup", "now", "status", "restore"])
+    vault_p.add_argument("--folder", help="restore: from backup files you downloaded from Cloudflare yourself")
     sub.add_parser("browser", help="open Tiema's own browser yourself, to sign it in to something such as YouTube")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
@@ -3313,6 +3316,14 @@ def main(argv: list[str] | None = None) -> int:
 
             return by_hand(args.do, config.config_path.parent / "instagram.env",
                            config.section("instagram_line").get("enabled") is True)
+        if args.command == "vault":
+            from alive.link import LinkBackend, keys
+
+            from .vault import by_hand
+
+            home = config.config_path.parent
+            return by_hand(args.do, data_dir=config.data_dir, config_path=config.config_path, key_file=home / "vault.key", folder=args.folder,
+                           door=lambda: LinkBackend(str(config.section("whatsapp_line").get("url") or ""), keys(home / "whatsapp.env").get("ALIVE_MAC_KEY", "")))
         if args.command == "chrome":
             from .chrome_link import connect_by_hand
 

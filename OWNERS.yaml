@@ -540,6 +540,7 @@
     "src/assistant/browser.py",
     "src/assistant/phone_line.py",
     "src/assistant/insta_line.py",
+    "src/assistant/vault.py",
     "src/assistant/board.py",
     "src/assistant/voice_shade.py",
     "src/assistant/reception.py",

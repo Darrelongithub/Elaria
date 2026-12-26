@@ -171,14 +171,14 @@ def config_from_env(env) -> AliveConfig:
         max_templates_per_day=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_DAY", 3),
         max_templates_per_month=_env_int(env, "ALIVE_MAX_TEMPLATES_PER_MONTH", 30),
         max_service_replies_per_day=_env_int(
-            env, "ALIVE_MAX_SERVICE_REPLIES_PER_DAY", 100),
+            env, "ALIVE_MAX_SERVICE_REPLIES_PER_DAY", 150),
         max_service_replies_per_month=_env_int(
             env, "ALIVE_MAX_SERVICE_REPLIES_PER_MONTH", 900),
         content_retention_hours=_env_int(env, "ALIVE_CONTENT_RETENTION_HOURS", 72),
         metadata_retention_days=_env_int(env, "ALIVE_METADATA_RETENTION_DAYS", 30),
         owner_messages_per_day=_env_int(env, "ALIVE_OWNER_MESSAGES_PER_DAY", 200),
         stranger_turns_per_day_per_sender=_env_int(
-            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 40),
+            env, "ALIVE_STRANGER_TURNS_PER_DAY_PER_SENDER", 100),
         stranger_messages_per_month=_env_int(
             env, "ALIVE_STRANGER_MESSAGES_PER_MONTH", 800),
         late_grace_seconds=_env_int(env, "ALIVE_LATE_GRACE_SECONDS", 30 * 60),

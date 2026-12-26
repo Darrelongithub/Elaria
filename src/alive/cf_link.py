@@ -26,8 +26,9 @@ AWAKE_S = 60
 SEEN = "laptop_seen"
 #: How long to hold the laptop's question open for a message, and between looks.
 HOLD_S, LOOK_S = 6.0, 0.3
-_READS = frozenset({"inbox", "reminder_log", "heartbeat", "receipts", "commitments"})
-_WRITES = frozenset({"receipts", "commitments"})
+#: "vault" holds the locked backup: written and read, never deleted from here.
+_READS = frozenset({"inbox", "reminder_log", "heartbeat", "receipts", "commitments", "vault"})
+_WRITES = frozenset({"receipts", "commitments", "vault"})
 _DROPS = frozenset({"inbox", "reminder_log", "receipts", "commitments"})
 
 
@@ -74,7 +75,7 @@ async def handle(method: str, headers: dict, body: bytes, *, deps, now: datetime
             made = {"data": base64.b64encode(await deps.backend.get(prefix, name)).decode()}
         elif do == "put" and prefix in _WRITES:
             data = base64.b64decode(str(ask.get("data") or ""), validate=True)
-            await (deps.backend.put_mutable if name == "LATEST" else deps.backend.put)(prefix, name, data)
+            await (deps.backend.put_mutable if name == "LATEST" or prefix == "vault" else deps.backend.put)(prefix, name, data)
             made = {}
         elif do == "delete" and prefix in _DROPS:
             made = {"deleted": bool(await deps.backend.delete(prefix, name))}

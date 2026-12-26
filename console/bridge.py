@@ -501,7 +501,7 @@ def attribution(result, reply, text, observation):
 
 
 VIEWS = ('chat', 'messages', 'activity', 'plans', 'work', 'knows', 'settings')
-ACTS = ('tell', 'settle', 'drop_reminder', 'tick', 'add', 'forget', 'stop_job', 'open_job', 'set', 'hear')
+ACTS = ('tell', 'settle', 'name', 'drop_reminder', 'tick', 'add', 'forget', 'stop_job', 'open_job', 'set', 'hear')
 BOARD_SECONDS = 2
 
 

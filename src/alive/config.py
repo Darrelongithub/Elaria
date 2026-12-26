@@ -54,7 +54,7 @@ MAX_TEMPLATES_PER_MONTH_CEILING = 100
 #: free tier; the default stays below it (our month is UTC, Meta's is the
 #: account timezone).
 FREE_SERVICE_MESSAGES_PER_MONTH = 1000
-DEFAULT_MAX_SERVICE_REPLIES_PER_DAY = 100
+DEFAULT_MAX_SERVICE_REPLIES_PER_DAY = 150
 DEFAULT_MAX_SERVICE_REPLIES_PER_MONTH = 900
 
 #: Estimated cost per paid utility template in Kenya ($0.0040 ≈ KES 0.52 = 52 KES-cents).
@@ -129,7 +129,7 @@ class AliveConfig:
     # limits — all enforced in code, all overridable ONLY in this file
     max_templates_per_day: int = DEFAULT_MAX_TEMPLATES_PER_DAY  # paid utility templates (default 3, ceiling 10)
     owner_messages_per_day: int = 200  # owner instruction envelopes (B10)
-    stranger_turns_per_day_per_sender: int = 40
+    stranger_turns_per_day_per_sender: int = 100
     #: False: nobody who texts is the owner, not even the owner's number.
     owner_texts: bool = True
     stranger_messages_per_month: int = 800  # safety limit
@@ -267,7 +267,7 @@ def load_config(path: str | Path) -> AliveConfig:
         content_retention_hours=cap("content_retention_hours", 72),
         metadata_retention_days=cap("metadata_retention_days", 30),
         owner_messages_per_day=cap("owner_messages_per_day", 200),
-        stranger_turns_per_day_per_sender=cap("stranger_turns_per_day_per_sender", 40),
+        stranger_turns_per_day_per_sender=cap("stranger_turns_per_day_per_sender", 100),
         stranger_messages_per_month=cap("stranger_messages_per_month", 800),
         late_grace_seconds=cap("late_grace_seconds", 30 * 60),
         stale_mirror_days=cap("stale_mirror_days", 30),

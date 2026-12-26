@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from .journal_log import log_event
-from .reception import URGENT, Silent
+from .reception import URGENT, Silent, shown
 
 HOST, VERSION = "graph.instagram.com", "v27.0"
 KEY = "INSTAGRAM_TOKEN"
@@ -311,7 +311,7 @@ class InstaLine:
     def tell(self, who: str, words: str) -> str:
         """The owner's own answer to someone waiting, as they said it."""
         person = self.reception.people[who]
-        name, to = person["name"] or "them", (person.get("to") or ("", ""))[0]
+        name, to = shown(person) or "them", (person.get("to") or ("", ""))[0]
         try:
             if not to or not self.ready():
                 raise ValueError("no way to write to them")
