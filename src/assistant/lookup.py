@@ -51,9 +51,15 @@ _CHANGE = re.compile(_POLITE + rf"(?:how\s+much\s+(?:is|are)\s+|what(?:'s|s|\s+i
                      rf"(?:in|to|into|worth\s+in)\s+(?:the\s+)?(?P<b>{_CASH})(?:\s+(?:now|today|right\s+now))?[\s.?!]*$", _I)
 
 
+_SIGNS = {"$": "dollars", "us$": "dollars", "€": "euros", "£": "pounds", "¥": "yen", "ksh": "shillings", "kes": "shillings", "sh": "shillings"}
+_SIGN = re.compile(r"(US\$|[$€£¥]|\b(?:KSh|KES|Sh)\b\.?)\s*(\d[\d,]*(?:\.\d+)?)", _I)
+
+
 def change_wanted(text: str) -> tuple[float, str, str, str] | None:
     """(how much, from, to, the name of what it becomes) for "100 dollars in shillings"."""
-    m = _CHANGE.match(" ".join(in_figures(str(text or "")).split()))
+    # The transcriber writes "$200" and "KSh 500" for what was said in words.
+    said = _SIGN.sub(lambda m: f"{m[2]} {_SIGNS[re.sub(r'[^a-z$€£¥]', '', m[1].lower())]}", str(text or ""))
+    m = _CHANGE.match(" ".join(in_figures(said).split()))
     if m is None:
         return None
     a, b = (_MONEY.get(w) or _MONEY[w.removesuffix("s")] for w in (m["a"].lower(), m["b"].lower()))

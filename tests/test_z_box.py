@@ -310,3 +310,25 @@ async def test_a_page_about_data_holds_the_real_figures(tmp_path, figures, saved
     told = await job.use("design_page", given)
     assert "food,1250" in sent[0]["messages"][0]["content"]
     assert (tmp_path / "a.html").exists() is saved and told.startswith("Error") is not saved
+
+
+_LONG = "<!DOCTYPE html><html><head><title>Guide</title></head><body>" + "<p>A line about leaves, light and water.</p>" * 40 + "</body></html>"
+
+
+@boxed
+@pytest.mark.parametrize(("asked", "sheets"), [("make a one page guide to leaves", 1), ("make a guide to leaves", 2)])
+async def test_a_page_is_checked_at_once_and_fits_when_one_page_was_asked(tmp_path, asked, sheets):
+    j = Work(tmp_path, asked, nothing, nothing, found, designer=brain(says(_LONG)), boxed=True)
+    told = await j.use("design_page", {"name": "g.html", "brief": "leaves"})
+    assert f"it takes {sheets} page" in told and "finished" in told and j.page_ready
+    assert ("zoom" in (tmp_path / "g.html").read_text()) is (sheets == 1)
+    assert "works in here" in await j.use("run", {"command": "google-chrome --headless --print-to-pdf=x.pdf g.html"})
+    told = await j.use("run", {"command": "node /opt/check/page.mjs g.html --pdf g.pdf"})
+    assert "End the job now" in told and (tmp_path / "g.pdf").read_bytes().startswith(b"%PDF")
+
+
+@boxed
+async def test_a_faulty_page_is_not_called_finished(tmp_path):
+    j = Work(tmp_path, "make a page", nothing, nothing, found, boxed=True, designer=brain(says("<!DOCTYPE html><html><head></head><body>x<script>nope()</script></body></html>")))
+    told = await j.use("design_page", {"name": "g.html", "brief": "x"})
+    assert "fault" in told and "nope" in told and not j.page_ready

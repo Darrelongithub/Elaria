@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -527,7 +528,12 @@ class Work:
         if not self.boxed:
             return "Error: code can't be run on this laptop."
         lend = {f"{borrowed.YOURS}/{c.name}/{part}": Path(c.origin) / part for c in self.copies.values() for part in c.lent}
+        if _OTHER_BROWSER.search(command) and "/opt/check/page.mjs" not in command:
+            return ("Error: no browser or office program works in here, it would only hang. `node /opt/check/page.mjs file.html` opens a page, "
+                    "says how many A4 pages it prints on, and with --pdf out.pdf saves it as a PDF.")
         told = await sandbox.run(self.folder, command, hide=(NOTES,), lend=lend)
+        if self.page_ready and "/opt/check/page.mjs" in command and not told.startswith("Error"):
+            told += "\nThat is check enough. End the job now."
         if not told.startswith("Error"):
             self.untested = False
         if moved := self.rescue():
@@ -681,7 +687,33 @@ class Work:
             return "Error: the page doesn't hold the real figures, so it was thrown away. Make the chart with run and matplotlib instead."
         saved = await self.use("write_file", {"name": name, "content": text[start:end + 7]})
         return saved if saved.startswith("Error") or "Warning" in saved else (
-            saved + " The page is finished. Open it if they should see it, then end the job; don't read it back.")
+            saved + await self._checked(name) + " Open it if they should see it, then end the job; don't read it back.")
+
+    #: A designed page that opened without a fault: nothing more to prove about it.
+    page_ready = False
+
+    async def _checked(self, name: str) -> str:
+        """Open the page at once, so no turns are spent finding out how."""
+        if not self.boxed:
+            return " The page is finished."
+        look = f"node /opt/check/page.mjs {shlex.quote(name)}"
+        told = await sandbox.run(self.folder, look, longest=30)
+        if _ONE_PAGE.search(self.asked) and (sheets := _SHEETS.search(told)) and int(sheets[1]) > 1:
+            whole = self._file(name)
+            page = whole.read_text()
+            for size in (0.85, 0.75, 0.65):      # smaller than that can't be read
+                whole.write_text(re.sub(r"</head>", f"<style>@media print{{@page{{margin:9mm}}html{{zoom:{size}}}}}</style></head>", page, count=1, flags=re.I))
+                again = await sandbox.run(self.folder, look, longest=30)
+                if (now := _SHEETS.search(again)) and now[1] == "1":
+                    told = again
+                    break
+            else:
+                whole.write_text(page)
+                return f" It opens, but prints on {sheets[1]} pages and they asked for one: shorten the text with edit_file, then check it with `{look}`."
+        if told.startswith("Error"):
+            return f" But opening it showed a fault, so fix that:\n{told[-900:]}\n"
+        self.page_ready = True
+        return f" It was opened and checked: no script errors.{' ' + m[0] if (m := _SHEETS.search(told)) else ''} The page is finished."
 
     def _named(self, url: str) -> bool:
         """The bare front page of a well-known site they named: "open YouTube and …"."""
@@ -789,6 +821,11 @@ class Work:
 
 _SEAL = ('<meta http-equiv="Content-Security-Policy" content="default-src file: data: blob: \'unsafe-inline\'; '
          'connect-src \'none\'; form-action \'none\'">')
+
+
+_ONE_PAGE = re.compile(r"\b(?:one|single|1)[\s-]?page\b|\bone[\s-]?pager\b|\bfits?\s+on\s+(?:one|a\s+single|1)\b", re.I)
+_SHEETS = re.compile(r"Printed, it takes (\d+) pages? of A4\.")
+_OTHER_BROWSER = re.compile(r"\b(?:google-chrome|chromium(?:-browser)?|/opt/google/chrome/chrome|libreoffice|soffice|firefox|wkhtmltopdf|puppeteer|playwright|xdg-open)\b")
 
 
 def own_work(inside: Path) -> bool:
@@ -924,7 +961,7 @@ async def work(brain: Brain, prompt: str, ask: str, job: Work, *,
     for turn in range(most):
         if job.planning is not None and job.planning.done():
             plan, job.planning = "" if job.planning.cancelled() or job.planning.exception() else job.planning.result(), None
-            if plan:
+            if plan and not job.page_ready:     # late advice sent her back over finished work
                 messages.append({"role": "user", "content": "Advice from a more experienced colleague. Follow it where it fits, "
                                  f"and get on with the job:\n{plan}"})
         if failing >= 3 and helped < 2 and job.coach is not None:

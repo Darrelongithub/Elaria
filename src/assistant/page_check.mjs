@@ -1,5 +1,5 @@
 // Opens a page the way a person's browser would, and says what went wrong.
-//   check_page FILE_OR_LOCAL_ADDRESS [--phone] [--shot out.png] ['some javascript' ...]
+//   check_page FILE_OR_LOCAL_ADDRESS [--phone] [--shot out.png] [--pdf out.pdf] ['some javascript' ...]
 // Each piece of JavaScript runs in the page in turn, and its value is printed.
 // Runs only inside the locked box (sandbox.py), so nothing here can reach the internet.
 import {spawn} from 'node:child_process';
@@ -7,10 +7,11 @@ import {existsSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 
 const args = process.argv.slice(2), steps = [];
-let target = '', phone = false, shot = '';
+let target = '', phone = false, shot = '', pdf = '';
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--phone') phone = true;
   else if (args[i] === '--shot') shot = args[++i];
+  else if (args[i] === '--pdf') pdf = args[++i];
   else if (!target) target = args[i];
   else steps.push(args[i]);
 }
@@ -70,6 +71,15 @@ console.log(await run(`(() => {
 })()`));
 for (const step of steps) { console.log(`> ${step.slice(0, 200)}\n${await run(step)}`); await wait(300); }
 if (shot) writeFileSync(shot, Buffer.from((await ask('Page.captureScreenshot', {format: 'png'})).data, 'base64'));
+if (!phone) {
+  // What a printer would get, so nobody has to install a converter to find out.
+  const printed = await ask('Page.printToPDF', {printBackground: true, preferCSSPageSize: true, paperWidth: 8.27, paperHeight: 11.69});
+  if (printed.data) {
+    const sheet = Buffer.from(printed.data, 'base64'), pages = (sheet.toString('latin1').match(/\/Type\s*\/Page\b/g) ?? []).length;
+    if (pages) console.log(`Printed, it takes ${pages} page${pages > 1 ? 's' : ''} of A4.`);
+    if (pdf) { writeFileSync(pdf, sheet); console.log(`Saved ${pdf}.`); }
+  } else if (pdf) console.log('It could not be saved as a PDF.');
+}
 console.log(wrong.length ? 'ERRORS IN THE PAGE:\n- ' + wrong.join('\n- ') : 'No script errors.');
 if (missing.size) console.log('DID NOT LOAD (there is no internet here):\n- ' + [...missing].slice(0, 12).join('\n- '));
 stop(wrong.length ? 1 : 0);

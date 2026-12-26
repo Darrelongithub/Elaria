@@ -55,6 +55,11 @@ COMMAND_WORDS = (
     "Elaria", "circle", "circle the word", "highlight", "on my screen", "volume", "brightness",
     "mute", "screenshot", "remind me", "set a timer", "set an alarm", "WhatsApp", "YouTube",
     "Spotify", "Chrome", "scroll down", "try again",
+    # With these, short commands came through 5 of 7 times against 3, "half past
+    # seven" stopped being 6:30, and ordinary talk was untouched (2026-12-26).
+    "close it", "close that", "lock the laptop", "lock my laptop", "shopping list", "to-do list", "take a screenshot",
+    "make a note", "a bit louder", "a bit quieter", "half past", "quarter past", "quarter to", "who scored", "who won",
+    "Bitcoin", "shillings", "who texted me", "what's on my screen", "write me", "set it back to",
 )
 
 

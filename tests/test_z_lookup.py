@@ -136,3 +136,10 @@ async def test_a_follow_up_is_searched_by_the_answer_before_it():
         return "UNSURE"
     await lookup.answer("how old is he (who leads atlantis: Ana Reyes.)", "Saturday 26 December 2026", web=web, think=think)
     assert seen == ["how old is he Ana Reyes."]
+
+
+@pytest.mark.parametrize(("said", "want"), [
+    ("How much is $200 in shillings?", (200, "USD", "KES", "shillings")), ("€50 to KES", (50, "EUR", "KES", "kes")), ("KSh 5,000 in dollars", (5000, "KES", "USD", "dollars")),
+    ("What's £20 in euros?", (20, "GBP", "EUR", "euros"))])
+def test_money_as_the_transcriber_writes_it(said, want):
+    assert lookup.change_wanted(said) == want

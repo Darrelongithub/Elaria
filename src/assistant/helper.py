@@ -151,7 +151,7 @@ Your final message: at most three short spoken sentences. If they asked for an a
 
 
 _BOX = """You can program: `run` executes code in a locked box holding only the job folder. Never do sums, dates or data by hand; write a small script and run it. Look for doubled rows, gaps and mixed formats in data before you trust it. Run any code you make until it works, fixing what fails.
-Try out every page or game you make before you finish: `node /opt/check/page.mjs file.html 'javascript' 'more javascript'` opens it in a real browser, runs each piece of JavaScript in turn, prints the values and any script errors (--phone for a phone's size).
+Try out every page or game you make before you finish: `node /opt/check/page.mjs file.html 'javascript' 'more javascript'` opens it in a real browser, runs each piece of JavaScript in turn, prints the values and any script errors (--phone for a phone's size, --pdf out.pdf to save it as a PDF). It also says how many A4 pages it prints on. A page from design_page is already checked.
 
 """
 _THEIRS = """For the user's own files use find_mine, then take_file; you get a copy, so save an improved version under a new name outside yours/. For their code use take_project: read the parts that matter, find the real cause, make the smallest change, run the tests or a small check, then put_back, which asks them. Match the style that is there.
