@@ -46,7 +46,7 @@ _MONEY = {"dollar": "USD", "us dollar": "USD", "usd": "USD", "buck": "USD", "eur
           "tanzanian shilling": "TZS", "tzs": "TZS", "rand": "ZAR", "zar": "ZAR", "naira": "NGN", "ngn": "NGN", "yen": "JPY", "jpy": "JPY",
           "rupee": "INR", "inr": "INR", "yuan": "CNY", "cny": "CNY", "dirham": "AED", "aed": "AED", "canadian dollar": "CAD", "cad": "CAD"}
 _CASH = "|".join(sorted((rf"{re.escape(n)}s?" for n in _MONEY), key=len, reverse=True))
-_CHANGE = re.compile(_POLITE + rf"(?:how\s+much\s+(?:is|are)\s+|what(?:'s|s|\s+is|\s+are)\s+|convert\s+)?(?:(?P<n>\d[\d,]*(?:\.\d+)?)|an?|one|the)\s+(?P<a>{_CASH})\s+"
+_CHANGE = re.compile(_POLITE + rf"(?:how\s+much\s+(?:is|are)\s+|what(?:'s|s|\s+is|\s+are)\s+|convert\s+|look\s+up\s+)?(?:the\s+)?(?:(?:current|latest|today'?s)\s+)?(?:(?:exchange|conversion)\s+rate\s+(?:for|of|from)\s+)?(?:(?:(?P<n>\d[\d,]*(?:\.\d+)?)|an?|one|the)\s+)?(?P<a>{_CASH})\s+"
                      rf"(?:in|to|into|worth\s+in)\s+(?:the\s+)?(?P<b>{_CASH})(?:\s+(?:now|today|right\s+now))?[\s.?!]*$", _I)
 
 
@@ -75,7 +75,7 @@ _COINS = {"bitcoin": "BTC", "btc": "BTC", "ethereum": "ETH", "eth": "ETH", "ethe
 _COIN = re.compile(_POLITE + r"(?:look\s+up\s+|check\s+|tell\s+me\s+|what(?:'s|s|\s+is)\s+|how\s+much\s+is\s+)?(?:the\s+)?(?:(?:current|live|latest)\s+)?(?:price\s+of\s+)?(?:a\s+|one\s+|1\s+)?"
                    rf"(?P<c>{'|'.join(_COINS)})(?:'s)?(?:\s+(?:price|worth|at|trading|going\s+for|now|right\s+now|today))*[\s.?!]*$", _I)
 _NEWS = re.compile(_POLITE + r"(?:(?:what(?:'s|s|\s+is|\s+are)|tell\s+me|give\s+me|show\s+me|read(?:\s+me)?|any|look\s+up|check)\s+)?(?:in\s+)?(?:the\s+)?(?:(?:latest|today'?s|breaking|top|new)\s+)?"
-                   r"(?:news|headlines)(?:\s+(?:today|now|right\s+now))?(?:\s+(?:in|on|about|from|for)\s+(?P<of>(?!my\b|today)[\w' -]{2,40}?))?(?:\s+(?:today|now|right\s+now))?[\s.?!]*$", _I)
+                   r"(?:news|headlines)(?:\s+for\s+(?:me|us))?(?:\s+(?:today|now|right\s+now))?(?:\s+(?:in|on|about|from|for)\s+(?P<of>(?!my\b|me\b|us\b|today)[\w' -]{2,40}?))?(?:\s+(?:today|now|right\s+now))?[\s.?!]*$", _I)
 
 
 def coin_wanted(text: str) -> str | None:

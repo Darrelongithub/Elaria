@@ -56,7 +56,8 @@ async def test_the_answer():
 
 @pytest.mark.parametrize(("said", "want"), [
     ("100 dollars in shillings", (100, "USD", "KES", "shillings")), ("how much is a dollar in kenyan shillings", (1, "USD", "KES", "kenyan shillings")),
-    ("convert 2,500 bob to euros", (2500, "KES", "EUR", "euros")), ("fifty euros in shillings?", (50, "EUR", "KES", "shillings")), ("5 dollars in dollars", None),
+    ("convert 2,500 bob to euros", (2500, "KES", "EUR", "euros")), ("fifty euros in shillings?", (50, "EUR", "KES", "shillings")), ("what's the exchange rate for 50 dollars in shillings", (50, "USD", "KES", "shillings")),
+    ("what's the exchange rate from dollars to shillings", (1, "USD", "KES", "shillings")), ("5 dollars in dollars", None),
     ("5 pounds in kg", None), ("a dollar in my pocket", None)])
 def test_money(said, want):
     assert lookup.change_wanted(said) == want
@@ -92,7 +93,7 @@ def test_a_coins_price_is_read_not_searched():
     assert lookup.coin("bitcoin", get=lambda u: {"data": {"amount": "87412.55"}}) == ("Bitcoin is at 87,413 dollars.", True)
 
 
-@pytest.mark.parametrize(("said", "want"), [("what's the latest news", ""), ("any news about openai", "openai"), ("what's the news in kenya today", "kenya"), ("headlines", ""),
+@pytest.mark.parametrize(("said", "want"), [("what's the latest news", ""), ("any news about openai", "openai"), ("what's the news in kenya today", "kenya"), ("headlines", ""), ("can you look up the news for me", ""), ("news for me today", ""),
                                             ("give me the news", ""), ("i have news", None), ("good news", None), ("what's new", None), ("news flash i passed", None)])
 def test_asking_for_news(said, want):
     assert lookup.news_wanted(said) == want
