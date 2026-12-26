@@ -588,6 +588,15 @@ owner_texts = true
 # the screen are not sent to WhatsApp.
 console = false
 
+[instagram_line]
+# Her own Instagram: anyone who messages it talks to her, and what only you can
+# answer is kept for you. Read and answered from this laptop, while it is on,
+# through Meta's official API. Needs a professional account and its key:
+# `assist instagram connect`. What people may know about you goes in
+# ~/.local/share/assistant/whatsapp-line/public.md; without it she says nothing.
+enabled = false
+every_s = 4
+
 [desk]
 # Plain-code actions on this laptop: find and open files, projects and apps,
 # volume, brightness, media, screenshots, reminders and playbooks. No model is

@@ -819,6 +819,11 @@ DEFAULTS: dict = {
         "owner_texts": True,
         "console": False,
     },
+    # Her own Instagram account (insta_line.py). Key: `assist instagram connect`.
+    "instagram_line": {
+        "enabled": False,
+        "every_s": 4,
+    },
     # Plain-code actions on this laptop (desk.py): find and open files, apps,
     # sound, brightness, media, reminders, playbooks. Off by default.
     "desk": {

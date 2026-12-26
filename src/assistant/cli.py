@@ -2792,6 +2792,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("chrome", help="connect Tiema to your normal Chrome (once)")
     mail = sub.add_parser("mail", help="let Tiema read your unread Gmail")
     mail.add_argument("do", choices=["connect", "accounts"])
+    insta = sub.add_parser("instagram", help="connect Tiema's own Instagram account")
+    insta.add_argument("do", choices=["connect", "status"])
     sub.add_parser("browser", help="open Tiema's own browser yourself, to sign it in to something such as YouTube")
     doctor_p = sub.add_parser("doctor", help="honest environment check (§11)")
     doctor_p.add_argument("--json", action="store_true")
@@ -3306,6 +3308,11 @@ def main(argv: list[str] | None = None) -> int:
                 return connect_mail(config.socket_path.parent / "mail.sock")
             print(json.dumps(call(config.socket_path, "mail", {}, timeout=90), indent=2))
             return 0
+        if args.command == "instagram":
+            from .insta_line import by_hand
+
+            return by_hand(args.do, config.config_path.parent / "instagram.env",
+                           config.section("instagram_line").get("enabled") is True)
         if args.command == "chrome":
             from .chrome_link import connect_by_hand
 

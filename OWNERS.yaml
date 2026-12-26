@@ -536,6 +536,7 @@
     "src/assistant/borrowed.py",
     "src/assistant/browser.py",
     "src/assistant/phone_line.py",
+    "src/assistant/insta_line.py",
     "src/assistant/reception.py",
     "src/assistant/knows.py",
     "scripts/learn_from_chats.py",

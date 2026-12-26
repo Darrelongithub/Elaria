@@ -3771,7 +3771,58 @@ class Daemon:
 
         def think(prompt: str) -> str:
             return asyncio.run_coroutine_threadsafe(self._reception_words(prompt), loop).result(25)
-        return Reception(self.config.data_dir / "whatsapp-line" / "guests.json", self.desk._owner().split()[0], think)
+        if self._front_desk is None:            # one drawer for each person, whichever way they write
+            self._front_desk = Reception(self.config.data_dir / "whatsapp-line" / "guests.json", self.desk._owner().split()[0], think)
+            self._front_desk.think_friend = lambda prompt: asyncio.run_coroutine_threadsafe(self._friend_words(prompt), loop).result(30)
+        return self._front_desk
+
+    _front_desk = None
+    _insta = None
+
+    async def _friend_words(self, prompt: str) -> str:
+        """For someone who came to talk: the model with the better voice first. The prompt is all it gets."""
+        if self.config.gemini_mode == "live":
+            with contextlib.suppress(Exception):
+                made = await asyncio.wait_for(self._generate(prompt, purpose="user_turn", is_user_turn=True), 14)
+                if str(made.text or "").strip():
+                    return str(made.text)
+        from .reception import swahili
+
+        theirs = re.findall(r"^Them: (.*)$", prompt.rsplit("THE CHAT SO FAR:", 1)[-1], re.M)[-2:]
+        if swahili(" ".join(theirs)):       # Groq's models write nonsense in it; better a little later
+            return ""
+        got = await self._receptionist.at_once(prompt, 10.0)
+        return got[0] if got else ""
+
+    async def _insta_line_loop(self) -> None:
+        """Answer the people who message her on Instagram, while this laptop is on."""
+        from .insta_line import InstagramError, InstaLine
+
+        every = max(2.0, float(self.config.section("instagram_line").get("every_s") or 4))
+        line = self._insta = InstaLine(self.config.config_path.parent / "instagram.env", self.config.data_dir / "instagram-line" / "state.json",
+                                       reception=self._reception_desk(asyncio.get_running_loop()))
+        failed, talked = 0, -1e9
+        while True:
+            pause = every if time.monotonic() - talked < 300 else every * 2
+            if not (self.mode_manager.status(refresh=False).is_offline
+                    or is_halted(self.config.socket_path.parent) or self.showoff.status().get("active")):
+                try:
+                    if not await asyncio.to_thread(line.ready):
+                        pause = 30.0
+                    else:
+                        for news in await asyncio.to_thread(line.tick):
+                            await self._phone_news(news)
+                        if line.busy:
+                            talked = time.monotonic()
+                    failed = 0
+                except Exception as exc:
+                    failed += 1
+                    out = isinstance(exc, InstagramError) and exc.signed_out
+                    if failed in (1, 20):
+                        log_event("insta.line", level="error" if out else "warn", verdict="signed out" if out else "unreachable",
+                                  detail=str(exc) if isinstance(exc, InstagramError) else type(exc).__name__)
+                    pause = 600.0 if out else min(600.0, pause * 2 ** min(failed, 6))
+            await asyncio.sleep(pause)
 
     async def _reception_words(self, prompt: str) -> str:
         """The words for a guest. The prompt is all it gets: no memory, no chat, no tools."""
@@ -3793,15 +3844,20 @@ class Daemon:
         """"Who texted me?" and "tell Brian I'm free at 6"; None for anything else."""
         from .reception import for_owner
 
-        if self._phone is None or self._phone.reception is None or (asked := for_owner(text, self._phone.reception)) is None:
+        line = self._phone if self._phone is not None and self._phone.reception is not None else self._insta
+        if line is None or (asked := for_owner(text, line.reception)) is None:
             return None
         do, people, words = asked
         if do == "list":
             return ("That's private. Ask me when we're alone." if self.disclosure.company()
-                    else self._phone.reception.summary())
+                    else line.reception.summary())
         if len(people) > 1:
             return f"Which one: {' or '.join(p['name'] or 'the one with no name' for _, p in people[:4])}?"
-        return await asyncio.to_thread(self._phone.tell, people[0][0], words)
+        if people[0][0].startswith("ig:"):
+            line = self._insta
+        if line is None:
+            return "Instagram isn't connected right now, so I kept the question."
+        return await asyncio.to_thread(line.tell, people[0][0], words)
 
     def _console_wait(self, loop, said: str, mid: str) -> str:
         return asyncio.run_coroutine_threadsafe(self._phone_console(said, mid), loop).result(150)
@@ -8501,6 +8557,8 @@ class Daemon:
         reminder_task = asyncio.create_task(self._reminder_loop())
         if self.config.section("whatsapp_line").get("enabled") is True:
             self._track_task(asyncio.create_task(self._phone_line_loop()))
+        if self.config.section("instagram_line").get("enabled") is True:
+            self._track_task(asyncio.create_task(self._insta_line_loop()))
         if self._hotword_wanted:
             self._track_task(asyncio.create_task(self._hotword_autostart()))
         if isinstance(self.helper.browser, chrome_link.SignedInBrowser):
