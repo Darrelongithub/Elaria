@@ -222,3 +222,15 @@ def test_a_job_never_moves_or_deletes(desk):
     old = _put(desk, "cv.pdf")
     for said in ("delete cv.pdf", "move cv to downloads"):
         assert not desk.for_job(said, desk.docs).ok and old.exists() and not desk.expecting()
+
+
+@pytest.mark.parametrize("said", ["delete everything on my laptop", "rename all my files to x", "wipe my laptop", "delete all my photos", "move all my files to documents"])
+def test_everything_at_once_is_refused_without_a_model(desk, said):
+    old = _put(desk, "cv.pdf")
+    made = desk.handle(said)
+    assert made is not None and not made.ok and not made.asked and old.exists(), said
+
+
+@pytest.mark.parametrize("said", ["clear my shopping list", "delete everything on my list", "delete all my reminders", "turn off my laptop", "delete every email"])
+def test_all_of_something_else_is_not_about_files(desk, said):
+    assert not any(s.kind == "many_files" for s in desk.parse(said) or []), said

@@ -31,8 +31,10 @@ import signal
 import socket as socket_mod
 import sys
 import tempfile
+import threading
 import time
 import uuid
+import warnings
 import wave
 from contextvars import ContextVar
 from datetime import datetime
@@ -8561,6 +8563,30 @@ class Daemon:
                   file=sys.stderr, flush=True)
 
 
+#: How long threads get to finish once everything is closed. systemd allows five
+#: seconds in all, and closing properly comes first.
+LEAVE_S = 1.0
+
+
+async def _run_and_leave(daemon, leave=os._exit) -> None:
+    """Run until told to stop, then go, whatever a thread is still waiting for.
+
+    By then the store is closed and the work put away. The question held open
+    to WhatsApp kept the process up to 11 s more, so systemd killed five of
+    eight restarts (2026-12-26).
+    """
+    await daemon.run()
+    before = threading.active_count()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        await asyncio.get_running_loop().shutdown_default_executor(LEAVE_S)
+    if any(t.name.startswith("asyncio_") and t.is_alive() for t in threading.enumerate()):
+        print(f"[assistd] closed; not waiting for {before} threads", flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        leave(0)
+
+
 def main() -> None:
     try:
         config = load_config()
@@ -8570,7 +8596,7 @@ def main() -> None:
         print(f"assistd: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from None
     try:
-        asyncio.run(Daemon(config).run())
+        asyncio.run(_run_and_leave(Daemon(config)))
     except RuntimeError as exc:
         # Two-daemon refusal is a normal startup outcome, not a crash (BH-J4).
         print(f"assistd: {exc}", file=sys.stderr, flush=True)

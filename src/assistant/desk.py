@@ -808,6 +808,14 @@ _TRASH_FILE = _p(r"(?:delete|trash|bin|erase|remove|throw\s+away)\s+(?!(?:all|ev
                  r"(?:(?:the|my)\s+)?(\S.*?)\s+file|(?:(?:the|my)\s+)?(\S.*?\.[a-z][a-z0-9]{1,4}))")
 
 
+#: All of it at once, said of files or the laptop itself. A list or the reminders have their own words.
+_MANY_FILES = _p(r"(?:delete|erase|wipe|trash|remove|rename|move)\s+(?:"
+                 r"(?:everything|it\s+all)(?:\s+(?:on|off|from|in)\s+(?:my|the|this)\s+(?:laptop|computer|pc|disk|drive|hard\s+drive|desktop|"
+                 r"(?:downloads?|documents?|pictures?|videos?|music)(?:\s+folder)?))|"
+                 r"(?:all|every|each)(?:\s+(?:of\s+)?(?:my|the))?\s+(?:\w+\s+)?(?:files?|folders?|documents?|downloads?|pictures?|photos?|videos?)|"
+                 r"(?:my|the|this)\s+(?:whole\s+|entire\s+)?(?:laptop|computer|pc|disk|drive|hard\s+drive))(?:\s+(?:to|as|into|in|on|from)\s+.+)?")
+
+
 def _nth(word: str) -> int:
     return {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(word.lower(), 2)
 
@@ -991,6 +999,8 @@ class Desk:
             return Step("rename", {"which": m[1].strip(" \"'“”"), "to": m[2]})
         if m := _MOVE_FILE.match(ask):
             return Step("move_file", {"which": m[1].strip(" \"'“”"), "to": m[2]})
+        if _MANY_FILES.match(ask):
+            return Step("many_files", {})
         if m := _TRASH_FILE.match(ask):
             return Step("trash_file", {"which": next(g for g in m.groups() if g).strip(" \"'“”")})
         if made := laptop.parse(ask):
@@ -1842,6 +1852,9 @@ class Desk:
         if back:
             return self._put_back()
         return self._with_file(which, lambda f: self._rename(f, to), f"rename {{}} to {to}")
+
+    def _do_many_files(self):
+        return Result("I only change files one at a time, so I left everything as it is.", False)
 
     def _do_move_file(self, which: str, to: str):
         folder, why = self._folder_called(to)
