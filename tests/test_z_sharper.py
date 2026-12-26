@@ -55,7 +55,7 @@ def test_only_sums_wait_for_the_slower_thinking(text, think):
 
 def test_she_is_told_to_think_and_not_to_invent():
     prompt = persona.CHAT_SYSTEM_PROMPT
-    for rule in ("THINK FIRST", "misheard", "drop it", "Never make up", "can't look anything up"):
+    for rule in ("THINK FIRST", "misheard", "drop it", "Never make up", "none are in front of you"):
         assert rule in prompt
 
 

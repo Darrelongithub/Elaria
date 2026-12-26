@@ -354,6 +354,8 @@ def limits_note(able=frozenset()) -> str:
         handled += ("It also looks up news, prices, exchange rates, scores and the weather on the web when asked, for example "
                     "\"what's the price of bitcoin\" or \"look up the next F1 race\". You have no results in front of you now, "
                     "so never state a live figure yourself; say how to ask. ")
+    if handled:
+        handled += "Bring none of this up unless this message asks for one of them. "
     return handled + (
         "WHAT YOU CANNOT DO: your reply is only text; writing it performs no "
         "action and no tool runs. You cannot: " + limits + ". You cannot watch, "
@@ -409,6 +411,9 @@ _BARE_DONE = re.compile(
     r"on\s+it|will\s+do|consider\s+it\s+done|right\s+away|taken\s+care\s+of|"
     r"imefanyika|nimeweka|nimetuma|tayari)\b"
     r"(?=\W*$|\s+(?:for|at|to|it|that|your|the|up|down|off|on|by|in)\b)", _I)
+#: Said alone it always claims work, whatever was asked, and a chat reply did none.
+_DONE_IT = re.compile(r"^\W*(?:(?:ok|okay|sure|yes|yep|alright)\W+)*(?:all\s+)?done\W*$", _I)
+_ASKS_IF_DONE = re.compile(r"\b(?:done|finished|how\s+(?:do|would|should)\s+(?:i|you)\s+say|one\s+word)\b", _I)
 _BARE_DOING = re.compile(
     rf"^\W*(?:(?:ok|okay|sure|yes|alright)\W+)*(?:i(?:'m|’m|\s+am)\s+)?(?:now\s+)?"
     rf"(?:{_DOING})\b(?!\s+(?:is|was|are|can|would|might|a\s+\w+\s+is)\b)", _I)
@@ -452,14 +457,13 @@ _ASKS_LIVE = re.compile(
 _ASKS_GENERAL = re.compile(r"\b(?:why|explain|average|usually|typical|does)\b", _I)
 #: Local results in this conversation that make "yes, I saved it" a true answer.
 _RECEIPT = re.compile(
-    r"\b(?:remembered\s+as\s+fact|forgotten\s+#|undone\s+\d|shadow\s+plan|"
+    r"\b(?:remembered\s+as\s+fact|got\s+it,\s+i'll\s+remember:|forgotten:|undone\s+\d|shadow\s+plan|"
     r"pointed\s+at|errand\s+#)", _I)
 _ASKS_ABOUT_PAST = re.compile(
     r"\b(?:did|have|has|had)\s+(?:you|u)\b|\b(?:do|can)\s+you\s+(?:remember|confirm)\b"
     r"|\bis\s+(?:it|that)\s+(?:saved|stored|done)\b", _I)
 
-GENERIC_DENIAL = ("I didn't actually do anything there: a chat reply can't carry "
-                  "out an action yet.")
+GENERIC_DENIAL = "I didn't actually do that, I only understood it as talk. Say it another way and I'll try again."
 MEMORY_DENIAL = ('That isn\'t saved. Say "remember" and the fact, and I\'ll store it.')
 
 
@@ -494,6 +498,8 @@ def _claims(sentence: str, asked: str, *, wants_action: bool,
     for clause in _clauses(plain):
         if _NEGATED.search(clause):
             continue
+        if _DONE_IT.match(clause) and not _ASKS_IF_DONE.search(asked):
+            return "action"
         if _PROMISE.search(clause) and not _TEXT_OBJECT.search(clause):
             return "promise"
         if (_CLAIM_DID.search(clause) or _CLAIM_DID_SW.search(clause)) and not _TEXT_OBJECT.search(clause):
@@ -514,7 +520,7 @@ def _claims(sentence: str, asked: str, *, wants_action: bool,
 _ASKS_FOR_ACTION = re.compile(
     r"^(?:remind|wake|set|send|open|close|turn|switch|play|pause|stop|mute|unmute|add|"
     r"put|schedule|book|order|buy|pay|call|phone|email|e-mail|text|message|whatsapp|"
-    r"move|delete|remove|rename|copy|save|create|make|cancel|install|start|launch|run|"
+    r"take|cross|tick|clear|empty|wipe|move|delete|remove|rename|copy|save|create|make|cancel|install|start|launch|run|"
     r"lock|unlock|lower|raise|increase|decrease|update|share|forward|post|do\s+it|sort|handle|keep|let|"
     r"forget\s+(?:everything|all)|"
     r"yes|yeah|go\s+ahead|get|fix|clean|clear|enable|disable|connect|print|record|"

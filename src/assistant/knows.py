@@ -111,6 +111,13 @@ def build(folder: Path, chats: Iterable[tuple[str, list[tuple[str, float, str]]]
     return count
 
 
+#: They are talking about their own life, so what she knows of it may matter.
+_ABOUT_THEM = re.compile(
+    r"\b(?:my(?!\s+(?:screen|volume|laptop|battery|list|reminders?)\b)|mine|should\s+i|do\s+i|am\s+i|can\s+i|i(?:'m|\s+am|\s+feel|\s+have|'ve|\s+need|\s+got|\s+failed|\s+passed)|about\s+me|know\s+me|"
+    r"who\s+am\s+i|remember|any\s+(?:tips|advice|ideas)|for\s+someone\s+like\s+me|mimi|yangu|wangu|nina|nime\w+)\b", re.IGNORECASE)
+
+
+
 class Knows:
     def __init__(self, folder: Path):
         self.folder = folder
@@ -124,7 +131,8 @@ class Knows:
     def note(self, text: str, *, serious: bool = False) -> str:
         """For her prompt, when the owner is alone with her. Empty if she knows nothing."""
         parts = []
-        if about := self._file("about.md"):
+        # Handed it on every turn, she tied everything back to it, and they said they find that weird.
+        if (serious or _ABOUT_THEM.search(str(text or "").replace("\u2019", "'"))) and (about := self._file("about.md")):
             parts.append("WHO YOU ARE TALKING TO. You know this as an old friend would. Use it to understand them; "
                          f"bring it up only when it matters to what they just said, never to show you know it.\n{about}")
         if not serious and (style := self._file("style.md")):

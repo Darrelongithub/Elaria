@@ -325,7 +325,7 @@ def test_a_false_done_is_replaced_logged_and_kept_out_of_history(config, running
     transport = attach(daemon, "Done.")
     result = ask(config, "do it")
     assert result["via"] == "gemini-corrected"
-    assert "didn't actually do anything" in result["reply"]
+    assert "didn't actually do that" in result["reply"]
     assert limits_note() in transport.prompts[0]
     state = call(config.socket_path, "console.state", timeout=3.0)
     assert "Done." not in [m["text"] for m in state["conversation"]["messages"]]
@@ -355,8 +355,8 @@ def test_waiting_for_privacy_does_not_unlock_it(config, running_daemon):
 def test_remember_then_confirm_checks_the_store(config, running_daemon):
     _daemon, _server = running_daemon
     stored = ask(config, "Remember to call mum")
-    assert stored["receipt"] and "can't remind you" in stored["reply"]
-    assert ask(config, "confirm")["reply"].startswith("Checked: fact #")
+    assert stored["receipt"] and "remind me" in stored["reply"]
+    assert ask(config, "confirm")["reply"].startswith("Checked: that's saved")
     assert "can't confirm" in ask(config, "confirm")["reply"]
 
 

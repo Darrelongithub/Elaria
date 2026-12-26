@@ -298,8 +298,14 @@ CHAT_SYSTEM_PROMPT = (
     "what is written here. Say when something was said only if a time is written next to "
     "it. If they ask about something that isn't here, say you can't find it, not that it "
     "never happened.\n"
-    "- You can't look anything up, so don't guess at opening hours, prices, news, "
-    "scores or weather: say you can't check, then say what you do know.\n"
+    "- Don't guess at opening hours, prices, news, scores or weather: none are in front "
+    "of you. Only when one of those is what they asked, say they can ask you to look it "
+    "up, then say what you do know.\n"
+    "- \"Another one\" means one more of what you just gave. A joke means a real one, with "
+    "a setup and a punchline, about the world and not about them.\n"
+    "- If they ask for a number of things, give exactly that many, different ones. If they "
+    "point back (\"the second one\"), it means what was really listed; if there was no "
+    "second, say so instead of picking for them.\n"
     "HOW YOU SOUND:\n"
     "- One to three short spoken sentences; more only when they ask you to explain, "
     "plan or list. A greeting gets one short line.\n"
@@ -308,6 +314,18 @@ CHAT_SYSTEM_PROMPT = (
     "- No roleplay narration, no stage directions, no asterisk-enclosed actions (*...*). "
     "FORBIDDEN: '*A soft rustle answers you from the quiet...*'"
 )
+
+_FILLER = re.compile(
+    r"(?:^|(?<=[.!?])\s+)(?:i(?:'|\u2019)?m|i\s+am)\s+(?:always\s+|still\s+)?(?:right\s+)?here\s+(?:with|for)\s+you(?:,?\s+\w+)?[.!]"
+    r"|(?:^|(?<=[.!?])\s+)take\s+all\s+the\s+time\s+you\s+need(?:,?\s+\w+)?[.!]", re.IGNORECASE)
+
+
+def without_filler(reply: str) -> str:
+    """Drop comfort nobody asked for from the end of an answer. Alone, it stays."""
+    text = str(reply or "")
+    kept = " ".join(_FILLER.sub(" ", text).split(" ")).strip()
+    return re.sub(r" {2,}", " ", kept) if kept and kept != text.strip() else reply
+
 
 #: Quiet for this long, and the next thing said starts a new subject.
 SITTING_S = 300.0
@@ -391,9 +409,14 @@ _HEAVY = re.compile(
     r"|amefariki|amekufa|msiba|nimechoka\s+na\s+maisha)\b", re.IGNORECASE)
 
 
+#: "How old was he when he died" is about Neil Armstrong, not a loss of theirs.
+_HISTORY = re.compile(r"(?!.*\b(?:i|i'm|my|me|we|our)\b)\W*(?:(?:and|so|ok|okay|elaria)\W+)*(?:how|when|where|who|why|what|which|did|was|is)\b.*\b(?:he|she|they)\s+(?:just\s+)?died\b", re.IGNORECASE)
+
+
 def reads_heavy(*texts: str) -> bool:
     """Is something really wrong in any of these messages from the user?"""
-    return any(_HEAVY.search(str(text or "").replace("\u2019", "'")) for text in texts)
+    said = [str(text or "").replace("\u2019", "'") for text in texts]
+    return any(_HEAVY.search(text) and not _HISTORY.match(text) for text in said)
 
 
 _ASKS_FOR_WIT = re.compile(
@@ -450,7 +473,9 @@ def character_note(profile: dict, decision: object | None = None, *,
             "\nTHIS REPLY: no joke, no roast, no sarcasm, no put-down, no clever "
             "comparison, and don't continue an earlier joke. Take what they said at "
             "face value and answer like a friend who likes them and is interested. "
-            "Plans get encouragement or an honest concern, not a dig.")
+            "An idea of theirs gets engaged with on its own merits: what is good in it, the "
+            "hard part, a first step. Never measure it against their other or unfinished "
+            "projects, or hint they won't finish.")
     humour = profile.get("humour", {})
     teasing = profile.get("teasing_and_roasting", {})
     moves = "; ".join(str(m) for m in profile.get("voice", {}).get("moves", []))
@@ -612,6 +637,19 @@ def daemon_now_stamp(now: datetime | None = None) -> str:
     abbreviation = local.tzname() or offset_label
     return (f"{local.isoformat(timespec='minutes')} {abbreviation} "
             f"({offset_label})")
+
+
+_ABOUT_TIME = re.compile(
+    r"\b(?:time|now|today|tonight|tomorrow|yesterday|late|early|sleep\w*|bed|wake|morning|evening|night|afternoon|noon|hours?|minutes?|when|clock|"
+    r"until|till|days?|date|week\w*|plan\w*|schedule|start|open|closed?|leo|kesho|jana|saa|usiku|asubuhi)\b", re.IGNORECASE)
+
+
+def clock_note(said: str) -> str:
+    """The date, and the hour only when it bears on what was said: given it, she remarks on it."""
+    now = datetime.now()
+    if _ABOUT_TIME.search(str(said or "")):
+        return f"Current local time: {daemon_now_stamp()}, a {now:%A}. Mention the time only when it matters to the answer."
+    return f"Today is {now:%A} {now.day} {now:%B %Y}."
 
 
 def build_chat_prompt(prompt: str, *, decision: object | None = None,

@@ -289,10 +289,9 @@ def test_remember_intent_names_the_fact_and_carries_its_receipt(tmp_path):
         reply, via, receipt = asyncio.run(daemon._run_intent(intent))
         assert via == "local-intent"
         assert receipt is not None and receipt["receipt"] == "remember"
-        assert f"#{receipt['fact_id']}" in reply
-        # The prose names the fact it stored — it no longer echoes the text
-        # back as if echoing were storing.
-        assert "Wanjiru" not in reply
+        # Said only after it is stored (checked below), and said back in full so
+        # a misheard name is caught. The number stays in the receipt.
+        assert reply == "Got it, I'll remember: my accountant is Wanjiru."
         assert _fact(store, receipt["fact_id"])["active"] == 1
     finally:
         store.close()
@@ -307,12 +306,12 @@ def test_forget_intent_names_ids_or_says_nothing_matched(tmp_path):
             daemon._run_intent(route("forget Wanjiru")))
         assert receipt["receipt"] == "forget"
         assert via == "local-intent"
-        assert f"#{fid}" in reply
+        assert receipt["fact_ids"] == [fid] and reply == "Forgotten: Accountant is Wanjiru."
 
         reply, _via, receipt = asyncio.run(
             daemon._run_intent(route("forget nothing like this exists")))
         assert receipt["fact_ids"] == []
-        assert "Nothing matched" in reply
+        assert "nothing saved" in reply
         assert "Forgotten" not in reply      # no count and no ids are claimed
     finally:
         store.close()

@@ -697,11 +697,18 @@ def _space(m) -> str:
     return f"{m['w']} {in_figures(m['q'])}"
 
 
+#: The turn right after: "a bit more", "set it back to 30", "actually make it 3 hours".
+_AGAIN = _p(r"(?:(?:a|just\s+a)\s+(?:bit|little|tad)\s+more|(?:even\s+|some\s+)?more|again|keep\s+going|more\s+than\s+that)")
+_BACK_TO = _p(rf"(?:actually\s*,?\s+)?(?:(?:set|put|turn|bring|make|change)\s+(?:it|that)\s+)?(?:back\s+)?(?:down\s+|up\s+)?(?:to\s+)?{_PCT}")
+_AMEND = _p(r"(?:(?:no|wait|sorry|oh)\s*,?\s+)*(?:(?P<a>actually)\s*,?\s+)?(?:(?P<v>make|change|move|push|set)\s+(?:it|that)\s+)?(?:to\s+|for\s+)?(?P<when>.{1,40}?)(?:\s+instead)?")
+_DROP_IT = _p(r"(?:actually\s*,?\s+)?(?:cancel|delete|remove|forget|scrap)\s+(?:it|that|that\s+(?:one|reminder|alarm|timer))")
+_DROP_ONE = _p(r"(?:cancel|delete|remove|clear)\s+(?:the\s+|that\s+)?(?P<about>[\w' -]{2,40}?)\s+one")
+
 _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
     (r"(?:it's|it\s+is|that's|this\s+is|the\s+(?:music|sound|volume)\s+is)\s+(?:way\s+|a\s+bit\s+|still\s+)?too\s+loud|too\s+loud|"
-     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:quieter|lower|softer)|quieter", "volume down"),
+     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:quieter|lower|softer)|(?:(?:a\s+(?:bit|little|lot)|much|even|slightly|way)\s+)?(?:quieter|softer)", "volume down"),
     (r"(?:it's|it\s+is|that's|this\s+is|the\s+(?:music|sound|volume)\s+is)\s+(?:way\s+|a\s+bit\s+|still\s+)?too\s+(?:quiet|low|soft)|too\s+quiet|"
-     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:louder|higher)|louder", "volume up"),
+     r"(?:make|turn)\s+(?:it|that|this|the\s+(?:music|sound|volume))\s+(?:a\s+(?:bit|little)\s+)?(?:louder|higher)|(?:(?:a\s+(?:bit|little|lot)|much|even|slightly|way)\s+)?louder", "volume up"),
     (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?brighter|brighten\s+{_SCREEN_WORD}|"
      rf"{_SCREEN_WORD}(?:'s|\s+is)\s+(?:way\s+|a\s+bit\s+)?too\s+(?:dark|dim)", "brightness up"),
     (rf"(?:make\s+)?{_SCREEN_WORD}\s+(?:a\s+(?:bit|little)\s+)?(?:darker|dimmer)|dim\s+{_SCREEN_WORD}|"
@@ -811,14 +818,65 @@ class Desk:
         return [s for p in said if (s := self._parse_one(p)) and s.kind == "remind"
                 and (parse_every(s.args["text"], self.now()) or parse_when(s.args["text"], self.now())[0])][:6]
 
+    #: (kind, what, when) of the last thing done, for the turn right after it only.
+    _just: tuple[str, object, float] | None = None
+
+    def _straight_after(self, ask: str) -> Step | None:
+        if self._just is None or time.monotonic() - self._just[2] > 180:
+            return None
+        kind, what, _ = self._just
+        if kind == "level":
+            name, by = what
+            if by and _AGAIN.match(ask):
+                return Step("level", {"what": name, "by": 10 if by > 0 else -10})
+            if (m := _BACK_TO.match(ask)) and not re.fullmatch(r"\d+", ask):
+                return Step("level", {"what": name, "to": int(m[1])})
+        if kind == "reminders" and (m := _DROP_ONE.match(ask)):
+            return Step("cancel", {"all": False, "id": None, "about": m["about"], "word": "reminder"})
+        if kind == "reminder":
+            if _DROP_IT.match(ask):
+                return Step("cancel", {"all": False, "id": what[0], "about": "", "word": "reminder"})
+            if (m := _AMEND.match(ask)) and (m["a"] or m["v"]):
+                for said in (m["when"], f"at {m['when']}", f"in {m['when']}"):
+                    due, rest = parse_when(said, self.now())
+                    if due and not re.sub(r"[\W_]+|\b(?:in|at|for|by|on)\b", "", rest):
+                        return Step("amend", {"id": what[0], "what": what[1], "due": due.timestamp()})
+        return None
+
+    def _do_amend(self, id: int, what: str, due: float) -> Result:
+        """Only the time changes; the new one is kept before the old one goes."""
+        made = self._remind_at(datetime.fromtimestamp(due, self.now().tzinfo), what, False)
+        if made.ok:
+            self.store.close_reminders([id], "cancelled")
+            return Result(f"Changed it. {made.text}")
+        return made
+
+    #: The list last talked about, what was done to it, when, and whether that was the turn before this.
+    _list_last: tuple[str, str, float, bool] | None = None
+
+    def _list_said(self) -> tuple[str, str, bool] | None:
+        if self._list_last is None or time.monotonic() - self._list_last[2] > 600:
+            return None
+        which, did, at, hot = self._list_last
+        return which, did, hot and time.monotonic() - at < 180
+
     def _parse_one(self, text: str) -> Step | None:
         ask = _TAIL.sub("", text[_LEAD.match(text).end():]).replace("’", "'").strip()
         if not ask or len(ask) > 300:
             return None
+        if after := self._straight_after(ask) or self._straight_after(in_figures(ask)):   # "the water one" is not "1"
+            return after
         if made := laptop.parse(ask):
             return Step("laptop", {"do": made[0], **made[1]})
         if made := handy.parse(ask, bool(self.screen)):
+            if "list" in made[1] and re.search(r"\b(?:my|the)\s+list$", ask, _I) and (last := self._list_said()):
+                made[1]["list"] = last[0]       # "the list" is the one just talked about
             return Step("handy", {"do": made[0], **made[1]})
+        if last := self._list_said():
+            which, did, hot = last
+            for words in (ask, text):       # _LEAD takes the "and" off "and eggs"
+                if made := handy.follow_up(words.replace("’", "'"), which, hot, did == "add"):
+                    return Step("handy", {"do": made[0], **made[1]})
         if made := weather.parse(ask):
             return Step("weather", made)
         ask = usual_words(ask)
@@ -896,6 +954,10 @@ class Desk:
         if (m := _ORDINAL.match(ask)) and self._shown:
             nth = {"second": 1, "2nd": 1, "third": 2, "3rd": 2}.get((m[1] or "").lower(), 0)
             return Step("open_shown", {"n": nth})
+        if (m := _CLOSE.match(ask)) and not m[1] and m[2].strip().lower() in ("it", "that", "this", "that one") and self._app_last:
+            at, id, name = self._app_last
+            if time.monotonic() - at < 1800 and (self._opened_last is None or at > self._opened_last[0]):
+                return Step("close", {"id": id, "name": name, "all": False})
         if (m := _CLOSE.match(ask)) and not m[1] and (tab := self._tab_meant(m[2])):
             return Step("shut", {"name": tab[0], "marks": tab[1]})
         if (m := _CLOSE.match(ask)) and (app := self.desktop.app(m[2])):
@@ -1037,6 +1099,9 @@ class Desk:
                 if due and not re.sub(r"[\W_]+|\b(?:in|at|for|by)\b", "", rest):
                     return self._remind_at(due, what, wake, every)
         steps = self.parse(text)
+        self._just = None
+        if self._list_last and not (steps and any(s.kind == "handy" and "list" in s.args for s in steps)):
+            self._list_last = (*self._list_last[:3], False)
         if not steps:
             return None
         result = self.perform(steps, ordered=bool(re.search(r"\bthen\b", text, _I)))
@@ -1145,6 +1210,13 @@ class Desk:
     def _screen_windows(self):
         found = list(dict.fromkeys(self.screen.title(w) for w in self.screen.windows()))
         return f"Open now: {_join(found)}." if found else "Nothing is open."
+
+    def _screen_front(self):
+        """What is in front, by its title. Read here; nothing on the screen is sent anywhere."""
+        front = self.screen.window()
+        rest = [t for t in dict.fromkeys(self.screen.title(w) for w in self.screen.windows()) if t != self.screen.title(front)]
+        name = " ".join(str(front.get("title") or "").split())[:140] or self.screen.title(front)
+        return f"In front: {name}." + (f" Also open: {_join(rest[:6])}." if rest else "")
 
     def _screen_look(self, window: str):
         target = self.screen.window(window)
@@ -1354,6 +1426,8 @@ class Desk:
             lists = handy.Lists(self._data_dir / "lists.json")
             if do == "note":
                 return lists.note(a["what"], self.now())
+            if a["list"] != "notes":
+                self._list_last = (a["list"], do, time.monotonic(), True)
             return getattr(lists, do)(a["list"], *([a["what"]] if "what" in a else []))
         return self._guard(go)
 
@@ -1443,6 +1517,7 @@ class Desk:
         if after is None or abs(after - goal) > 2:
             return Result(f"I tried, but {what} is still {after if after is not None else before}%.",
                           False)
+        self._just = ("level", (what, after - before), time.monotonic())
         return f"{what.capitalize()} {after}%."
 
     def _do_mute(self, on: bool):
@@ -1488,7 +1563,9 @@ class Desk:
         return Result(f"{name} didn't open: {problem[:100]}", False)
 
     def _do_app(self, id: str, name: str):
-        return self._opened(name, ["gtk-launch", id])
+        made = self._opened(name, ["gtk-launch", id])
+        self._app_last = (time.monotonic(), id, name)
+        return made
 
     def _do_close(self, id: str, name: str, all: bool = False):
         found = self.desktop.windows_of(id)
@@ -1503,6 +1580,9 @@ class Desk:
         if left:
             return Result(f"{name} is still open. It may be asking you to save something.", False)
         return f"{name} is closed." if len(found) == 1 else f"Closed {len(found)} {name} windows."
+
+    #: (when, desktop id, name) of the app she last opened: what "close it" means.
+    _app_last: tuple[float, str, str] | None = None
 
     def opened(self, name: str, marks: list[str]) -> None:
         self._opened_last = (time.monotonic(), name, marks)
@@ -1739,6 +1819,8 @@ class Desk:
                    every: str | None = None) -> Result:
         made = self.store.add_reminder(due.astimezone().timestamp(), what, every)
         self.on_reminder()
+        if made and not every and not alarm:
+            self._just = ("reminder", (made, what), time.monotonic())
         note = " Leave the laptop on and awake, or I can't ring." if alarm else ""
         seconds = (due - self.now()).total_seconds()
         when = say_when(due, self.now())
@@ -1802,6 +1884,7 @@ class Desk:
         waiting = [r for r in self.store.reminders() if not r["kind"]]
         if not waiting:
             return "No reminders set."
+        self._just = ("reminders", None, time.monotonic())
         now = self.now()
         lines = []
         for r in waiting[:6]:

@@ -76,6 +76,7 @@ _LOOK = _p(r"what\s+(?:can|could)\s+(?:(?:you|i)\s+(?:click|press)(?:\s+(?:here|
            + r"|what\s+(?:buttons|controls)\s+(?:are\s+there|can\s+you\s+see|do\s+you\s+see)(?:\s+here)?")
 _WINDOWS = _p(r"(?:what|which)\s+(?:windows|apps)\s+(?:are|do\s+i\s+have)\s+(?:open|running)(?:\s+(?:right\s+)?now)?|"
               r"what(?:'s|\s+is)\s+open(?:\s+(?:right\s+)?now)?")
+_FRONT = _p(r"what(?:'s|\s+is|\s+do\s+you\s+see|\s+can\s+you\s+see)\s+(?:currently\s+|happening\s+)?on\s+(?:my|the|this)\s+(?:screen|laptop|display)(?:\s+(?:right\s+)?now)?|what\s+am\s+i\s+(?:looking\s+at|doing\s+on\s+(?:my|the)\s+(?:laptop|screen))(?:\s+(?:right\s+)?now)?")
 YES = _p(r"(?:yes|yeah|yep|yup|sure|ok(?:ay)?|go\s+ahead|do\s+it|send\s+it|confirm(?:ed)?|please\s+do|ndio|sawa)"
          r"(?:[\s,]+(?:please|elaria|do\s+it|send\s+it|go\s+ahead))*\s*[.!]*")
 NO = _p(r"(?:no|nope|nah|don'?t(?:\s+(?:do\s+it|send(?:\s+it)?))?|cancel(?:\s+(?:it|that))?|stop|never\s?mind|hapana)"
@@ -101,6 +102,8 @@ def parse(ask: str) -> tuple[str, dict] | None:
         ask = f"{m['rest']} in {m['win']}"
     if _WINDOWS.match(ask):
         return "windows", {}
+    if _FRONT.match(ask):
+        return "front", {}
     if m := _LOOK.match(ask):
         return "look", {"window": m["win"] or ""}
     if m := _KEY.match(ask):

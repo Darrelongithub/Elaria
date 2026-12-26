@@ -51,6 +51,16 @@ _WORK = re.compile(
 _FEW_LINES = re.compile(r"\b(?:(?:one|two|three|four|five|six|[1-9])[\s-]?(?:line|lines|liner|sentence|sentences)|short|quick|tiny|little)\b.{0,25}"
                         r"\b(?:poem|story|verse|summary|letter|note|notes|e-?mail)\b(?!.*\b(?:file|pdf|docx?|document|save|print|gmail|send)\b)", _I)
 _LOOK_UP = re.compile(r"^\s*(?:(?:hey|ok|okay|elaria|please|can you|could you)[\s,]+)*look\s+up\s+(?!(?:my|at|to|on)\b)(?!.*\bon\s+(?:you\s?tube|google)\b).{3,}", _I)
+#: An idea said out loud. "I want you to build it" is the request.
+_DREAMING = re.compile(r"^\s*(?:(?:hey|ok|okay|so|elaria|yo|bro|well|and)[\s,]+)*(?:i(?:'?m| am| was|'?ve been)?|we(?:'re| are)?)\s+(?:(?:just|really|kinda|also|still|maybe|actually)\s+)*"
+                       r"(?:(?:want(?:ed)?|would like|plan(?:ning)?|hop(?:e|ing)|going|trying|love)\s+to|wanna|gonna|tryna|thinking (?:about|of)|think i|might|may|could|should|will|dream(?:ing)? of)\b(?!\s+(?:you|u)\b)", _I)
+def only_talking(text: str) -> bool:
+    """Something told or dreamed of, not asked for. No model may turn it into work."""
+    said = " ".join(str(text or "").replace("’", "'").split())
+    return bool(TELLING.match(said) or _DREAMING.match(said) and not _SO_DO_IT.search(said))
+
+
+_SO_DO_IT = re.compile(r"\b(?:so|can|could|please)\s+(?:you\s+|please\s+)*(?:make|build|write|create|find|research|do|design|draft|start)\b|\bfor me\b|\bresearch\b", _I)
 _ASKING_ABOUT = re.compile(
     r"^\s*(?:how (?:do|does|did|can|would) (?:i|you|we|people)|remind me|(?:don't|do not) let me forget|why|what (?:is|are|was|does)|should i|did you|have you|when|who|i (?:made|wrote|built|finished|need to|have to|hate|love))\b", _I)
 HOW_GOES = re.compile(
@@ -86,6 +96,8 @@ def is_job(text: str) -> bool:
         return False
     if _EXPLICIT.match(said):
         return True
+    if _DREAMING.match(said) and not _SO_DO_IT.search(said):
+        return False
     if _LOOK_UP.match(said):
         return True
     if _FEW_LINES.search(said) and not re.search(agent.EMAIL, said, _I):

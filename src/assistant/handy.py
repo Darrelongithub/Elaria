@@ -73,6 +73,35 @@ def parse(ask: str, screen: bool = False) -> tuple[str, dict] | None:
     return None
 
 
+_HERE = r"(?P<which>it|that|there|(?:the|that|my)\s+list)"
+_MORE_TO = _p(rf"(?:also\s+)?(?:add|put)\s+(?P<what>(?!(?:this|that|it|them)\b).+?)\s+(?:to|on|onto|in)\s+{_HERE}(?:\s+(?:too|as\s+well))?")
+_LESS = _p(rf"(?:remove|take|cross|tick|delete)\s+(?P<what>(?!(?:this|that|it|them|everything)\b).+?)\s+(?:from|off)\s+(?:of\s+)?{_HERE}")
+_LESS_OFF = _p(r"(?:remove|cross\s+off|take\s+off|tick\s+off)\s+(?:the\s+)?(?P<what>[\w' -]{2,30}?)")
+_WHATS_ON = _p(rf"(?:what(?:'s|\s+is)\s+(?:on|in)\s+|(?P<clear>clear|empty|wipe)\s+){_HERE}(?:\s+now)?")
+_AND = _p(r"\s*(?:oh\s+|ok(?:ay)?\s+)?(?:(?:and|also|plus)\s+(?:also\s+|then\s+)?(?:add\s+)?|add\s+)(?:some\s+)?(?P<what>[a-z][\w' ,-]{1,60}?)[\s.!]*")
+#: "And you?" after adding bread is not something to buy.
+_NOT_A_THING = re.compile(r"\s*(?:you|u|me|i|i'm|he|she|they|we|it|its|it's|that|that's|this|there|then|now|so|what|when|where|why|who|how|which|if|is|are|was|do|does|did|can|could|will|would|"
+                          r"tomorrow|today|tonight|yes|no|yeah|thanks|thank|please|the\s+(?:time|date|weather)|remind|open|close|play|pause|stop|turn|set|tell|show|give|make|call|text|send|clear|read|take|remove|write|"
+                          r"find|search|look|start|go|get|let|never|not|nothing|just|a\s+(?:reminder|timer|alarm|note))\b", _I)
+
+
+def follow_up(ask: str, last: str, hot: bool, adding: bool) -> tuple[str, dict] | None:
+    """The same list again without its name: "and eggs", "take the bread off it".
+
+    `hot`: the turn just before was about that list. "It" is only the list then.
+    """
+    for rule, do in ((_MORE_TO, "add"), (_LESS, "off"), (_WHATS_ON, "read")):
+        if (m := rule.match(ask)) and (hot or m["which"].lower().endswith("list")):
+            if do == "read":
+                return ("clear" if m["clear"] else "read"), {"list": last}
+            return do, {"list": last, "what": pieces(m["what"])}
+    if hot and (m := _LESS_OFF.match(ask)) and not _NOT_A_THING.match(m["what"]):
+        return "off", {"list": last, "what": pieces(m["what"])}
+    if hot and adding and (m := _AND.match(ask)) and not _NOT_A_THING.match(m["what"]) and len(m["what"].split()) <= 8:
+        return "add", {"list": last, "what": pieces(m["what"])}
+    return None
+
+
 def name(said: str) -> str:
     """"My groceries", "the shopping list" -> one name for one list."""
     said = re.sub(r"\s*list$", "", said.strip().lower()).strip()

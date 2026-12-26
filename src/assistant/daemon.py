@@ -81,7 +81,9 @@ from .persona import (
     reads_heavy,
     timeout_fallback_reply,
     turns_that_matter,
+    clock_note,
     wit_allowed,
+    without_filler,
 )
 from .phone_service import PhoneService
 from .presence import PresenceService
@@ -3627,7 +3629,7 @@ class Daemon:
         except Exception as exc:        # it only helps; the chat turn still answers
             log_event("tooluse.failed", level="warn", detail=type(exc).__name__)
             return None
-        if self.helper.ready() and not helper.TELLING.match(text) and tooluse.wants_job(str(result.text or "")):
+        if self.helper.ready() and not helper.only_talking(text) and tooluse.wants_job(str(result.text or "")):
             return self._start_job(text, recent)
         commands, ask = tooluse.read(str(result.text or ""))
         if commands:
@@ -3734,7 +3736,7 @@ class Daemon:
         """The owner, on their own number: a whole turn, as if they were at the laptop."""
         if _BRIEF_NOW.match(said):
             return "Your brief has your mail in it, so I only say it at the laptop."
-        if any(step.kind == "screen" and step.args.get("do") in ("windows", "look")
+        if any(step.kind == "screen" and step.args.get("do") in ("windows", "look", "front")
                for step in await asyncio.to_thread(self.desk.parse, said) or []):
             return "What's on your screen stays on the laptop. Ask me there."
         self._phone_turn.set(mid)
@@ -3776,7 +3778,7 @@ class Daemon:
         prompt, settings = build_chat_prompt(
             (f"Recent messages on WhatsApp:\n{body}\nUser: " if body else "") + said, decision=decision,
             limits_note=limits_note(frozenset({"reminders"})), character=character_note(self.governor.profile, decision),
-            daemon_facts=(f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is).",
+            daemon_facts=(clock_note(said),
                           "They are texting you on WhatsApp from their phone. Here you can chat, set and list reminders, and say how "
                           "the laptop is doing: code around you does those, and it didn't take this message for one, so if they want "
                           "one, say how to ask, like \"remind me to eat at 6\". You can't open, send, find or look up anything from here, and you have done nothing."))
@@ -7044,8 +7046,7 @@ class Daemon:
             prompt = self.showoff.build_guest_prompt(text)
             prompt, gen_config = build_chat_prompt(
                 prompt, daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is). "
-                    "Mention the time only when it matters to the answer."))
+                    clock_note(prompt)))
             connectivity = await self._connectivity_snapshot()
             if connectivity.is_offline:
                 reply = ("I'm offline, so the demo is text-only right now — "
@@ -7662,8 +7663,7 @@ class Daemon:
                 limits_note=limits_note(self._desk_areas() | ({"live info"} if self._receptionist.brains and self.config.gemini_mode == "live" else set())),
                 character=character,
                 daemon_facts=(
-                    f"Current local time: {daemon_now_stamp()}, a {datetime.now():%A} (only for when they ask or plans need it; no remarks on the hour or how late it is). "
-                    "Mention the time only when it matters to the answer."))
+                    clock_note(route_text)))
             if needs_working_out(route_text):
                 gen_config = {**gen_config, "thinking_config": {"thinking_level": "medium"}}
             # For offline we still queue the full prompt (system + body) so
@@ -7696,7 +7696,7 @@ class Daemon:
                     result = await self._generate(
                         full_prompt, gen_config=gen_config, verify=_verify,
                         purpose="user_turn", is_user_turn=True)
-                    reply, via, model, fixture = (result.text, "gemini",
+                    reply, via, model, fixture = (without_filler(result.text), "gemini",
                                                   result.model, result.fixture)
                     if reply:
                         self.mode_manager.observe_success("gemini")
@@ -8171,21 +8171,21 @@ class Daemon:
                                        data["quota"], data["tier"]), "local-intent", None)
         if intent.kind == "remember" and intent.argument:
             receipt = await self._memory_remember({"text": intent.argument})
-            named_fact = (f"Remembered as fact #{receipt['fact_id']} "
-                          f"({receipt['kind']}, {receipt['source']}).")
+            self._last_fact = receipt["fact_id"]
+            named_fact = f"Got it, I'll remember: {intent.argument.strip().rstrip('.')}."
             if re.match(r"to\s+\w", intent.argument, re.IGNORECASE):
                 # "Remember to call mum" expects a nudge that will never come.
-                named_fact += " I can't remind you at a time yet, so don't rely on me for it."
+                named_fact += " If you want a nudge, say \"remind me\" and when."
             return (named_fact, "local-intent",
                     {"receipt": "remember", **receipt})
         if intent.kind == "forget" and intent.argument:
+            before = {int(f["id"]): f["text"] for f in self.store.list_facts()}
             receipt = await self._memory_forget({"topic": intent.argument})
             if receipt["fact_ids"]:
-                named = ", ".join(f"#{i}" for i in receipt["fact_ids"])
-                reply = (f"Forgotten {named} "
-                         f"({receipt['forgotten']} fact(s) deactivated).")
+                gone = [str(before.get(i) or "").strip(" .") for i in receipt["fact_ids"]]
+                reply = f"Forgotten: {'; '.join(filter(None, gone[:4])) or 'that'}" + (f"; and {len(gone) - 4} more." if len(gone) > 4 else ".")
             else:
-                reply = "Nothing matched — no fact was deactivated."
+                reply = "I had nothing saved about that, so there was nothing to forget."
             return (reply, "local-intent", {"receipt": "forget", **receipt})
         if intent.kind == "where":
             answer = await asyncio.to_thread(self.memory.answer_where, intent.argument)
@@ -8228,6 +8228,8 @@ class Daemon:
             return (await asyncio.to_thread(self._confirm_last), "local-intent", None)
         return (None, "local-intent", None)
 
+    _last_fact: int | None = None
+
     def _confirm_last(self) -> str:
         """"Confirm?" — look, then answer. Only a stored fact can be looked up."""
         from .intents import confirm_now
@@ -8235,16 +8237,16 @@ class Daemon:
         said = [m for m in self.sessions.history(limit=8).get("messages") or []
                 if m.get("role") == "assistant"]
         last = said[-1] if said else {}
-        match = (re.match(r"Remembered as fact #(\d+)", str(last.get("text") or ""))
-                 if last.get("via") == "local-intent" else None)
-        if match is None:
+        kept = (last.get("via") == "local-intent"
+                and str(last.get("text") or "").startswith("Got it, I'll remember:"))
+        if not kept or self._last_fact is None:
             return ("I can't confirm that: the last thing I said wasn't an action "
                     "I can check.")
-        fact_id = int(match.group(1))
+        fact_id = int(self._last_fact)
         stored = any(int(f["id"]) == fact_id for f in self.store.list_facts())
         checked = confirm_now((f"fact #{fact_id}", stored))
-        return (f"Checked: fact #{fact_id} is stored." if checked["all_confirmed"]
-                else f"No: fact #{fact_id} is not in memory any more.")
+        return ("Checked: that's saved." if checked["all_confirmed"]
+                else "No, that isn't in my memory any more.")
 
     async def _connectivity_tick(self) -> None:
         # refresh() itself returns immediately without probing when the owner
