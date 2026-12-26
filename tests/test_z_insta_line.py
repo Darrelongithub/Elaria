@@ -373,3 +373,11 @@ def test_no_teeth_for_someone_who_is_hurting():
         assert "HURTING" in made("Sam", "Dan", sad, []) and "TEETH" not in made("Sam", "Dan", sad, [])
         assert "PLAY ALONG" in made("Sam", "Fay", [{"who": "Them", "text": "tell me and i will pay you"}], [])
         assert "TEETH" in made("Sam", "Dan", [*sad, {"who": "Them", "text": "haha anyway how are you"}], [])
+
+
+def test_someone_he_sent_is_welcomed(insta):
+    insta.reply = {"reply": "he didn't. what's on your mind?", "ask": ""}
+    insta.meta.say("amy", "heyy sam told me to text you")
+    insta.look()
+    assert "good, someone to talk to" in insta.meta.said("amy")[0] and not insta.desk.waiting()
+    assert "take it as true" in insta.prompts[0]

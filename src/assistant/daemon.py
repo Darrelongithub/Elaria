@@ -2926,6 +2926,11 @@ class Daemon:
             with contextlib.suppress(ValueError, TypeError):
                 if key in self._KEPT:
                     self._use_setting(key, value)
+        if self._kept_settings().get("wake") == "off":      # he switched her ears off; a restart isn't him changing his mind
+            self._hotword_wanted = False
+
+    def _keep_setting(self, key: str, value) -> None:
+        self.store.set_state("console_settings", json.dumps({**self._kept_settings(), key: value}))
 
     async def _console_set(self, key: str, value: str) -> dict:
         """One setting, from the owner's own click. The voice lock isn't here: that stays on F2."""
@@ -2938,13 +2943,14 @@ class Daemon:
             except ValueError as exc:
                 return {"done": False, "say": f"I couldn't start listening: {exc}"[:200]}
             self._hotword_wanted = value == "on"
+            self._keep_setting("wake", value)
         elif key == "quiet":
             await self._class_set({"enabled": value == "on"})
         elif key == "company":
             await self._privacy_set({"company": value == "on"})
         else:
             self._use_setting(key, float(value) if allowed is float else value)
-            self.store.set_state("console_settings", json.dumps({**self._kept_settings(), key: self._settings_now()[key]}))
+            self._keep_setting(key, self._settings_now()[key])
         return {"done": True, "say": ""}
 
     def _lists(self):
@@ -8706,7 +8712,7 @@ class Daemon:
             self._track_task(asyncio.create_task(self._phone_line_loop()))
         if self.config.section("instagram_line").get("enabled") is True:
             self._track_task(asyncio.create_task(self._insta_line_loop()))
-        if self._hotword_wanted:
+        if self._hotword_wanted or self.config.section("hotword").get("autostart") is True:     # off for now can be on later
             self._track_task(asyncio.create_task(self._hotword_autostart()))
         if isinstance(self.helper.browser, chrome_link.SignedInBrowser):
             try:

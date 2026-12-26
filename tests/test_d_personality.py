@@ -71,7 +71,7 @@ def test_jokes_are_rationed_not_constant():
         wit = wit_allowed("I went to the shop", plain)
         plain = 0 if wit else plain + 1
         jokes += wit
-    assert jokes == 12     # every other one: he asked for teeth
+    assert jokes == 8      # one in three: teeth, without performing
 
 
 def test_a_joke_that_was_asked_for_is_always_allowed():

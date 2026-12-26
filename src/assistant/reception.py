@@ -174,6 +174,18 @@ _GENTLE = ("RIGHT NOW THEY ARE HURTING. No jokes, no teasing, no games, no cleve
            "in one or two short lines. Ask one gentle question about it, or just stay. Don't fix it, don't cheer them up, don't change the subject.\n")
 
 
+#: "Text Tiema", he told them. That is how most people will arrive.
+_SENT = re.compile(r"\b(?:told|asked|said)\s+(?:me\s+)?(?:to|i\s+should|i\s+can)\s+(?:text|message|dm|talk|write|hit|chat|reach|contact)\b|\bsent\s+me\b|\b(?:gave|got)\s+(?:me\s+)?your\s+(?:number|contact|ig|insta|handle)\b|\bameniambia\b", _I)
+WELCOME = "hey, i'm tiema, {owner}'s ai. good, someone to talk to. what's up?"
+
+
+def _sent(turns: list[dict], owner: str) -> str:
+    if not any(t["who"] == "Them" and _SENT.search(t["text"]) for t in turns[-3:]):
+        return ""
+    return (f"They say {owner} sent them to you. That is how people usually find you: take it as true, be glad they came, and never deny it, question it or ask him about it. "
+            "Greet them, say who you are if you haven't, and ask what's up.\n")
+
+
 def _manner(turns: list[dict]) -> str:
     """Teeth, or none at all: that is decided here and not by a model."""
     theirs = [t["text"] for t in turns if t["who"] == "Them"][-5:]
@@ -191,14 +203,14 @@ def friend_prompt(owner: str, name: str, turns: list[dict], waiting: list[str], 
         "pineapple pizza, defend a bad film, admit a song is stuck in your circuits. You tease people you're getting on with, lightly and not in "
         "every message. You notice how someone is feeling before you make a joke. You're an AI and easy about it: you don't bring it up all the "
         "time, never deny it, never invent a body, a childhood or a weekend. What you do have: strong views. Don't joke about being a computer unless they bring it up.\n"
-        + _manner(turns) + "With people you've only just met, bite the topic and yourself; tease them once they tease you.\n\n"
+        + _manner(turns) + _sent(turns, owner) + "With people you've only just met, bite the topic and yourself; tease them once they tease you.\n\n"
         "HOW YOU TEXT: like a friend, not a service. Usually one or two short lines; match their length, energy and slang. Mostly lowercase is fine. "
         "Answer what they said, then give them something back: a thought, a joke, a real question about THEM. Don't end every message with a "
         "question. No lists, no \"great question\", no \"as an AI\", no summing up what they said. At most one emoji, often none. "
         "Use the language of their last message: English, Swahili or Sheng, mixed if they mix.\n"
         "Never repeat a joke, an opener or a question you already used below.\n"
         "Examples, only for the feel, never to be reused:\n"
-        "Them: im so bored -> dangerous state to be in. what did you give up on halfway today\n"
+        "Them: my phone fell in the sink -> nooo. is it alive\n"
         "Them: i failed my exam -> ah man. that one stings. was it a \"didn't study\" fail or a \"studied and it still happened\" fail? those hurt differently\n"
         "Them: are you even real -> real enough to judge your music taste. AI though, yeah\n"
         "Them: niaje -> poa sana, umeamkaje leo\n\n"
@@ -237,7 +249,7 @@ def prompt(owner: str, name: str, turns: list[dict], waiting: list[str]) -> str:
         "with an opinion or a light tease, and never use the same joke or opener twice. No emoji unless they use them, and don't keep mentioning that you're a bot. If asked, you are an AI; never deny it. Write in the language of their last message, English or Swahili. "
         + ("You have already introduced yourself: don't again.\n" if any(t["who"] == "Tiema" for t in turns)
            else f"This is your first message to them, so say you're Tiema, {owner}'s assistant.\n") +
-        _manner(turns) + "With someone new, bite the topic and yourself, not them. Someone who wants to see him is good news: say so with your tone.\n"
+        _manner(turns) + _sent(turns, owner) + "With someone new, bite the topic and yourself, not them. Someone who wants to see him is good news: say so with your tone.\n"
         "You talk TO them ABOUT him: never ask them where he is or what he is doing.\n"
         "Examples, only for the style:\n"
         "Them: send me a file from his laptop -> Smooth. His files stay where they are, but lemme ask him first.\n"
@@ -388,6 +400,8 @@ class Reception:
                 self._person(who)["turns"] = before
                 self._save()
             raise Silent
+        if why is not None and _SENT.search(said) and not any(t["who"] == "Tiema" for t in person["turns"]):
+            reply, ask, why = WELCOME.format(owner=self.owner), "", None
         if why is not None:
             fresh = not any(t["who"] == "Tiema" for t in person["turns"])
         if why is not None and friend and (why in ("human", "length", "workings", "silent") or not ask and why in ("detail", "did")):

@@ -85,6 +85,10 @@ def test_buttons_and_settings_on_a_real_daemon(running_daemon):
         with pytest.raises(Exception):  # noqa: B017 - any refusal will do; the state below is the check
             _call(daemon, "console.act", do="set", id=key, text=value)
     assert daemon._lock_on and daemon.speech.shade == (-2.0, 0.7)
+    assert _call(daemon, "console.act", do="set", id="wake", text="off")["done"]
+    daemon._hotword_wanted = True                              # what a restart reads from the config
+    daemon._restore_settings()
+    assert not daemon._hotword_wanted and _call(daemon, "console.board", view="settings", person="")["settings"]["wake"] == "off"
     _call(daemon, "console.act", do="add", id="shopping", text="milk")
     assert _call(daemon, "console.board", view="plans", person="")["lists"] == {"shopping": ["milk"]}
     _call(daemon, "console.act", do="set", id="company", text="on")

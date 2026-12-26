@@ -267,6 +267,9 @@
       const n = r === 'messages' ? asks : r === 'work' && board ? board.counts.jobs : 0;
       const c = b.querySelector('.count'); c.textContent = n || ''; c.hidden = !n;
     });
+    const wake = board && board.settings ? board.settings.wake : '', on = wake === 'on', e = $('ears');
+    e.hidden = !wake; e.setAttribute('aria-pressed', String(on)); e.textContent = on ? '● listening' : '○ ears off';
+    e.title = on ? 'Click to stop her answering to her name. It stays off until you turn it back on.' : 'Click to have her answer to her name again.';
     waiting();
     if (room === 'chat') { if (board && board.chat) S.history(board.chat); return; }
     const fresh = room + person + JSON.stringify(board);
@@ -304,6 +307,9 @@
     const c = h('i', 'count'); c.hidden = true;
     b.append(h('span', '', NAMES[r]), c); nav.append(b);
   });
+  /* Her ears, on every tab. Off means the name does nothing; typing and the keys still work. */
+  const ears = button('', 'ears', () => { if (board && board.settings && board.settings.wake) set('wake', board.settings.wake === 'on' ? 'off' : 'on'); });
+  ears.id = 'ears'; nav.append(ears);
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.altKey && /^Digit[1-7]$/.test(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); go(ROOMS[e.code.slice(5) - 1]); }
   }, true);

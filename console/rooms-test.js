@@ -48,6 +48,8 @@ const board = (more) => ({ owner: 'Sam', private: false, focus: null, now: { mic
 
     await c.click(c.$('go-activity')); feed({ t: 'board', board: board({ happened: [{ at: now, where: 'instagram', who: 'Amy', text: 'hey', id: 'ab12' }, { at: now, where: 'voice', who: 'you', text: 'open maps' }] }) });
     assert(room().textContent.includes('open maps')); await c.click(room().querySelector('.did.link')); assert.equal(c.window.TiemaRooms.room, 'messages');
+    assert.equal(c.$('ears').textContent, '● listening'); await c.click(c.$('ears'));
+    assert.deepEqual({ ...last('act'), id: 0 }, { t: 'act', id: 0, do: 'set', on: 'wake', text: 'off' });
     await c.click(c.$('go-settings'));
     const pitch = room().querySelector('[data-key="dial:voice_pitch"]'); assert.equal(pitch.value, '-1.5');
     pitch.value = '-2'; pitch.dispatchEvent(new c.window.Event('change'));

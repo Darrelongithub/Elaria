@@ -503,6 +503,8 @@ table.grid tr[hidden] { display: none; }
   font: 500 12.5px/1 var(--mono); cursor: pointer; transition: color .15s, border-color .15s, background .15s; }
 .rm:hover { color: var(--ink); background: var(--wash); }
 .rm[aria-current="page"] { color: var(--name); border-bottom-color: var(--name); text-shadow: 0 0 14px rgba(255, 138, 43, .35); }
+.ears { flex: none; margin: 0 0 6px auto; padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; background: none; color: var(--dim); font: 500 12px/1.2 var(--mono); cursor: pointer; white-space: nowrap; }
+.ears[aria-pressed="true"] { color: var(--her); } .ears:hover { border-color: var(--name); color: var(--ink); } .ears[hidden] { display: none; }
 .count { min-width: 17px; padding: 3px 5px; border-radius: 5px; background: var(--name); color: #160c02; font: 700 10.5px/1 var(--mono); text-align: center; text-shadow: none; }
 .count[hidden] { display: none; }
 
@@ -3368,6 +3370,9 @@ body[data-room="messages"] .cwrap { display: none; }
       const n = r === 'messages' ? asks : r === 'work' && board ? board.counts.jobs : 0;
       const c = b.querySelector('.count'); c.textContent = n || ''; c.hidden = !n;
     });
+    const wake = board && board.settings ? board.settings.wake : '', on = wake === 'on', e = $('ears');
+    e.hidden = !wake; e.setAttribute('aria-pressed', String(on)); e.textContent = on ? '● listening' : '○ ears off';
+    e.title = on ? 'Click to stop her answering to her name. It stays off until you turn it back on.' : 'Click to have her answer to her name again.';
     waiting();
     if (room === 'chat') { if (board && board.chat) S.history(board.chat); return; }
     const fresh = room + person + JSON.stringify(board);
@@ -3405,6 +3410,9 @@ body[data-room="messages"] .cwrap { display: none; }
     const c = h('i', 'count'); c.hidden = true;
     b.append(h('span', '', NAMES[r]), c); nav.append(b);
   });
+  /* Her ears, on every tab. Off means the name does nothing; typing and the keys still work. */
+  const ears = button('', 'ears', () => { if (board && board.settings && board.settings.wake) set('wake', board.settings.wake === 'on' ? 'off' : 'on'); });
+  ears.id = 'ears'; nav.append(ears);
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.altKey && /^Digit[1-7]$/.test(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); go(ROOMS[e.code.slice(5) - 1]); }
   }, true);
