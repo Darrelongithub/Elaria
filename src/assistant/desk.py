@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
 import os
 import pwd
 import re
@@ -753,6 +754,32 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
 )]
 
 
+#: "Rename my cv to boss". Not "rename all of them": one file at a time.
+_RENAME = _p(r"(?:rename|change\s+the\s+(?:file\s?)?name\s+of)\s+(?!(?:all|every|each|these|those|them|everything)\b)"
+             r"(?:(?:my|the|this)\s+(?:file\s+(?:called\s+|named\s+)?)?(?=\S+\s+\S+\s))?(.+?)\s+(?:to|as|into)\s+(?:be\s+)?(?:called\s+)?(.+)")
+_NAME_BACK = _p(r"(?:rename|name|change)\s+(?:it|that|the\s+(?:file|name))\s+back(?:\s+to\s+(?:what\s+it\s+was|the\s+old\s+name))?|"
+                r"undo\s+(?:the|that)\s+rename|put\s+the\s+(?:old\s+)?name\s+back")
+_NOTHING_ELSE_SINCE = _p(r"undo\s+(?:that|it)|(?:put|change)\s+(?:it|that)\s+back")
+_THAT_ONE = _p(r"(?:it|this|that)(?:\s+(?:file|one))?|(?:the\s+)?file")
+_NTH = _p(r"(?:the\s+)?(first|second|third|1st|2nd|3rd)(?:\s+(?:one|file))?")
+
+
+def _new_name(old: str, said: str) -> tuple[str | None, str]:
+    """(the whole new name, anything to add) for a file called `old`. The ending stays."""
+    said = said.strip().strip("\"'“”‘’").strip()
+    said = re.sub(r"\s+dot\s+(\w{1,5})$", r".\1", said, flags=_I)
+    ending, note = Path(old).suffix, ""
+    asked = Path(said).suffix
+    if ending and asked.lower() != ending.lower():
+        if re.search(r"[a-z]", asked, _I) and mimetypes.guess_type("x" + asked)[0]:
+            said = said[:-len(asked)]
+            note = f" It's still a {ending} file; a new ending wouldn't convert it."
+        said += ending
+    bad = (not said.strip(". ") or said.startswith(".") or re.search(r"[/\\\x00-\x1f]", said)
+           or len(said.encode()) > 200 or not Path(said).stem.strip())
+    return (None if bad else said), note
+
+
 def usual_words(ask: str) -> str:
     """The wording she knows for an everyday way of saying it, else `ask` itself."""
     ask = re.sub(r"^its(?=\s+(?:\w+\s+)*too\s)", "it's", ask, flags=_I)
@@ -786,6 +813,8 @@ class Desk:
         #: Raised by the cancel key; a running job stops before its next step.
         self.stops = 0
         self._shown: list[dict] = []
+        #: What renames files (the journalled executor), given by the daemon.
+        self.executor = None
         self._pending: tuple[float, str, bool, str | None] | None = None
         self._last_steps: list[Step] = []
         #: What she opened last: (when, its name, words its window title holds).
@@ -847,8 +876,17 @@ class Desk:
         return [s for p in said if (s := self._parse_one(p)) and s.kind == "remind"
                 and (parse_every(s.args["text"], self.now()) or parse_when(s.args["text"], self.now())[0])][:6]
 
+    _renamed: tuple[str, str] | None = None     # (where the last renamed file is, its old name)
     #: (kind, what, when) of the last thing done, for the turn right after it only.
     _just: tuple[str, object, float] | None = None
+
+    def take_back(self) -> Result | None:
+        """A bare "undo": the rename just made, or None when there wasn't one."""
+        if not (self.enabled and self._just and self._just[0] == "rename"
+                and time.monotonic() - self._just[2] < 180):
+            return None
+        self._just = None
+        return self._do(Step("rename", {"back": True}))
 
     def _straight_after(self, ask: str) -> Step | None:
         if self._just is None or time.monotonic() - self._just[2] > 180:
@@ -860,6 +898,8 @@ class Desk:
                 return Step("level", {"what": name, "by": 10 if by > 0 else -10})
             if (m := _BACK_TO.match(ask)) and not re.fullmatch(r"\d+", ask):
                 return Step("level", {"what": name, "to": int(m[1])})
+        if kind == "rename" and _NOTHING_ELSE_SINCE.match(ask):
+            return Step("rename", {"back": True})
         if kind == "weather" and (made := weather.follow_up(ask, what)):
             return Step("weather", made)
         if kind == "reminders" and (m := _DROP_ONE.match(ask)):
@@ -897,6 +937,10 @@ class Desk:
             return None
         if after := self._straight_after(ask) or self._straight_after(in_figures(ask)):   # "the water one" is not "1"
             return after
+        if self._renamed and _NAME_BACK.match(ask):
+            return Step("rename", {"back": True})
+        if m := _RENAME.match(ask):
+            return Step("rename", {"which": m[1].strip(" \"'“”"), "to": m[2]})
         if made := laptop.parse(ask):
             return Step("laptop", {"do": made[0], **made[1]})
         if made := handy.parse(ask, bool(self.screen)):
@@ -1544,6 +1588,8 @@ class Desk:
         before = read()
         if before is None:
             return _cant(what)
+        if to is not None and to > 100:
+            return Result(f"{what.capitalize()} only goes up to 100%, so I left it at {before}%.", False)
         goal = max(5 if what == "brightness" else 0, min(100, before + by if to is None else to))
         if what == "brightness":
             self.desktop.run(["brightnessctl", "set", f"{goal}%"])
@@ -1738,6 +1784,76 @@ class Desk:
                  f"last changed {_ago(i['used'])}" for i in self._shown]
         more = f" {len(found) - 3} more match." if len(found) > 3 else ""
         return close + "; ".join(lines) + "." + more
+
+    def _do_rename(self, which: str = "", to: str = "", back: bool = False):
+        """One file, in the folder it's already in. A sure match is done; a guess is asked."""
+        if self.executor is None:
+            return Result("I can't rename files right now.", False)
+        if back:
+            if not self._renamed:
+                return Result("I haven't renamed anything to change back.", False)
+            path, to = self._renamed
+            return self._rename({"path": path, "name": Path(path).name}, to)
+        if (m := _NTH.match(which)) and self._shown:
+            nth = {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(m[1].lower(), 2)
+            if nth >= len(self._shown):
+                return Result("I didn't show you that many.", False)
+            return self._rename(self._shown[nth], to)
+        if _THAT_ONE.match(which):
+            if not self._shown:
+                return Result(f"Which file? Say \"rename\", its name, then \"to {to}\".", False)
+            # What "it" was may have been a while ago.
+            return self._which_to_rename(self._shown, to)
+        index = self.index.ensure(5)
+        found = index.find(which)
+        same = [f for f in found if which.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
+        if not found:
+            return Result(f"No file has a name like \"{which}\", so I renamed nothing.", False)
+        if len(same) == 1:
+            return self._rename(same[0], to)
+        return self._which_to_rename(same or found, to)
+
+    def _which_to_rename(self, found: list[dict], to: str):
+        self._shown = found = found[:3]
+        if len(found) == 1:
+            return self._confirm(f"Rename {found[0]['name']} in {self._place(found[0]['path'])} to {to}?",
+                                 lambda: self._rename(found[0], to))
+
+        def chosen(said: str):
+            words = _TAIL.sub("", said)
+            if m := _NTH.match(words):
+                nth = {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(m[1].lower(), 2)
+                hits = found[nth:nth + 1]
+            else:
+                hits = [f for f in found if words.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
+            return self._rename(hits[0], to) if len(hits) == 1 else Result("I couldn't tell which one, so I renamed nothing.", False)
+        listed = "; ".join(f"{f['name']} in {self._place(f['path'])}" for f in found)
+        self._waiting = (time.monotonic(), None, chosen)
+        return Result(f"Which one: {listed}? Say the first, the second and so on.", asked=True)
+
+    def _rename(self, item: dict, to: str):
+        path = Path(item["path"])
+        if path.is_dir():
+            return Result("I only rename files, not folders or projects.", False)
+        if path.suffix.lower() in (".part", ".crdownload"):
+            return Result(f"{path.name} is still downloading, so I left it.", False)
+        name, note = _new_name(path.name, to)
+        if name is None:
+            return Result("That isn't a name a file can have, so I renamed nothing.", False)
+        if name == path.name:
+            return Result(f"It's already called {name}.")
+        try:
+            wrong = self.executor.rename(path, name)
+        except (OSError, RuntimeError):
+            wrong = "something else is using it"
+        made = path.with_name(name)
+        if wrong or path.exists() or not made.is_file():
+            return Result(f"I didn't rename {path.name}: {wrong or 'the new name never appeared'}.", False)
+        self.index.built = 0.0          # the old name is still in there
+        self._renamed = (str(made), path.name)
+        self._shown = [{"name": name, "path": str(made), "kind": "file"}]
+        self._just = ("rename", name, time.monotonic())
+        return f"Renamed {path.name} to {name}.{note}"
 
     def _do_latest(self, what: str, open: bool = False):
         index = self.index.ensure(5 if open else 30)

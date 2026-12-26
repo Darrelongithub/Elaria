@@ -482,6 +482,28 @@ class Executor:
                 "result": result, "manifest": str(manifest)}
 
     # -- undo: journaled reversal, itself undoable (§4.2) ----------------------------
+    def rename(self, path: Path, new_name: str) -> str | None:
+        """Give one ordinary file a new name in its own folder, or say why not.
+
+        The same journalled move the organiser uses: nothing is overwritten, and
+        the old name goes only once the new one is checked.
+        """
+        with self._operation_gate():
+            path = Path(path)
+            target = path.with_name(new_name) if is_safe_filename(new_name) else None
+            if target is None:
+                return "that isn't a name a file can have"
+            if is_protected(path, self.protected) or is_protected(target, self.protected):
+                return "that file is on your protected list"
+            if path.is_symlink() or not path.is_file():
+                return "it isn't an ordinary file"
+            if os.path.lexists(target):
+                return f"there's already a file called {new_name} there"
+            if self.store.ops_since((datetime.now(UTC) - timedelta(hours=1)).isoformat()) >= self.max_per_hour:
+                return "I've changed too many files this hour"
+            made = self._journaled_move(path, target, None, sha256_file(path), op="rename")
+            return None if made == "applied" else str(made["reason"])
+
     def undo(self, *, op_id: int | None = None, plan_id: int | None = None,
              since_iso: str | None = None) -> dict:
         with self._operation_gate():

@@ -416,6 +416,7 @@ class Daemon:
         self.learned = Learned(config.data_dir / "learned.json", personal=self.knows.personal)
         self._said_last = (0.0, "")
         self.desk = Desk(config, self.store, on_reminder=self._wake_reminders)
+        self.desk.executor = self.executor
         from .errand import ErrandRunner
         from .reach.service import ReachService
         from .reach.surface import InterestingnessGate
@@ -8292,6 +8293,11 @@ class Daemon:
                 lines = [f"- [{h.source}] {h.ref}: {h.text[:100]}" for h in hits]
                 return ("Local matches:\n" + "\n".join(lines), "local-memory", None)
             return (None, "local-memory", None)
+        if intent.kind == "undo" and not intent.argument:
+            # Only the thing just done; anything older has to be named.
+            made = await asyncio.to_thread(self.desk.take_back)
+            return (made.text if made else "Undo what? Right after I rename a file I can change it back. "
+                    "I can also cancel a reminder if you name it."), "local-intent", None
         if intent.kind == "undo":
             result = await self._undo({"since": intent.argument} if intent.argument else {})
             return ((f"Undone {result['undone']} op(s); "

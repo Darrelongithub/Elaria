@@ -22,6 +22,7 @@ COMMANDS = (
     ("open firefox | open youtube", "an app or a well-known site"),
     ("search youtube for lofi beats | search google for flights", "a web search in the browser"),
     ("find budget | open budget.xlsx", "files and folders, by name"),
+    ("rename budget.xlsx to budget 2026", "giving one file a new name"),
     ("what's in my downloads | show me my latest download", "looking through folders"),
     ("what projects do i have | what did i work on yesterday", "the user's work"),
     ("remind me at 5pm to call the bank | wake me up at 6am tomorrow | set a timer for 10 minutes",
@@ -202,7 +203,7 @@ def check(commands: list[str], said: str, parse) -> tuple[list, bool] | None:
         step = made[0]
         do = step.args.get("do", "")
         # Which app, level or button is visible and undoable; free text is not.
-        if step.kind in ("remind", "find", "path", "cancel", "whatsapp", "url") or (
+        if step.kind in ("remind", "find", "path", "cancel", "whatsapp", "url", "rename") or (
                 step.kind == "screen" and do not in _SCREEN_AT_ONCE):
             if made_up(command, said):
                 return None

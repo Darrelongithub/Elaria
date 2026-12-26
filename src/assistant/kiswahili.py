@@ -89,6 +89,8 @@ def english(text: str, now: datetime | None = None) -> str | None:
             return None
         what = " ".join(f"{what[:cut[0]]} {what[cut[1]:]}".split()).strip(" ,")
         return f"remind me to {what} {when}" if what else None
+    if m := re.match(r"^badili(?:sha)?\s+jina\s+la\s+(?:faili\s+)?(.+?)\s+(?:kuwa|liwe|iwe)\s+(.+)$", said, _I):
+        return f"rename {m[1]} to {m[2]}"
     for shape, do in _WITH:
         if m := shape.match(said):
             return f"{do} {'it' if re.fullmatch(r'hiyo|hii|hicho|hiki|hilo|hili|ile|hapo', m[1], _I) else m[1]}"

@@ -311,7 +311,8 @@ def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
         ask = sentence[_POLITE.match(sentence).end():]
         for item in NO_PATH:
             if item.request.match(ask):
-                reply = _NOT_UNDERSTOOD if item.id in able else item.reply
+                reply = item.reply if item.id not in able else (
+                    _NOT_THAT_TO_FILES if item.id == "files" and _TO_FILES.match(ask) else _NOT_UNDERSTOOD)
                 return Refusal(item.id, reply, len(sentences) == 1)
             if item.swahili is not None and item.swahili.match(ask):
                 reply = _NOT_UNDERSTOOD_SW if item.id in able else item.reply_sw
@@ -319,6 +320,9 @@ def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
     return None
 
 
+_TO_FILES = re.compile(r"(?:delete|remove|erase|trash|move|copy|duplicate|zip|unzip|back\s?up)\b", re.I)
+_NOT_THAT_TO_FILES = ("I can't delete, move or copy files, so nothing was touched. "
+                      "I can find one, open it or rename it.")
 _NOT_UNDERSTOOD = ("I couldn't work out exactly what to do there, so I did nothing. "
                    "Try it shorter, like \"open Firefox\", \"volume 30\" or "
                    "\"remind me at 5 to call mum\".")
@@ -338,6 +342,10 @@ def limits_note(able=frozenset()) -> str:
         if "files" in able else "")
     if "files" in able:
         limits = limits.replace("change laptop settings, power the laptop off, ", "")
+        handled += ("It renames one file when asked, for example \"rename budget.xlsx to budget 2026\". "
+                    "It can't move, copy or delete files, or rename folders or many files at once. "
+                    "Never tell the user to ask \"the system\" or \"the program\": they are talking to you, so give the "
+                    "words to say to you, or say plainly that you can't. ")
         handled += ("It also reads the battery, storage, memory and heat, switches Wi-Fi and Bluetooth, and locks, "
                     "restarts or shuts down the laptop when asked. ")
     if "screen" in able:
