@@ -684,3 +684,19 @@ def test_she_signs_with_the_name_on_the_account(monkeypatch):
     for full, name in (("Sam Otieno,,,", "Sam"), ("", "the user"), ("-- x", "the user")):
         monkeypatch.setattr(helper.pwd, "getpwuid", lambda _, full=full: SimpleNamespace(pw_gecos=full))
         assert helper.account_name() == name
+
+
+async def test_a_page_of_blanks_is_not_a_result(tmp_path):
+    empty = "<!DOCTYPE html><html><style>.na{}</style><td>Not available</td><td>N/A</td><td>Unknown</td></html>"
+    j = job(tmp_path, "make a table of two phones", designer=brain(says(empty), says("<!DOCTYPE html><html><td>3692 mAh</td><td>N/A</td></html>")))
+    assert "thrown away" in await j.use("design_page", {"name": "t.html", "brief": "x"}) and not (tmp_path / "t.html").exists()
+    assert (await j.use("design_page", {"name": "t.html", "brief": "x"})).startswith("Saved")
+
+
+@pytest.mark.parametrize(("asked", "needs"), [
+    ("compare the pixel 10 and the oneplus 15 and make a table", True), ("best laptops under 50k, make me a page", True), ("compare my two csv files", False), ("compare these numbers in a chart", False),
+    ("make a birthday page for mum", False), ("make the best birthday page for mum", False),
+    ("make tic tac toe, player vs computer", False)])
+async def test_comparing_things_out_there_means_reading_about_them(tmp_path, asked, needs):
+    j = job(tmp_path, asked, designer=brain(says("<!DOCTYPE html><html>x</html>")))
+    assert ("research first" in await j.use("design_page", {"name": "t.html", "brief": "x"})) is needs

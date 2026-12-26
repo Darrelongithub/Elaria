@@ -682,6 +682,10 @@ class Work:
         start, end = text.lower().find("<!doctype"), text.lower().rfind("</html>")
         if start < 0 or end < start:
             return "Error: the designer sent no whole page. Try once more, or use write_file."
+        if (empty := blanks(text[start:end])) >= 3 and self.hollow < 2:
+            self.hollow += 1
+            return (f"Error: that page says {empty} times that something isn't available, so it was thrown away. Read pages that hold the "
+                    "missing facts (a maker's or a specification page for each thing), put every fact in the brief, and leave out rows you can't fill.")
         real, shown = _figures("".join(text for _, text in data)), _figures(text[start:end])
         if real and len(real & shown) < len(real) / 2:
             return "Error: the page doesn't hold the real figures, so it was thrown away. Make the chart with run and matplotlib instead."
@@ -689,6 +693,8 @@ class Work:
         return saved if saved.startswith("Error") or "Warning" in saved else (
             saved + await self._checked(name) + " Open it if they should see it, then end the job; don't read it back.")
 
+    #: Pages thrown away for having nothing in them.
+    hollow = 0
     #: A designed page that opened without a fault: nothing more to prove about it.
     page_ready = False
 
@@ -842,7 +848,16 @@ _TO_CHECKER = re.compile(r"^\s*(?:(?:good (?:catch|point)|you(?:'|’)?re right|
 #: Quick things, where a plan only costs time.
 _NO_PLAN = re.compile(rf"\b(?:{EMAIL}|play|watch|listen|open)\b", re.I)
 _LOOK_IT_UP = re.compile(r"\b(?:research|find out|look up)\b", re.I)
-_RESEARCH = re.compile(r"\b(?:research|sources?|references?|report|facts?|find out|look up|study)\b", re.I)
+_RESEARCH = re.compile(r"\b(?:research|sources?|references?|report|facts?|find out|look up|study|reviews?|"
+                       r"(?:best|cheapest|top)\s+(?:(?!page|card|website|game|poster|app\b)\w+\s+){1,4}?(?:under|in|to\s+buy)|"
+                       r"compare(?!.{0,60}\b(?:my|these|this|file|csv|spreadsheet)\b))\b", re.I)
+#: Cells that say nothing. A phone comparison once came out as 12 of them, called done.
+_BLANKS = re.compile(r"\b(?:not\s+(?:available|specified|disclosed|provided|listed|stated|found|mentioned|confirmed|known)|unavailable|unknown|no\s+(?:data|information|details?)(?:\s+(?:available|found|given))?|n/?a|tb[dac])\b", re.I)
+
+
+def blanks(page: str) -> int:
+    seen = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", page)
+    return len(_BLANKS.findall(re.sub(r"<[^>]+>", " ", seen)))
 #: A sources list is a heading and what follows it, not any use of the word.
 _SOURCES = re.compile(r"(?:<h\d[^>]*>[^<\n]{0,30}\b|^[#*\s]*)(?:sources|references|bibliography|further reading)\b"
                       r"(?:[^<\n]{0,20}</h\d>|[^\w\n]{0,4}$).*", re.I | re.S | re.M)

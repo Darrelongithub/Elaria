@@ -139,6 +139,8 @@ The words came from speech recognition, so read past misheard words. If the requ
 
 You have few turns, so ask for several tools at once whenever they don't depend on each other: all the searches together, then all the pages together. Two or three good pages are enough for most jobs.
 
+Today is {today}. What you remember is older than that: things you know as rumours, leaks or plans may have come out since, and prices, versions and people in office may have changed. For those trust the pages you read, over what you remember.
+
 Work properly: plan, use your tools, look at what came back, try another way when something fails, and check the result before you finish. Save anything longer than a few sentences as a file in the current folder. Use design_page for reports, animations, pages and games, and write_file for notes (.md). Old results are shortened to save room, so note the facts you need as you go. For research, list as sources only the pages you really read, with their addresses.
 
 Your `laptop` tool controls this computer with short commands. Use it to open a finished file only if they asked to see it.
@@ -369,7 +371,7 @@ class Helper:
             ended = False
             try:
                 said = await agent.work(
-                    self.brain, _PROMPT.format(owner="the user" if plain else self.owner, extra=extra, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
+                    self.brain, _PROMPT.format(today=f"{datetime.now():%A} {datetime.now().day} {datetime.now():%B %Y}", owner="the user" if plain else self.owner, extra=extra, browser=(_THEIR_CHROME if signed_in else _BROWSER) + _PLAYING if mine else ""), job.ask,
                     work, step=step, after=lambda name, error: self.on_step(job, name, error), messages=self._again(job),
                     keep=lambda m: self._keep(job, m))
                 ended = True
