@@ -4066,7 +4066,7 @@ class Daemon:
         wit = not decision.serious_gate and wit_allowed(said, self._plain_replies)
         self._plain_replies = 0 if wit else self._plain_replies + 1
         character = character_note(self.governor.profile, decision, wit=wit,
-                                   game=in_game(said, *(m["text"] for m in turns)))
+                                   game=in_game(said, "\n".join(str(m["text"]) for m in turns)))
         if character and not decision.serious_gate and (set_to := manner(self.governor.candour, self.governor.verbosity)):
             character += "\n\n" + set_to
         body = "".join(f"{m['role']}: {m['text']}\n" for m in turns)

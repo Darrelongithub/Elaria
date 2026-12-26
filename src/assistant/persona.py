@@ -441,10 +441,16 @@ _GAME = re.compile(r"\b(?:i(?:'ll|\s+will|\s+can)\s+(?:pay|bribe|give)\s+you|bri
                    r"(?:fine|ok|okay|deal)\W+(?:\d+|deal)|\d+\s*(?:bob|ksh|shillings)|final\s+offer|you(?:'re|\s+are)\s+(?:impossible|a\s+thief|robbing))\b", re.IGNORECASE)
 
 
+#: Telling her a line missed is not an invitation to try another.
+_FLOPPED = re.compile(r"\b(?:corny|cringe|lame|not\s+funny|try[\s-]?hard|trying\s+too\s+hard)\b", re.IGNORECASE)
+
+
 def wit_allowed(text: str, plain_replies: int) -> bool:
     """May this reply be funny? Asked: yes. Bantering: not twice running."""
     if _ASKS_FOR_WIT.search(str(text or "")) or _GAME.search(str(text or "").replace("\u2019", "'")):
         return True
+    if _FLOPPED.search(str(text or "")):
+        return False
     if _BANTER.search(str(text or "")):
         return plain_replies >= 1
     # A question wants its answer; the unprompted joke waits for small talk.
@@ -521,9 +527,14 @@ _FUNNY = ("THIS REPLY may tease, in a few words, after or around a real answer a
     "skip it. Aim at the thing they did, never at them as a person, and don't reuse an earlier joke.\n")
 
 
-def in_game(*texts: str) -> bool:
+#: How many recent lines a bribe or bet stays on the table.
+GAME_LINES = 8
+
+
+def in_game(said: str, history: str = "") -> bool:
     """Has someone opened a bribe, bet or dare that is still on the table?"""
-    return any(_GAME.search(str(text or "").replace("\u2019", "'")) for text in texts)
+    recent = [said, *str(history or "").splitlines()[-GAME_LINES:]]
+    return any(_GAME.search(str(text or "").replace("\u2019", "'")) for text in recent)
 
 
 def character_note(profile: dict, decision: object | None = None, *,
