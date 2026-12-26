@@ -300,7 +300,7 @@ OBSERVED_PATTERNS = [
 
 
 def observed_intent(text):
-    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(),
+    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:tiema|elaria)\b[\s,!:.-]*", '', text.strip(),
                   flags=re.IGNORECASE)
     return next((kind for kind, pattern in OBSERVED_PATTERNS if pattern.match(text)), None)
 
@@ -521,7 +521,7 @@ UNDO_FIELDS = {'op_id', 'plan_id', 'ts', 'op', 'src', 'dst',
 
 
 def undo_scope(text):
-    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?elaria\b[\s,!:.-]*", '', text.strip(), flags=re.IGNORECASE)
+    text = re.sub(r"^(?:(?:hey|hi|hello)\s+)?(?:tiema|elaria)\b[\s,!:.-]*", '', text.strip(), flags=re.IGNORECASE)
     # Existing scoped typed forms. Bare forms deliberately do NOT enter the new route.
     match = re.fullmatch(r'(?:undo\s+since|(?:rudisha|tenda upya)\s+tangu)\s+(\S+?)\s*[!.]*', text, re.IGNORECASE)
     if match:

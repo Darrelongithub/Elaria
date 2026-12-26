@@ -66,3 +66,9 @@ def test_nothing_on_screen_says_the_old_name():
             if re.search(r"\bElaria\b", _ALLOWED.sub("", shown)):
                 left.append(f"{name}:{n}: {line.strip()[:80]}")
     assert not left, "\n".join(left)
+
+
+def test_nothing_in_the_console_says_it_in_small_letters_either():
+    page = (ROOT / "console/src/shell.html").read_text()
+    assert not re.search(r"elaria", re.sub(r"<!--.*?-->", "", page, flags=re.S), re.I)
+    assert (ROOT / "console/bridge.py").read_text().count("(?:tiema|elaria)") == 2

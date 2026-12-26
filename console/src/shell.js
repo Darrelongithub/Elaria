@@ -985,7 +985,7 @@
       switchTo(i); } },
     { n: 'export', u: '/export', d: 'download every session as json', f: () => {
       const blob = new Blob([JSON.stringify({ exported: new Date().toISOString(), sessions: data.sessions }, null, 2)], { type: 'application/json' });
-      const a = h('a'); a.href = URL.createObjectURL(blob); a.download = 'elaria-sessions.json'; a.click();
+      const a = h('a'); a.href = URL.createObjectURL(blob); a.download = 'tiema-sessions.json'; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000); out('exported ' + data.sessions.length + ' session(s).'); } },
     { n: 'wipe', u: '/wipe', d: 'clear local storage   [WARN] asks first', f: (a) => {
       if ((a || '').toLowerCase() === 'yes' && wipeArmed) {
