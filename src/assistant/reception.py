@@ -57,7 +57,8 @@ HIS_TO_SAY = "that one's his to answer, not mine. i'll let him know you asked"
 ASK_FIRST = "Let me ask him first. I'll get back to you here."
 LOST = "Sorry, my brain skipped a beat there. Say that again?"
 OFFLINE = "Okay my brain is properly offline right now. I've got your messages, I'll come back to you when it's up."
-GUILTY = "Nah I'm an AI, guilty as charged 😄 Still me you're talking to though."
+GUILTY = "nah, i'm an ai. still me you're talking to though."
+MUDDLED = "ok that came out wrong in my head. anyway, go on"
 _BUSY = "Hey, Tiema here, {owner}'s assistant. I've got your message and I'll make sure he sees it."
 
 
@@ -448,6 +449,13 @@ class Reception:
             reply, ask, why = WELCOME.format(owner=self.owner), "", None
         if why is not None and why != "silent" and _LOST_THEM.search(said.replace("\u2019", "'")):
             reply, ask, why = PLAIN.format(owner=self.owner), "", None
+        about_him = bool(re.search(rf"\b(?:he|him|his|{re.escape(self.owner)})\b|\b(?:yuko|ako|yake|wapi)\b", said, _I))
+        wants = "?" in said and not re.search(r"\b(?:yo)?u(?:'?re|r)?\b", said, _I) or re.search(r"\b(?:can|could|will|send|give|call|meet|borrow|need|want|when|where|free|number|file)\b", said, _I)
+        if why in ("human", "fact", "state", "promise", "quote", "did", "settled") and not friend and not about_him and not wants and any(t["who"] == "Tiema" for t in person["turns"]):
+            # Banter that went wrong is no question for him.
+            reply, ask, why = GUILTY if why == "human" else MUDDLED, "", None
+            if any(t["text"] == reply for t in person["turns"][-8:]):
+                reply = "ha. fair"
         if why is not None:
             fresh = not any(t["who"] == "Tiema" for t in person["turns"])
         if why is not None and friend and (why in ("human", "length", "workings", "silent") or not ask and why in ("detail", "did")):

@@ -394,3 +394,13 @@ def test_the_owner_keeps_the_whole_chat_and_she_thinks_with_the_end_of_it(tmp_pa
     assert "line number 0." not in made[-1] and "line number 59." in made[-1]
     shown = board.build(owner="Sam", company=False, now={}, focus=None, reception=desk, view="messages", person=board.tag("a"))["people"][0]
     assert shown["turns"][0]["text"] == "line number 0." and len(shown["turns"]) == 120
+
+
+def test_banter_that_goes_wrong_is_not_put_to_him(tmp_path):
+    desk, _ = desk_at(tmp_path, "lol", ask="")
+    desk.hear("a", ["hey"], "Brian")
+    desk.think = lambda p: json.dumps({"reply": "I'm a real person, he's asleep", "ask": ""})
+    reply, new = desk.hear("a", ["u r a hardware 😕?🤣"], "Brian")
+    assert "ask him" not in reply.lower() and not new and not desk.waiting()
+    reply, new = desk.hear("a", ["is sam free tonight"], "Brian")
+    assert reply == ASK_FIRST and new                          # a real question still reaches him
