@@ -321,8 +321,8 @@ def no_path_request(text: str, *, able=frozenset()) -> Refusal | None:
 
 
 _TO_FILES = re.compile(r"(?:delete|remove|erase|trash|move|copy|duplicate|zip|unzip|back\s?up)\b", re.I)
-_NOT_THAT_TO_FILES = ("I can't delete, move or copy files, so nothing was touched. "
-                      "I can find one, open it or rename it.")
+_NOT_THAT_TO_FILES = ("I didn't catch which file, so nothing was touched. I do one at a time: "
+                      "\"delete the file\" or \"move\", then its name. I can't copy or zip files.")
 _NOT_UNDERSTOOD = ("I couldn't work out exactly what to do there, so I did nothing. "
                    "Try it shorter, like \"open Firefox\", \"volume 30\" or "
                    "\"remind me at 5 to call mum\".")
@@ -343,7 +343,8 @@ def limits_note(able=frozenset()) -> str:
     if "files" in able:
         limits = limits.replace("change laptop settings, power the laptop off, ", "")
         handled += ("It renames one file when asked, for example \"rename budget.xlsx to budget 2026\". "
-                    "It can't move, copy or delete files, or rename folders or many files at once. "
+                    "It also moves one file to a folder (\"move budget.xlsx to documents\") and trashes one after a yes "
+                    "(\"delete the file budget.xlsx\"). It can't copy files, or change folders or many files at once. "
                     "Never tell the user to ask \"the system\" or \"the program\": they are talking to you, so give the "
                     "words to say to you, or say plainly that you can't. ")
         handled += ("It also reads the battery, storage, memory and heat, switches Wi-Fi and Bluetooth, and locks, "

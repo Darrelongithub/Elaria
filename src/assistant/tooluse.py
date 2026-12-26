@@ -203,7 +203,7 @@ def check(commands: list[str], said: str, parse) -> tuple[list, bool] | None:
         step = made[0]
         do = step.args.get("do", "")
         # Which app, level or button is visible and undoable; free text is not.
-        if step.kind in ("remind", "find", "path", "cancel", "whatsapp", "url", "rename") or (
+        if step.kind in ("remind", "find", "path", "cancel", "whatsapp", "url", "rename", "move_file", "trash_file") or (
                 step.kind == "screen" and do not in _SCREEN_AT_ONCE):
             if made_up(command, said):
                 return None

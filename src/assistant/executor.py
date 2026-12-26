@@ -483,25 +483,32 @@ class Executor:
 
     # -- undo: journaled reversal, itself undoable (§4.2) ----------------------------
     def rename(self, path: Path, new_name: str) -> str | None:
-        """Give one ordinary file a new name in its own folder, or say why not.
+        """Give one ordinary file a new name in its own folder, or say why not."""
+        if not is_safe_filename(new_name):
+            return "that isn't a name a file can have"
+        return self.place(path, Path(path).with_name(new_name), op="rename")
+
+    def place(self, path: Path, target: Path, *, op: str = "move") -> str | None:
+        """Move one ordinary file to `target`, in a folder that exists, or say why not.
 
         The same journalled move the organiser uses: nothing is overwritten, and
-        the old name goes only once the new one is checked.
+        the old one goes only once the new one is checked. What is in the trash
+        may come out of it, though the trash lives in a protected folder.
         """
         with self._operation_gate():
-            path = Path(path)
-            target = path.with_name(new_name) if is_safe_filename(new_name) else None
-            if target is None:
-                return "that isn't a name a file can have"
-            if is_protected(path, self.protected) or is_protected(target, self.protected):
-                return "that file is on your protected list"
+            path, target = Path(path), Path(target)
+            in_trash = path.parent.resolve() == self.trash_dir.resolve()
+            if (not in_trash and is_protected(path, self.protected)) or is_protected(target, self.protected):
+                return "that is on your protected list"
             if path.is_symlink() or not path.is_file():
                 return "it isn't an ordinary file"
+            if not target.parent.is_dir():
+                return "that folder isn't there"
             if os.path.lexists(target):
-                return f"there's already a file called {new_name} there"
+                return f"there's already a file called {target.name} there"
             if self.store.ops_since((datetime.now(UTC) - timedelta(hours=1)).isoformat()) >= self.max_per_hour:
                 return "I've changed too many files this hour"
-            made = self._journaled_move(path, target, None, sha256_file(path), op="rename")
+            made = self._journaled_move(path, target, None, sha256_file(path), op=op)
             return None if made == "applied" else str(made["reason"])
 
     def undo(self, *, op_id: int | None = None, plan_id: int | None = None,

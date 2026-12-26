@@ -478,11 +478,44 @@ _APP_NAMES = {"browser": ("google-chrome", "firefox", "chromium", "brave"),
               "word": ("libreoffice-writer",), "excel": ("libreoffice-calc",)}
 
 
+def _uses_chrome(argv: list[str]) -> bool:
+    """Would this open something in the owner's own Chrome? One with its own profile folder is another matter."""
+    if any(a.startswith("--user-data-dir") for a in argv):
+        return False
+    return "google-chrome" in " ".join(argv[:2]) or bool(
+        argv[0] in ("xdg-open", "gtk-launch") and re.match(r"https?://|.*\.html?$", argv[-1], _I))
+
+
+def chrome_lost(chrome: Path | None = None, proc: Path = Path("/proc")) -> bool:
+    """Chrome is running, but without the lock that sends a new page to it.
+
+    Opening anything then starts a second Chrome on the same profile, which can
+    damage it (2026-12-26).
+    """
+    if os.path.lexists((chrome or Path.home() / ".config/google-chrome") / "SingletonLock"):
+        return False
+    for line in proc.glob("[0-9]*/cmdline"):
+        try:
+            if line.stat().st_uid != os.getuid():
+                continue
+            ran = line.read_bytes().replace(b"\0", b" ")
+        except OSError:
+            continue
+        if re.match(rb"\S*/google/chrome/chrome(?: |$)", ran) and b"--type=" not in ran and b"--user-data-dir" not in ran:
+            return True
+    return False
+
+
+CHROME_LOST = ("Chrome has lost track of itself, and opening a page now could start a second one on your profile. "
+               "Close every Chrome window, then ask me again.")
+
+
 class Desktop:
     """The machine. Tests replace `run`; nothing else here starts a process."""
 
     def __init__(self, run=run_command, app_dirs=None):
         self.run = run
+        self.chrome_lost = chrome_lost if run is run_command else lambda: False
         data = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
         self.app_dirs = [Path(d) for d in app_dirs] if app_dirs is not None else [
             Path.home() / ".local/share/applications",
@@ -563,6 +596,8 @@ class Desktop:
 
     def launch(self, argv: list[str]) -> str:
         """'' when a new window appeared, 'quiet' when none did, else the error."""
+        if _uses_chrome(argv) and self.chrome_lost():
+            return CHROME_LOST
         before = self.windows()
         if before is not None:
             # Through the compositor: the app must outlive this daemon and must
@@ -758,10 +793,23 @@ _SAME_AS = [(re.compile(rf"^(?:{said})$", _I), means) for said, means in (
 _RENAME = _p(r"(?:rename|change\s+the\s+(?:file\s?)?name\s+of)\s+(?!(?:all|every|each|these|those|them|everything)\b)"
              r"(?:(?:my|the|this)\s+(?:file\s+(?:called\s+|named\s+)?)?(?=\S+\s+\S+\s))?(.+?)\s+(?:to|as|into)\s+(?:be\s+)?(?:called\s+)?(.+)")
 _NAME_BACK = _p(r"(?:rename|name|change)\s+(?:it|that|the\s+(?:file|name))\s+back(?:\s+to\s+(?:what\s+it\s+was|the\s+old\s+name))?|"
-                r"undo\s+(?:the|that)\s+rename|put\s+the\s+(?:old\s+)?name\s+back")
+                r"undo\s+(?:the|that)\s+(?:rename|move|delete)|(?:put|move)\s+(?:it|that|the\s+file)\s+back|restore\s+(?:it|that|the\s+file)|put\s+the\s+(?:old\s+)?name\s+back")
 _NOTHING_ELSE_SINCE = _p(r"undo\s+(?:that|it)|(?:put|change)\s+(?:it|that)\s+back")
 _THAT_ONE = _p(r"(?:it|this|that)(?:\s+(?:file|one))?|(?:the\s+)?file")
 _NTH = _p(r"(?:the\s+)?(first|second|third|1st|2nd|3rd)(?:\s+(?:one|file))?")
+
+
+_EVERYDAY = r"(?:documents?|downloads?|desktop|pictures?|music|videos?)"
+_MOVE_FILE = _p(r"(?:move|put)\s+(?!(?:all|every|each|these|those|them|everything)\b)(?:(?:my|the|this)\s+(?:file\s+(?:called\s+|named\s+)?)?(?=\S+\s+\S+\s))?(.+?)\s+"
+                rf"(?:in|to|into|in\s+to)\s+((?:(?:my|the)\s+)?(?:{_EVERYDAY}(?:\s+folder)?|\S.{{0,60}}?\s+folder))")
+#: It has to say "file" or give an ending: "delete the dentist one" is a reminder.
+_TRASH_FILE = _p(r"(?:delete|trash|bin|erase|remove|throw\s+away)\s+(?!(?:all|every|each|these|those|them|everything)\b)(?:"
+                 r"(?:the|my)?\s*file\s+(?:called\s+|named\s+)?(\S.*?)|((?:this|that|the\s+(?:first|second|third))\s+file)|"
+                 r"(?:(?:the|my)\s+)?(\S.*?)\s+file|(?:(?:the|my)\s+)?(\S.*?\.[a-z][a-z0-9]{1,4}))")
+
+
+def _nth(word: str) -> int:
+    return {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(word.lower(), 2)
 
 
 def _new_name(old: str, said: str) -> tuple[str | None, str]:
@@ -876,13 +924,13 @@ class Desk:
         return [s for p in said if (s := self._parse_one(p)) and s.kind == "remind"
                 and (parse_every(s.args["text"], self.now()) or parse_when(s.args["text"], self.now())[0])][:6]
 
-    _renamed: tuple[str, str] | None = None     # (where the last renamed file is, its old name)
+    _file_change: tuple[str, str] | None = None     # (where the last changed file is, where it was)
     #: (kind, what, when) of the last thing done, for the turn right after it only.
     _just: tuple[str, object, float] | None = None
 
     def take_back(self) -> Result | None:
         """A bare "undo": the rename just made, or None when there wasn't one."""
-        if not (self.enabled and self._just and self._just[0] == "rename"
+        if not (self.enabled and self._just and self._just[0] == "file"
                 and time.monotonic() - self._just[2] < 180):
             return None
         self._just = None
@@ -898,7 +946,7 @@ class Desk:
                 return Step("level", {"what": name, "by": 10 if by > 0 else -10})
             if (m := _BACK_TO.match(ask)) and not re.fullmatch(r"\d+", ask):
                 return Step("level", {"what": name, "to": int(m[1])})
-        if kind == "rename" and _NOTHING_ELSE_SINCE.match(ask):
+        if kind == "file" and _NOTHING_ELSE_SINCE.match(ask):
             return Step("rename", {"back": True})
         if kind == "weather" and (made := weather.follow_up(ask, what)):
             return Step("weather", made)
@@ -937,10 +985,14 @@ class Desk:
             return None
         if after := self._straight_after(ask) or self._straight_after(in_figures(ask)):   # "the water one" is not "1"
             return after
-        if self._renamed and _NAME_BACK.match(ask):
+        if self._file_change and _NAME_BACK.match(ask):
             return Step("rename", {"back": True})
         if m := _RENAME.match(ask):
             return Step("rename", {"which": m[1].strip(" \"'“”"), "to": m[2]})
+        if m := _MOVE_FILE.match(ask):
+            return Step("move_file", {"which": m[1].strip(" \"'“”"), "to": m[2]})
+        if m := _TRASH_FILE.match(ask):
+            return Step("trash_file", {"which": next(g for g in m.groups() if g).strip(" \"'“”")})
         if made := laptop.parse(ask):
             return Step("laptop", {"do": made[0], **made[1]})
         if made := handy.parse(ask, bool(self.screen)):
@@ -1642,7 +1694,7 @@ class Desk:
             return Result(f"{name} is open.")
         if problem == "quiet":
             return Result(f"Started {name}. No new window yet; it may be in one already open.")
-        return Result(f"{name} didn't open: {problem[:100]}", False)
+        return Result(f"{name} didn't open: {problem if problem == CHROME_LOST else problem[:100]}", False)
 
     #: (when, name, window addresses) of the file or folder she last opened.
     _file_last: tuple[float, str, list[str]] | None = None
@@ -1787,73 +1839,144 @@ class Desk:
 
     def _do_rename(self, which: str = "", to: str = "", back: bool = False):
         """One file, in the folder it's already in. A sure match is done; a guess is asked."""
-        if self.executor is None:
-            return Result("I can't rename files right now.", False)
         if back:
-            if not self._renamed:
-                return Result("I haven't renamed anything to change back.", False)
-            path, to = self._renamed
-            return self._rename({"path": path, "name": Path(path).name}, to)
+            return self._put_back()
+        return self._with_file(which, lambda f: self._rename(f, to), f"rename {{}} to {to}")
+
+    def _do_move_file(self, which: str, to: str):
+        folder, why = self._folder_called(to)
+        if folder is None:
+            return Result(why, False)
+        return self._with_file(which, lambda f: self._place_file(f, folder / f["name"]),
+                               f"move {{}} to {self._place(str(folder / 'x'))}")
+
+    def _do_trash_file(self, which: str):
+        """Always asked first, and never gone for good: it can be put back."""
+        return self._with_file(which, self._trash_file, "put {} in my trash", always=True)
+
+    def _with_file(self, which: str, act, doing: str, *, always: bool = False) -> Result:
+        """Find the one file meant and `act` on it, asking when it isn't certain."""
+        if self.executor is None:
+            return Result("I can't change files right now.", False)
         if (m := _NTH.match(which)) and self._shown:
-            nth = {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(m[1].lower(), 2)
+            nth = _nth(m[1])
             if nth >= len(self._shown):
                 return Result("I didn't show you that many.", False)
-            return self._rename(self._shown[nth], to)
-        if _THAT_ONE.match(which):
+            found = [self._shown[nth]]
+            sure = True
+        elif _THAT_ONE.match(which):
             if not self._shown:
-                return Result(f"Which file? Say \"rename\", its name, then \"to {to}\".", False)
-            # What "it" was may have been a while ago.
-            return self._which_to_rename(self._shown, to)
-        index = self.index.ensure(5)
-        found = index.find(which)
-        same = [f for f in found if which.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
-        if not found:
-            return Result(f"No file has a name like \"{which}\", so I renamed nothing.", False)
-        if len(same) == 1:
-            return self._rename(same[0], to)
-        return self._which_to_rename(same or found, to)
-
-    def _which_to_rename(self, found: list[dict], to: str):
+                return Result("Which file? Say it again with its name.", False)
+            found, sure = self._shown, False        # what "it" was may be a while ago
+        else:
+            found = self.index.ensure(5).find(which)
+            same = [f for f in found if which.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
+            if not found:
+                return Result(f"No file has a name like \"{which}\", so I changed nothing.", False)
+            found, sure = same or found, len(same) == 1
+        if sure and not always:
+            return act(found[0])
         self._shown = found = found[:3]
+
+        def ask(item):
+            question = doing.format(f"{item['name']} in {self._place(item['path'])}")
+            return self._confirm(f"{question[0].upper()}{question[1:]}?{' I can put it back.' if always else ''}",
+                                 lambda: act(item))
         if len(found) == 1:
-            return self._confirm(f"Rename {found[0]['name']} in {self._place(found[0]['path'])} to {to}?",
-                                 lambda: self._rename(found[0], to))
+            return ask(found[0])
 
         def chosen(said: str):
             words = _TAIL.sub("", said)
-            if m := _NTH.match(words):
-                nth = {"first": 0, "1st": 0, "second": 1, "2nd": 1}.get(m[1].lower(), 2)
-                hits = found[nth:nth + 1]
-            else:
-                hits = [f for f in found if words.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
-            return self._rename(hits[0], to) if len(hits) == 1 else Result("I couldn't tell which one, so I renamed nothing.", False)
+            hits = found[_nth(m[1]):][:1] if (m := _NTH.match(words)) else [
+                f for f in found if words.lower() in (f["name"].lower(), Path(f["name"]).stem.lower())]
+            if len(hits) != 1:
+                return Result("I couldn't tell which one, so I changed nothing.", False)
+            return ask(hits[0]) if always else act(hits[0])
         listed = "; ".join(f"{f['name']} in {self._place(f['path'])}" for f in found)
         self._waiting = (time.monotonic(), None, chosen)
         return Result(f"Which one: {listed}? Say the first, the second and so on.", asked=True)
 
-    def _rename(self, item: dict, to: str):
-        path = Path(item["path"])
+    def _folder_called(self, said: str) -> tuple[Path | None, str]:
+        """A folder of the owner's by name: an everyday one, or one inside those."""
+        said = re.sub(r"^(?:my|the)\s+|\s+folder$", "", said.strip(), flags=_I).strip()
+        everyday = [self.home / name for name in _FOLDERS if (self.home / name).is_dir()]
+        for folder in everyday:
+            if said.lower().rstrip("s") == folder.name.lower().rstrip("s"):
+                return folder, ""
+        inside = [p for top in everyday for shape in ("*", "*/*") for p in top.glob(shape)
+                  if p.name.casefold() == said.casefold() and p.is_dir() and not p.is_symlink() and not p.name.startswith(".")]
+        if len(inside) == 1:
+            return inside[0], ""
+        return None, (f"There's more than one folder called {said}, so I moved nothing." if inside
+                      else f"I can't find a folder called {said}, so I moved nothing.")
+
+    def _left_alone(self, path: Path) -> Result | None:
         if path.is_dir():
-            return Result("I only rename files, not folders or projects.", False)
+            return Result("I only do that to files, not folders or projects.", False)
         if path.suffix.lower() in (".part", ".crdownload"):
             return Result(f"{path.name} is still downloading, so I left it.", False)
+        return None
+
+    def _rename(self, item: dict, to: str):
+        path = Path(item["path"])
+        if no := self._left_alone(path):
+            return no
         name, note = _new_name(path.name, to)
         if name is None:
             return Result("That isn't a name a file can have, so I renamed nothing.", False)
         if name == path.name:
             return Result(f"It's already called {name}.")
+        return self._place_file(item, path.with_name(name), f"Renamed {path.name} to {name}.{note}", "rename")
+
+    def _place_file(self, item: dict, target: Path, said: str = "", op: str = "move"):
+        path = Path(item["path"])
+        if no := self._left_alone(path):
+            return no
+        if path == target:
+            return Result(f"{path.name} is already there.")
         try:
-            wrong = self.executor.rename(path, name)
+            wrong = self.executor.place(path, target, op=op)
         except (OSError, RuntimeError):
             wrong = "something else is using it"
-        made = path.with_name(name)
-        if wrong or path.exists() or not made.is_file():
-            return Result(f"I didn't rename {path.name}: {wrong or 'the new name never appeared'}.", False)
-        self.index.built = 0.0          # the old name is still in there
-        self._renamed = (str(made), path.name)
-        self._shown = [{"name": name, "path": str(made), "kind": "file"}]
-        self._just = ("rename", name, time.monotonic())
-        return f"Renamed {path.name} to {name}.{note}"
+        if wrong or path.exists() or not target.is_file():
+            return Result(f"I didn't {op} {path.name}: {wrong or 'it never appeared'}.", False)
+        self._changed(target, path)
+        return said or f"Moved {target.name} to {self._place(str(target))}."
+
+    def _trash_file(self, item: dict):
+        path = Path(item["path"])
+        if no := self._left_alone(path):
+            return no
+        if path.is_symlink() or is_protected(path, self.executor.protected):
+            return Result("I leave that kind of file alone.", False)
+        try:
+            made = self.executor.trash(path)["trashed_as"]
+        except (OSError, RuntimeError):
+            made = None
+        if not made or path.exists() or not Path(made).is_file():
+            return Result(f"I couldn't trash {path.name}, so it's still there.", False)
+        self._changed(Path(made), path)
+        self._shown = []
+        return f"{path.name} is in my trash. Say \"put it back\" if you want it."
+
+    def _changed(self, now: Path, was: Path) -> None:
+        self.index.built = 0.0          # it still has the old place
+        self._file_change = (str(now), str(was))
+        self._shown = [{"name": now.name, "path": str(now), "kind": "file"}]
+        self._just = ("file", now.name, time.monotonic())
+
+    def _put_back(self):
+        if self.executor is None or not self._file_change:
+            return Result("I haven't changed a file to put back.", False)
+        now, was = map(Path, self._file_change)
+        try:
+            wrong = self.executor.place(now, was)
+        except (OSError, RuntimeError):
+            wrong = "something else is using it"
+        if wrong or not was.is_file():
+            return Result(f"I couldn't put {was.name} back: {wrong or 'it never appeared'}.", False)
+        self._changed(was, now)
+        return f"{was.name} is back in {self._place(str(was))}."
 
     def _do_latest(self, what: str, open: bool = False):
         index = self.index.ensure(5 if open else 30)

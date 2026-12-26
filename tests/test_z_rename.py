@@ -146,7 +146,7 @@ def test_past_the_top_changes_nothing(desk, said):
 
 def test_she_knows_she_can_and_what_she_cannot():
     note = limits_note({"files"})
-    assert "renames one file" in note and "rename, copy" not in note and "delete files" in note
+    assert "renames one file" in note and "rename, copy" not in note and "copy files" in note
 
 
 def test_in_kiswahili():
@@ -166,4 +166,59 @@ def test_a_bare_undo_takes_back_only_what_was_just_done(desk):
 def test_deleting_is_refused_in_plain_words():
     from assistant.honesty import no_path_request
     said = no_path_request("delete the zebra list file", able={"files"}).reply
-    assert "can't delete" in said and "rename" in said
+    assert "nothing was touched" in said and "delete the file" in said
+
+
+@pytest.mark.parametrize("said", ["move cv to documents", "move my cv into my documents folder", "put cv.pdf in documents"])
+def test_a_file_moves_to_a_folder_and_back(desk, said):
+    old = desk.home / "Downloads" / "cv.pdf"
+    old.write_text("mine")
+    assert desk.handle(said).ok and (desk.docs / "cv.pdf").read_text() == "mine" and not old.exists()
+    assert desk.handle("put it back").ok and old.read_text() == "mine"
+
+
+def test_a_move_finds_a_folder_inside_and_refuses_what_it_cannot(desk):
+    (desk.docs / "School Work").mkdir()
+    old = _put(desk, "cv.pdf")
+    assert not desk.handle("move cv to the nowhere folder").ok and old.exists()
+    assert desk.handle("move cv to the school work folder").ok and (desk.docs / "School Work" / "cv.pdf").exists()
+    _put(desk, "cv.pdf", "another")
+    (desk.home / "Downloads" / "cv.pdf").write_text("third")
+    desk.handle("move cv to downloads")
+    assert (desk.home / "Downloads" / "cv.pdf").read_text() == "third"
+
+
+@pytest.mark.parametrize("said", ["delete the cv file", "delete the file called cv", "delete cv.pdf", "trash my cv.pdf"])
+def test_deleting_always_asks_and_can_be_put_back(desk, said):
+    old = _put(desk, "cv.pdf", "mine")
+    made = desk.handle(said)
+    assert made.asked and old.exists()
+    assert desk.handle("yes").ok and not old.exists()
+    assert desk.handle("undo that").ok and old.read_text() == "mine"
+
+
+def test_no_leaves_the_file(desk):
+    old = _put(desk, "cv.pdf")
+    desk.handle("delete cv.pdf")
+    desk.handle("no")
+    assert old.exists() and desk.handle("yes") is None or old.exists()
+
+
+def test_choosing_which_to_delete_still_asks(desk):
+    for name in ("essay history.txt", "essay biology.txt"):
+        _put(desk, name)
+    assert desk.handle("delete the essay file").asked
+    assert desk.handle("the first one").asked and len(list(desk.docs.iterdir())) == 2
+    assert desk.handle("yes").ok and len(list(desk.docs.iterdir())) == 1
+
+
+@pytest.mark.parametrize("said", ["delete the dentist reminder", "remove milk from my shopping list", "delete everything", "delete all my files",
+                                  "delete my last note", "move firefox to workspace 2", "put some music on", "delete that email", "move all my files to documents"])
+def test_other_things_are_not_file_work(desk, said):
+    assert not any(s.kind in ("trash_file", "move_file", "rename") for s in desk.parse(said) or []), said
+
+
+def test_a_job_never_moves_or_deletes(desk):
+    old = _put(desk, "cv.pdf")
+    for said in ("delete cv.pdf", "move cv to downloads"):
+        assert not desk.for_job(said, desk.docs).ok and old.exists() and not desk.expecting()

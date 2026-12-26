@@ -8296,7 +8296,7 @@ class Daemon:
         if intent.kind == "undo" and not intent.argument:
             # Only the thing just done; anything older has to be named.
             made = await asyncio.to_thread(self.desk.take_back)
-            return (made.text if made else "Undo what? Right after I rename a file I can change it back. "
+            return (made.text if made else "Undo what? Right after I rename, move or delete a file I can put it back. "
                     "I can also cancel a reminder if you name it."), "local-intent", None
         if intent.kind == "undo":
             result = await self._undo({"since": intent.argument} if intent.argument else {})

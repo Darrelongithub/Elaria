@@ -139,3 +139,32 @@ def test_chrome_is_never_started_where_it_cannot_find_itself(tmp_path, monkeypat
 
 def test_the_daemon_wakes_no_profiles():
     assert "wake=mailbox.wake_profiles" not in (Path(mailbox.__file__).parent / "daemon.py").read_text()
+
+
+def test_a_running_chrome_without_its_lock_is_noticed(tmp_path):
+    from assistant.desk import chrome_lost
+    proc = tmp_path / "proc"
+    for pid, line in (("1", b"/opt/google/chrome/chrome --type=renderer"), ("2", b"/opt/google/chrome/chrome\0--user-data-dir=/x"),
+                      ("3", b"python3\0/opt/google/chrome/chrome")):
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(line)
+    assert not chrome_lost(tmp_path, proc)              # none of those is the owner's Chrome
+    (proc / "4").mkdir()
+    (proc / "4" / "cmdline").write_bytes(b"/opt/google/chrome/chrome\0")
+    assert chrome_lost(tmp_path, proc)
+    (tmp_path / "SingletonLock").symlink_to("laptop-4")
+    assert not chrome_lost(tmp_path, proc)
+
+
+@pytest.mark.parametrize(("argv", "stopped"), [
+    (["google-chrome", "https://mail.google.com"], True), (["xdg-open", "https://youtube.com"], True),
+    (["gtk-launch", "google-chrome"], True), (["xdg-open", "/home/x/page.html"], True),
+    (["xdg-open", "/home/x/cv.pdf"], False), (["gtk-launch", "spotify"], False),
+    (["google-chrome", "--user-data-dir=/x", "--app=https://a.b"], False)])
+def test_nothing_is_opened_in_a_chrome_that_lost_its_lock(argv, stopped):
+    from assistant.desk import CHROME_LOST, Desktop
+    ran = []
+    desktop = Desktop(run=lambda a, *_, **__: (ran.append(a), (1, ""))[1], app_dirs=[])
+    desktop.chrome_lost = lambda: True
+    said = desktop.launch(argv)
+    assert (said == CHROME_LOST) is stopped and bool(ran) is not stopped
