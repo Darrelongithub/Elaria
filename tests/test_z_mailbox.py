@@ -97,3 +97,45 @@ def test_the_extension_can_only_read_gmail():
     assert may.match("/mail/u/1/feed/atom") and may.match("/mail/u/0/") and may.match("/mail/u/0/?ui=2&ik=ab12cd34ef&view=pt&search=all&permmsgid=msg-f:1799999999999999999")
     for bad in ("/mail/u/0/?ui=2&act=tr", "/mail/u/0/?logout", "/mail/u/0/feed/atom?x", "//evil.example/", "/mail/u/0/?ui=2&ik=ab12cd34ef&view=up&act=dl"):
         assert not may.match(bad)
+
+
+async def test_what_was_last_read_outlives_chrome(tmp_path, monkeypatch):
+    async with two(tmp_path) as (box, asked):
+        assert [one.body for one in (await box.unread(whole=True, patient=True))[0]] == ["Meet at 8:30"]
+        read = len(asked)
+        assert (await box.unread(whole=True))[0][0].body == "Meet at 8:30"
+        assert all(p.endswith("/feed/atom") for p in asked[read:])         # its body was kept
+    for _ in range(100):
+        if not box.profiles:
+            break
+        await asyncio.sleep(0.01)
+    letters, held, missing = await box.unread(whole=True)
+    assert [one.body for one in letters] == ["Meet at 8:30"] and held == 3 and missing == ["gone@gmail.com"]
+    assert list(box.stale) == ["me@school.example"]
+    monkeypatch.setattr(mailbox.Mailbox, "KEEP_S", -1.0)
+    assert (await box.unread())[2] == ["me@school.example", "gone@gmail.com"] and not box.stale
+
+
+async def test_a_sleeping_profile_is_not_waited_for_once_its_mail_is_known(tmp_path, monkeypatch):
+    monkeypatch.setattr(mailbox.Mailbox, "KNOWN_S", 0.05)
+    box = Mailbox(tmp_path / "m", ["me@school.example"], wake=lambda: True)
+    box._kept["me@school.example"] = (mailbox.time.time(), (0, []))
+    got = await asyncio.wait_for(box.unread(whole=True), 1.0)
+    assert got == ([], 0, []) and "me@school.example" in box.stale
+
+
+def test_chrome_is_never_started_where_it_cannot_find_itself(tmp_path, monkeypatch):
+    ran = []
+    monkeypatch.setattr(mailbox.shutil, "which", lambda name: "/usr/bin/google-chrome")
+    monkeypatch.setattr(mailbox.subprocess, "run", lambda *a, **k: ran.append(a))
+    monkeypatch.setattr(mailbox, "profiles_with_it", lambda chrome: ["Profile 1"])
+    (tmp_path / "SingletonLock").symlink_to("Laptop-1")
+    (tmp_path / "SingletonSocket").symlink_to(tmp_path / "hidden" / "SingletonSocket")
+    assert mailbox.wake_profiles(tmp_path) is False and not ran
+    (tmp_path / "hidden").mkdir()
+    (tmp_path / "hidden" / "SingletonSocket").write_text("")
+    assert mailbox.wake_profiles(tmp_path) is True and len(ran) == 1
+
+
+def test_the_daemon_wakes_no_profiles():
+    assert "wake=mailbox.wake_profiles" not in (Path(mailbox.__file__).parent / "daemon.py").read_text()

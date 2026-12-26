@@ -284,7 +284,7 @@ def solve(text: str, now: datetime | None = None) -> str | None:
         return there
     figures = in_figures(raw)
     ask = _ASK.sub("", figures, count=1)
-    if (value := _sum(ask)) is not None:
+    if (value := _sum(ask)) is not None and abs(value) < Decimal(10) ** 20:
         return f"{say(value)}."
     plain = ask.rstrip(" ?.!")
     if m := re.fullmatch(r"(?:the\s+)?square root of (\d{1,12})", plain, _I):

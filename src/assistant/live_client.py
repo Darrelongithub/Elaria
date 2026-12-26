@@ -60,6 +60,8 @@ COMMAND_WORDS = (
     "close it", "close that", "lock the laptop", "lock my laptop", "shopping list", "to-do list", "take a screenshot",
     "make a note", "a bit louder", "a bit quieter", "half past", "quarter past", "quarter to", "who scored", "who won",
     "Bitcoin", "shillings", "who texted me", "what's on my screen", "write me", "set it back to",
+    # "Unaendeleaje?" came through as "unendaji" (2026-12-26). Never "mambo" alone: it took over "mum was here".
+    "unaendeleaje", "habari", "habari za leo", "mambo vipi", "niaje", "asante", "saa ngapi", "nikumbushe", "niambie", "zima", "fungua",
 )
 
 

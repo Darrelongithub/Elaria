@@ -59,9 +59,14 @@ async def test_talk_between_people_gets_no_answer_aloud(her, monkeypatch):
 
     monkeypatch.setattr(her, "_generate", generate)
     monkeypatch.setattr(her, "_maybe_speak_reply", speak)
-    got = await her._ask({"text": "Wamkelekile buye ngo ndimamkele", "speak": True})
+    got = await her._ask({"text": "Wamkelekile buye ngo ndimamkele", "speak": True, "session_id": "wake-1"})
     assert "WAS THAT FOR YOU" in prompts[-1]
     assert got["via"] == "local-not-for-her" and spoken == [False]
+    # Her name in it, or typed or texted: it was for her, so she says she missed it.
+    for how in ({"text": "Elaria, unendaji", "session_id": "wake-1"}, {"text": "Wamkelekile buye"}):
+        got = await her._ask({**how, "speak": True})
+        assert got["via"] == "local-not-caught" and "Say it again" in got["reply"]
+    assert "WAS THAT FOR YOU" not in prompts[-1] and spoken[1:] == [True, True]
 
 
 def test_an_inbox_opens_where_it_is_signed_in(her, tmp_path):

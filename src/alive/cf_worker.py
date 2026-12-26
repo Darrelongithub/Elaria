@@ -33,6 +33,7 @@ applies the same phone-number redaction as ``alive.journal``).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -505,6 +506,13 @@ async def _finish_committed(message_id: str, deps: CFDeps, now: datetime) -> Non
              error=str(exc), at=iso_z(now))
 
 
+async def _show_typing(message_id: str, deps: CFDeps, now: datetime) -> None:
+    try:
+        await asyncio.wait_for(deps.transport.show_typing(message_id), 4)
+    except Exception as exc:
+        _log(deps, "typing_not_shown", level="warn", error=type(exc).__name__, at=iso_z(now))
+
+
 async def push_unpushed(deps: CFDeps, now: datetime, limit: int = 100) -> dict:
     pushed = failed = 0
     for row in await deps.store.unpushed_envelopes(limit=limit):
@@ -620,7 +628,9 @@ async def _handle_cf_message(message: dict, deps: CFDeps, now: datetime) -> dict
 
     # Committed. From here nothing turns into a 5xx; the sweep finishes
     # anything deferred.
-    await _finish_committed(message_id, deps, now)
+    # The laptop is awake and will word the answer: show that at once, alongside.
+    waiting = acceptance.created and commit.envelope is not None and (bool(commit.reply_wait_s) or accepted_reply is None)
+    await asyncio.gather(_finish_committed(message_id, deps, now), *([_show_typing(message_id, deps, now)] if waiting else []))
     if not acceptance.created:
         return {"outcome": "duplicate"}
     if (acceptance.created and commit.envelope is not None

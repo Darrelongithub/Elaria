@@ -1055,7 +1055,7 @@ class SpeechService:
                       else f"{why}; a local listener {detail}")
 
     def _render_one(self, client, text: str) -> tuple[dict, bool, str]:
-        audio = client.generate_voice(text, correlation_id="voice")
+        audio = self._take_parts(client, [text])[0]
         ok, why = self._render_verdict(text, audio)
         if not ok and self._can_retry_render(audio):
             # One more take: a refused render is nearly always bad luck, and
@@ -1091,6 +1091,8 @@ class SpeechService:
     #: A part this far behind the first one is asked for again. One in eight
     #: stalled for 16 s when measured; the others took three.
     LAGGARD_S = 2.5
+    #: Nothing back by now: half take 2.3 s, one in ten over 3, the worst 12.
+    STALLED_S = 3.2
 
     def _take_parts(self, client, parts: list[str]) -> list[dict]:
         """Every part at once. A straggler gets a second try, and the first back wins."""
@@ -1101,7 +1103,7 @@ class SpeechService:
 
         try:
             tries = [[ask(part)] for part in parts]
-            wait([t[0] for t in tries], return_when=FIRST_COMPLETED)
+            wait([t[0] for t in tries], timeout=self.STALLED_S, return_when=FIRST_COMPLETED)
             wait([t[0] for t in tries], timeout=self.LAGGARD_S)
             for part, mine in zip(parts, tries, strict=True):
                 if not mine[0].done():

@@ -274,3 +274,54 @@ def test_writing_a_message_is_not_sending_one():
 def test_asked_for_words(said, words):
     from assistant import tooluse
     assert tooluse.words_only(said) is words
+
+
+def test_close_it_means_the_folder_just_opened(real, tmp_path, monkeypatch):
+    (tmp_path / "Trips").mkdir(exist_ok=True)
+    open_now, ran = {"0xa1"}, []
+
+    class Screen:
+        made = []
+
+        def folder_opener(self): return "dolphin"
+        def windows(self): return set(open_now)
+        def launch(self, argv):
+            ran.append(argv)
+            open_now.add("0xb2")
+            self.made = ["0xb2"]
+            return ""
+
+        def close(self, windows):
+            open_now.difference_update(windows)
+            return 0
+
+    monkeypatch.setattr(real, "desktop", Screen())
+    assert real._do_path(str(tmp_path / "Trips"), "Trips").text == "Trips is open."
+    step = real.parse("close it")[0]
+    assert ran == [["dolphin", str(tmp_path / "Trips")]] and step.kind == "close_shown"
+    assert real._do_close_shown(**step.args) == "Trips is closed." and open_now == {"0xa1"}
+    assert real._file_last is None
+
+
+def test_a_terminal_is_not_a_place_to_see_a_folder(monkeypatch):
+    from assistant.desk import Desktop
+
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/thunar" if name == "thunar" else None)
+    assert Desktop(run=lambda *a: (0, "kitty-open.desktop"), app_dirs=[]).folder_opener() == "thunar"
+    assert Desktop(run=lambda *a: (0, "org.gnome.Nautilus.desktop"), app_dirs=[]).folder_opener() == "xdg-open"
+
+
+def test_a_page_of_blanks_does_not_hold_her_up(real):
+    import time
+
+    began = time.perf_counter()
+    for start in ("next", "move", "tell"):
+        real.parse(start + " " * 9000 + "x")
+    assert real.parse("open " + "a" * 5000) is None and time.perf_counter() - began < 1
+
+
+@pytest.mark.parametrize("said", ["remind me at 5pm and 6pm to stretch", "remind me to stretch at 5pm and at 6pm"])
+def test_two_times_are_two_reminders(real, said):
+    real.handle(said)
+    held = real.store.reminders()
+    assert [r["text"] for r in held] == ["stretch", "stretch"] and held[1]["due"] - held[0]["due"] == 3600

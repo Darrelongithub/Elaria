@@ -20,6 +20,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -130,12 +131,21 @@ def doors(names: dict, chrome: Path | None = None) -> dict[str, list[str]]:
     return found
 
 
+def chrome_open(chrome: Path | None = None) -> bool:
+    return os.path.lexists((chrome or Path.home() / ".config/google-chrome") / "SingletonLock")
+
+
 def wake_profiles(chrome: Path | None = None) -> bool:
     """Load those profiles without a window: a closed profile's extensions sleep.
     Only when Chrome is already running; she doesn't start it behind their back."""
     chrome = chrome or Path.home() / ".config/google-chrome"
     program = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
-    if program is None or not os.path.lexists(chrome / "SingletonLock"):
+    if program is None or not chrome_open(chrome):
+        return False
+    # Chrome finds its running self through a socket in /tmp. Started where that
+    # can't be seen, as in the daemon's private /tmp, it takes the lock away and a
+    # second Chrome can open on the same profile (2026-12-26).
+    if not (chrome / "SingletonSocket").exists():
         return False
     woken = False
     for name in profiles_with_it(chrome):
@@ -151,6 +161,8 @@ class Mailbox:
 
     WAIT_S = 20.0
     WAKE_TRIES = 8
+    #: How long to look when the last look can answer; how long that stays worth saying.
+    KNOWN_S, LOOK_S, KEEP_S = 6.0, 12.0, 18 * 3600.0
     WHOLE = 16              # as many as are read in full, newest first
 
     def __init__(self, line: Path, wanted=(), *, personal: Callable[[str], bool] = lambda text: False,
@@ -164,6 +176,11 @@ class Mailbox:
         self._number = 0
         self._where: dict[str, tuple[asyncio.StreamWriter, int]] = {}
         self._keys: dict[str, str] = {}
+        #: What each account last held, for when Chrome is closed. In memory only.
+        self._kept: dict[str, tuple[float, tuple[int, list[Letter]]]] = {}
+        self._bodies: dict[tuple[str, str], Letter] = {}
+        #: Accounts last answered from what was kept, and since when.
+        self.stale: dict[str, float] = {}
 
     @property
     def profiles(self) -> int:
@@ -233,7 +250,9 @@ class Mailbox:
 
     async def _whole(self, one: Letter) -> Letter:
         """With what it says in full. The print view leaves it unread; private lines are dropped."""
-        if one.account not in self._where or not one.number:
+        if (before := self._bodies.get((one.account, one.number))) is not None:
+            return before
+        if one.account not in self._where or not one.number or one.account in self.stale:
             return one
         profile, n = self._where[one.account]
         for _ in range(2):                  # a key kept from before may have changed
@@ -248,17 +267,35 @@ class Mailbox:
                 break
             self._keys.pop(one.account, None)
         lines = [line for line in read_letter(page).split("\n") if not _HELD.search(line) and not self.personal(line)]
-        return replace(one, body="\n".join(lines)[:_BODY_MOST])
+        read = replace(one, body="\n".join(lines)[:_BODY_MOST])
+        if read.body:
+            self._bodies[one.account, one.number] = read
+            while len(self._bodies) > 60:
+                self._bodies.pop(next(iter(self._bodies)))
+        return read
 
-    async def unread(self, *, whole: bool = False) -> tuple[list[Letter], int, list[str]]:
+    async def unread(self, *, whole: bool = False, patient: bool = False) -> tuple[list[Letter], int, list[str]]:
         """(what may be read, how many were held back, accounts that couldn't be reached)."""
-        every = await self._all() if self.wanted else {}
-        if any(a not in every for a in self.wanted) and await asyncio.to_thread(self.wake):
-            for _ in range(self.WAKE_TRIES):
-                await asyncio.sleep(1)
-                every |= await self._all()
-                if all(a in every for a in self.wanted):
-                    break
+        every: dict[str, tuple[int, list[Letter]]] = {}
+
+        async def look() -> None:
+            every.update(await self._all() if self.wanted else {})
+            if any(a not in every for a in self.wanted) and await asyncio.to_thread(self.wake):
+                for _ in range(self.WAKE_TRIES):
+                    await asyncio.sleep(1)
+                    every.update(await self._all())
+                    if all(a in every for a in self.wanted):
+                        break
+
+        # With something kept to fall back on, nobody waits for a sleeping profile.
+        known = all(a in self._kept for a in self.wanted)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(None if patient else self.KNOWN_S if known else self.LOOK_S):
+                await look()
+        self._kept.update({a: (time.time(), every[a]) for a in self.wanted if a in every})
+        self.stale = {a: self._kept[a][0] for a in self.wanted if a not in every and a in self._kept
+                      and time.time() - self._kept[a][0] < self.KEEP_S}
+        every.update({a: self._kept[a][1] for a in self.stale})
         letters = [one for a in self.wanted for one in every.get(a, (0, []))[1]]
         clear = [one for one in letters if not self.private(one)]
         if whole:

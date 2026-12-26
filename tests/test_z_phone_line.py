@@ -217,3 +217,18 @@ async def test_nothing_from_home_goes_into_a_whatsapp_chat(config):
     assert await d._phone_chat("hello") == "Hey."
     assert "purple" not in seen[0] and "talking on whatsapp" in seen[0]
     d.store.close()
+
+
+def test_typing_shows_only_while_the_laptop_is_there_to_answer(line):
+    write(line, "remind me to stretch tomorrow at 9am", "wamid.t1")
+    assert line.env.http.typing == []                       # off: the plain line went at once
+    line.line.tick()
+    write(line, "what reminders do i have", "wamid.t2")
+    write(line, "is he free", "wamid.t3", sender="+254799999999")
+    assert line.env.http.typing == ["wamid.t2", "wamid.t3"]
+    write(line, "what reminders do i have", "wamid.t2")     # delivered twice by Meta
+    assert line.env.http.typing == ["wamid.t2", "wamid.t3"]
+    line.env.http.typing_fails = True
+    write(line, "what reminders do i have", "wamid.t4")
+    line.line.tick()
+    assert "stretch" in line.env.http.texts[-1].lower()

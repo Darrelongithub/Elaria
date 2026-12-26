@@ -25,7 +25,7 @@ FRESH_S = 120
 AWAKE_S = 60
 SEEN = "laptop_seen"
 #: How long to hold the laptop's question open for a message, and between looks.
-HOLD_S, LOOK_S = 6.0, 0.6
+HOLD_S, LOOK_S = 6.0, 0.3
 _READS = frozenset({"inbox", "reminder_log", "heartbeat", "receipts", "commitments"})
 _WRITES = frozenset({"receipts", "commitments"})
 _DROPS = frozenset({"inbox", "reminder_log", "receipts", "commitments"})

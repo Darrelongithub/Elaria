@@ -189,11 +189,17 @@ class FakeMetaHTTP:
 
     def __init__(self):
         self.calls = []
+        self.typing, self.typing_fails = [], False
         self.failures = []  # exceptions (or callables) raised on next calls
         self.status_sequence = []  # (status, payload) returned on next calls
         self.lock = threading.Lock()
 
     async def __call__(self, method, url, headers, body):
+        if "typing_indicator" in body:              # a signal, not a message
+            self.typing.append(body["message_id"])
+            if self.typing_fails:
+                raise OSError("no")
+            return 200, {"success": True}
         with self.lock:
             self.calls.append((method, url, dict(headers), dict(body)))
             n = len(self.calls)

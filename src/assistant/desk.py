@@ -23,6 +23,7 @@ import os
 import pwd
 import re
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -549,6 +550,16 @@ class Desktop:
                 return 0
         return len(left)
 
+    #: Addresses of the windows the last launch opened.
+    made: list[str] = []  # noqa: RUF012 - replaced, never changed in place
+
+    def folder_opener(self) -> str:
+        """What shows a folder. Some terminals claim folders, and open a shell in them."""
+        code, out = self.run(["xdg-mime", "query", "default", "inode/directory"])
+        if code == 0 and re.search(r"kitty|foot|alacritty|wezterm|ghostty|konsole|terminal", out, _I):
+            return next((app for app in ("dolphin", "nautilus", "thunar", "nemo", "pcmanfm") if shutil.which(app)), "xdg-open")
+        return "xdg-open"
+
     def launch(self, argv: list[str]) -> str:
         """'' when a new window appeared, 'quiet' when none did, else the error."""
         before = self.windows()
@@ -563,6 +574,7 @@ class Desktop:
                 time.sleep(0.2)
                 after = self.windows()
                 if after and after - before:
+                    self.made = sorted(after - before)
                     return ""
             return "quiet"
         env = session_env()
@@ -584,6 +596,9 @@ class Desktop:
 
 
 # -- requests -------------------------------------------------------------------
+
+_TWO_TIMES = re.compile(r"\b(?:at\s+)?(\d{1,2}(?::\d\d)?\s*[ap]\.?m\b\.?)\s*(?:,\s*)?and\s+(?:again\s+)?(?:at\s+)?(\d{1,2}(?::\d\d)?\s*[ap]\.?m\b\.?)", _I)
+
 
 @dataclass
 class Step:
@@ -784,6 +799,11 @@ class Desk:
 
     def parse(self, text: str) -> list[Step] | None:
         """The steps of a request, or None if any part is not ours."""
+        # Long runs of blanks held the patterns below for 25 s, and a pasted page
+        # is something to talk about, not a command.
+        text = re.sub(r"\s{4,}", " ", str(text or ""))
+        if len(text) > 4000:
+            return None
         text = re.sub(r"^(.*?)\b(?:find|locate)\s+(?:me\s+)?(.+?)\s+and\s+open\s+(?:it|them)\b",
                       r"\1open \2", text, flags=_I)
         if self.screen and not re.search(r"[\"“]", text):
@@ -794,6 +814,11 @@ class Desk:
                 return steps
         if found := self._reminders_among(text):
             return found
+        # "At 5pm and 6pm": two reminders, not one with an "and" left in it.
+        if (m := _TWO_TIMES.search(text)) and re.search(r"\bremind\b", text, _I):
+            both = [self._parse_one(f"{text[:m.start()]}at {t}{text[m.end():]}") for t in (m[1], m[2])]
+            if all(s and s.kind == "remind" for s in both):
+                return both
         # "Add milk to my list and tell me what's on it": the second half is the same list.
         if (m := _THEN_READ.match(_TAIL.sub("", text))) and (first := self._parse_one(m[1])) and first.kind == "handy" and first.args.get("list"):
             return [first, Step("handy", {"do": "read", "list": first.args["list"]})]
@@ -960,6 +985,10 @@ class Desk:
         if (m := _ORDINAL.match(ask)) and self._shown:
             nth = {"second": 1, "2nd": 1, "third": 2, "3rd": 2}.get((m[1] or "").lower(), 0)
             return Step("open_shown", {"n": nth})
+        if (m := _CLOSE.match(ask)) and not m[1] and m[2].strip().lower() in ("it", "that", "this", "that one") and self._file_last:
+            at, name, windows = self._file_last
+            if time.monotonic() - at < 1800 and at > max((x[0] for x in (self._app_last, self._opened_last) if x), default=0):
+                return Step("close_shown", {"name": name, "windows": windows})
         if (m := _CLOSE.match(ask)) and not m[1] and m[2].strip().lower() in ("it", "that", "this", "that one") and self._app_last:
             at, id, name = self._app_last
             if time.monotonic() - at < 1800 and (self._opened_last is None or at > self._opened_last[0]):
@@ -1569,6 +1598,24 @@ class Desk:
             return Result(f"Started {name}. No new window yet; it may be in one already open.")
         return Result(f"{name} didn't open: {problem[:100]}", False)
 
+    #: (when, name, window addresses) of the file or folder she last opened.
+    _file_last: tuple[float, str, list[str]] | None = None
+
+    def _shown_window(self, name: str, argv: list[str]) -> Result:
+        self.desktop.made = []
+        done = self._opened(name, argv)
+        if self.desktop.made:
+            self._file_last = (time.monotonic(), name, self.desktop.made)
+        return done
+
+    def _do_close_shown(self, name: str, windows: list):
+        self._file_last = None
+        if not set(windows) & (self.desktop.windows() or set()):
+            return Result(f"{name} isn't open any more.", False)
+        if self.desktop.close(windows):
+            return Result(f"{name} is still open. It may be asking you to save something.", False)
+        return f"{name} is closed."
+
     def _do_app(self, id: str, name: str):
         made = self._opened(name, ["gtk-launch", id])
         self._app_last = (time.monotonic(), id, name)
@@ -1654,10 +1701,10 @@ class Desk:
             return Result(f"{name} has moved or gone. I've refreshed my list; ask again.", False)
         more = f" There {'is' if others == 1 else 'are'} {others} more like it." if others else ""
         if target.is_file() and (target.suffix.lower() in _RUNS or os.access(target, os.X_OK)):
-            done = self._opened("Its folder", ["xdg-open", str(target.parent)])
+            done = self._shown_window("Its folder", [self.desktop.folder_opener(), str(target.parent)])
             done.text = f"{name} can run code, so I won't open it. " + done.text
             return done
-        done = self._opened(name, ["xdg-open", str(target)])
+        done = self._shown_window(name, [self.desktop.folder_opener() if target.is_dir() else "xdg-open", str(target)])
         done.text += more
         return done
 
@@ -1914,7 +1961,7 @@ class Desk:
         else:
             chosen = waiting
         if not chosen:
-            return Result(f"No {word} like that is set.", False)
+            return Result("No reminders set." if all and word.startswith("reminder") else f"No {word.removesuffix('s')} like that is set.", False)
         if len(chosen) > 1 and not (all or word.endswith("s")):
             names = "; ".join(f"{r['text']} (number {r['id']})" for r in chosen[:4])
             return Result(f"Which one? {names}.", asked=True)

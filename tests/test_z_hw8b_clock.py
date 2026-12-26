@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from assistant import daemon as daemon_module
+from assistant.kiswahili import back
 from assistant.daemon import Daemon
 
 FROZEN_INSTANT = datetime(2026, 11, 27, 13, 8, tzinfo=UTC)
@@ -78,8 +79,9 @@ async def test_clock_questions_dispatch_locally_without_provider_or_ledger_spend
         result = await daemon._ask(params)
 
         assert result["via"] == "local-clock"
-        assert result["reply"] == (_expected_local_time() if kind == "time"
-                                   else _expected_local_date())
+        expected = _expected_local_time() if kind == "time" else _expected_local_date()
+        # Asked in Kiswahili, the hour is said the Kiswahili way.
+        assert result["reply"] == (back(expected) if text == "saa ngapi" else expected)
         assert _ledger_count(daemon) == before
     finally:
         daemon.store.close()

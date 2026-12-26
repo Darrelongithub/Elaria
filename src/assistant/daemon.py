@@ -626,7 +626,7 @@ class Daemon:
         self.mailbox = None
         if config.section("mail").get("enabled") is True:
             self.mailbox = mailbox.Mailbox(config.socket_path.parent / "mail.sock", config.section("mail").get("read") or [],
-                                           personal=self.knows.personal, wake=mailbox.wake_profiles)
+                                           personal=self.knows.personal)
             self.desk.inboxes = mailbox.doors(config.section("mail").get("names") or {})
         self.helper.on_wait = self._job_waits
         self.helper.compose = self._job_writes
@@ -3310,11 +3310,12 @@ class Daemon:
 
     def _first_asked(self, text: str) -> str | None:
         """"What was the first thing I asked you today?" is a look at the history, not a guess."""
+        asked, text = text.strip(), re.sub(r"^\W*(?:elaria\W+)?what\s+did\s+i\s+(?:just|last)\s+(ask|say|tell)(?:\s+(?:to\s+)?you)?\W*$", "what was the last thing i said", text, flags=re.IGNORECASE)
         m = re.fullmatch(r"\W*(?:elaria\W+)?what\s+(?:was|is)\s+the\s+(first|last)\s+(?:thing|question)\s+(?:that\s+)?i\s+(?:asked|said|told)(?:\s+(?:to\s+)?you)?(?:\s+(today))?\W*", text, re.IGNORECASE)
         if m is None or self.disclosure.company():
             return None
         today = datetime.now().astimezone().date()
-        said = [r["text"] for r in self.store.recent_messages(600) if r["role"] == "user" and r["text"].strip() != text.strip()
+        said = [r["text"] for r in self.store.recent_messages(600) if r["role"] == "user" and r["text"].strip() != asked
                 and datetime.fromisoformat(str(r["ts"]).replace("Z", "+00:00")).astimezone().date() == today]
         if not said:
             return "That's the first thing you've said to me today."
@@ -3717,10 +3718,12 @@ class Daemon:
                 except Exception as exc:
                     failed += 1
                     if failed in (1, 20):
-                        log_event("phone.line", level="warn", verdict="unreachable", detail=type(exc).__name__)
+                        log_event("phone.line", level="warn", verdict="unreachable",
+                                  detail=f"{type(exc).__name__} {type(exc.__cause__).__name__}")
             # Quicker while they are texting back and forth.
             pace = 0.3 if line.waits and not failed else min(2.0, every) if not failed and time.monotonic() - talked < 180 else every
-            await asyncio.sleep(min(600.0, pace * 2 ** min(failed, 5)))
+            # One dropped question is common and means nothing: ask again at once.
+            await asyncio.sleep(0.5 if failed == 1 else min(600.0, pace * 2 ** min(failed - 1, 5)) if failed else pace)
 
     _phone = None
 
@@ -3911,6 +3914,26 @@ class Daemon:
         self.sessions.append("assistant", text, channel="job", via="gemini-file", ts=iso_now())
         await self._tell(text)
 
+    def _not_reached(self, missing: list[str]) -> str:
+        """Which mail, by the name he gave it, and what brings it back."""
+        names = {str(v).lower(): str(k) for k, v in (self.config.section("mail").get("names") or {}).items()}
+        if len(named := [names[a] for a in missing if a in names]) == len(missing):
+            return f"I couldn't reach your {' or '.join(named)} mail. Open that Chrome profile and ask me again."
+        return f"I couldn't reach {len(missing)} of your mail accounts just now."
+
+    #: How often she looks at the mail while Chrome is open, so a brief is quick and outlives it.
+    MAIL_EVERY_S = 20 * 60.0
+
+    async def _mail_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30 if not self.mailbox._kept else self.MAIL_EVERY_S)
+            if self.mode_manager.status(refresh=False).is_offline or is_halted(self.config.socket_path.parent):
+                continue
+            try:
+                await asyncio.wait_for(self.mailbox.unread(whole=True, patient=True), 90)
+            except Exception as exc:
+                log_event("mail.look", level="warn", detail=type(exc).__name__)
+
     async def _brief(self, *, offline: bool = False) -> str:
         """Today from her own notes, then what the unread mail means. Mail goes to Google only."""
         now = datetime.now()
@@ -3936,7 +3959,10 @@ class Daemon:
             if held:
                 parts.append(f"{held} more {'looks' if held == 1 else 'look'} private, so I left {'it' if held == 1 else 'them'} to you.")
             if missing:
-                parts.append(f"I couldn't reach {len(missing)} of your mail accounts. Chrome may be closed.")
+                parts.append("I read your mail through Chrome, and it's closed. Open it and ask me again." if not letters and len(missing) == len(self.mailbox.wanted) and not mailbox.chrome_open()
+                             else self._not_reached(missing))
+            if since := min(getattr(self.mailbox, "stale", {}).values(), default=0):
+                parts.append(f"Some of that mail is from {datetime.fromtimestamp(since):%-I:%M %p}, when I last reached it.")
             log_event("brief.made", detail=f"letters={len(letters)}; held={held}; missing={len(missing)}")
         return " ".join(parts)
 
@@ -7457,6 +7483,20 @@ class Daemon:
             taught, route_text = await asyncio.to_thread(self._learn_from, route_text)
             if taught is not None:
                 reply, via = taught, DESK_VIA
+        #: Only what the microphone picked up can have been meant for someone else.
+        from_mic = channel == "voice" and bool(params.get("session_id") or params.get("voice_confidence") is not None)
+        in_kiswahili = also = None
+        if reply is None and company_command is None and not unparsed_command and not params.get("errand"):
+            from .kiswahili import english
+
+            if (in_kiswahili := english(route_text)) is not None:
+                route_text = in_kiswahili
+            # "Is it going to rain, and what's 9 times 9": the sum is answered here, the rest goes on.
+            halves = re.split(r"\s*,?\s+and\s+(?:also\s+)?", route_text)
+            if len(halves) == 2 and all(len(h.split()) > 1 for h in halves):
+                sums = [workings.solve(h) for h in halves]
+                if (sums[0] is None) != (sums[1] is None) and workings.solve(route_text) is None:
+                    also, route_text = (sums[0], halves[1]) if sums[1] is None else (sums[1], halves[0])
         receipt = None          # set only by a local intent that produces one
         queued_job_id = None
         connectivity = await self._connectivity_snapshot()
@@ -7693,7 +7733,7 @@ class Daemon:
                 rules = self.learned.rules()
                 character = "\n\n".join(filter(None, (character, known, rules and (
                     "WHAT THEY TOLD YOU ABOUT HOW THEY LIKE THINGS. This comes before any other note on style; "
-                    f"where two disagree, the later one counts:\n{rules}"), _FOR_WHOM if channel == "voice" else "")))
+                    f"where two disagree, the later one counts:\n{rules}"), _FOR_WHOM if from_mic else "")))
             full_prompt, gen_config = build_chat_prompt(
                 body, decision=decision, restricted=restricted,
                 disclosure_note=disclosure_note,
@@ -7760,8 +7800,11 @@ class Daemon:
                     via = "local-rate-limited"
                 if channel == "voice" and re.fullmatch(r"\W*not for me\W*", str(reply or ""), re.IGNORECASE):
                     log_event("reply.not_for_her")
-                    reply, via, model = "(That wasn't for me, so I kept quiet.)", "local-not-for-her", None
-                    params = {**params, "speak": False}
+                    if not from_mic or re.search(r"\belaria\b", str(params.get("text") or ""), re.IGNORECASE):
+                        reply, via, model = "I didn't catch that. Say it again?", "local-not-caught", None
+                    else:
+                        reply, via, model = "(That wasn't for me, so I kept quiet.)", "local-not-for-her", None
+                        params = {**params, "speak": False}
                 if unparsed_command and reply is not None:
                     via = "gemini-unparsed-command"
                 # Bug 8: a successful generation is delivered VERBATIM — but an
@@ -7805,6 +7848,12 @@ class Daemon:
                             and not denies(reply, refusal.area)):
                         reply = f"{reply.rstrip()} {refusal.reply}"
 
+        if in_kiswahili is not None and reply:
+            from .kiswahili import back
+
+            reply = back(reply)
+        if also and reply:
+            reply = f"{reply.rstrip()} And the sum is {also}"
         # The outgoing guard: a model that ignores the prompt still cannot read a
         # stored secret, plan or owner fact back to the room.
         public_demo = bool(self.showoff.status().get("active"))
@@ -8412,6 +8461,8 @@ class Daemon:
         if self.mailbox is not None:
             try:
                 await self.mailbox.listen()
+                if self.mailbox.wanted:
+                    self._track_task(asyncio.create_task(self._mail_loop()))
             except OSError as exc:
                 log_event("mail.link", level="error", verdict="not listening", detail=type(exc).__name__)
         if self.helper.ready():

@@ -143,3 +143,16 @@ async def test_a_follow_up_is_searched_by_the_answer_before_it():
     ("What's £20 in euros?", (20, "GBP", "EUR", "euros"))])
 def test_money_as_the_transcriber_writes_it(said, want):
     assert lookup.change_wanted(said) == want
+
+
+def test_a_follow_up_ignores_other_years():
+    found = "Final 2022\nhttps://a\nMessi scored\n\nFinal 2026\nhttps://b\nRodri scored\n\nFinals\nhttps://c\nA list"
+    left = lookup.same_time(found, "who scored (who won: Spain won on 19 July 2026)")
+    assert "Messi" not in left and "Rodri" in left and "A list" in left
+    assert lookup.same_time(found, "who scored in the final") == found
+
+
+def test_the_final_is_the_one_just_talked_about():
+    before = "who won the last world cup: Spain won the final on 19 July 2026"
+    assert lookup.goes_on("who scored in the final", before) == f"who scored in the final ({before})"
+    assert lookup.goes_on("who scored in the final yesterday night", "bitcoin price: 49,000") is None
