@@ -27,9 +27,9 @@ PROFILE = {
 def test_the_owners_profile_reaches_the_prompt():
     note = character_note(PROFILE, wit=True)
     prompt, _ = build_chat_prompt("hey", character=note)
-    for part in ("verdict-opener", "dad-jokes", "appearance, family"):
+    for part in ("dad-jokes", "appearance, family"):
         assert part in prompt
-    assert prompt.index("verdict-opener") < prompt.index("User: hey")
+    assert prompt.index("dad-jokes") < prompt.index("User: hey")
 
 
 def test_no_profile_means_no_invented_personality():
@@ -86,7 +86,7 @@ def test_banter_is_answered_but_not_twice_running():
 
 def test_an_ordinary_reply_is_told_to_just_talk():
     note = character_note(PROFILE)
-    assert "no joke" in note
+    assert "No set-piece joke" in note
     assert "verdict-opener" not in note
 
 
