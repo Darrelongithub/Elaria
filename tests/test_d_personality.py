@@ -86,7 +86,7 @@ def test_banter_is_answered_but_not_twice_running():
 
 def test_an_ordinary_reply_is_told_to_just_talk():
     note = character_note(PROFILE)
-    assert "no joke" in note
+    assert "No set-piece joke" in note
     assert "verdict-opener" not in note
 
 
