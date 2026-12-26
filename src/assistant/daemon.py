@@ -1227,6 +1227,33 @@ class Daemon:
                 and self.config.section("connectivity").get("drain_on_reconnect", True)):
             self._track_task(asyncio.create_task(self._drain_queue_and_announce()))
 
+    #: Good answers take 1.4 s, one in ten over 3. After this long, see if the
+    #: internet is still there; gone twice in a row, stop waiting for the answer.
+    SLOW_S, LOOK_S, LOST = 5.0, 2.5, 2
+
+    async def _while_connected(self, work):
+        """`work`'s answer, or CutOff once the internet has plainly gone."""
+        task, look, lost = asyncio.ensure_future(work), None, 0
+        try:
+            await asyncio.wait({task}, timeout=self.SLOW_S)
+            while not task.done():
+                if look is None:
+                    look = self._track_task(asyncio.create_task(
+                        asyncio.to_thread(self.mode_manager.refresh, force=True)))
+                await asyncio.wait({task, look}, timeout=self.LOOK_S, return_when=asyncio.FIRST_COMPLETED)
+                if task.done():
+                    break
+                there = look.done() and look.exception() is None and not look.result().is_offline
+                look = None if look.done() else look
+                lost = 0 if there else lost + 1
+                if lost >= self.LOST:
+                    raise CutOff("the internet went while waiting")
+                await asyncio.wait({task}, timeout=self.LOOK_S if there else 0.5)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+
     #: How long a turn waits for the internet check; then the last answer stands.
     PROBE_WAIT_S = 0.3
     _probing: asyncio.Task | None = None
@@ -7782,13 +7809,19 @@ class Daemon:
                 # Bounded Live work: first-token deadline for a dead transport,
                 # generous total bound for one that started (BUG F / Bug 8).
                 try:
-                    result = await self._generate(
+                    result = await self._while_connected(self._generate(
                         full_prompt, gen_config=gen_config, verify=_verify,
-                        purpose="user_turn", is_user_turn=True)
+                        purpose="user_turn", is_user_turn=True))
                     reply, via, model, fixture = (without_filler(result.text), "gemini",
                                                   result.model, result.fixture)
                     if reply:
                         self.mode_manager.observe_success("gemini")
+                except CutOff:
+                    log_event("reply.cut_off", level="warn", verdict="internet gone")
+                    reply = "The internet dropped before I could answer. Ask me again when it's back."
+                    if self.desk.enabled:
+                        reply += " Files, sound and reminders still work."
+                    via, model, fixture = "local-timeout-fallback", None, None
                 except TimeoutError as exc:
                     # A timed-out turn gets a TURN-AWARE fallback (Bug 8): it
                     # must never answer a different question than the one
@@ -8570,6 +8603,10 @@ class Daemon:
             print(f"[assistd] meeting capture cleanup failed: "
                   f"{type(capture_error).__name__}: {capture_error}",
                   file=sys.stderr, flush=True)
+
+
+class CutOff(TimeoutError):
+    """The internet went while she was waiting for an answer."""
 
 
 #: How long threads get to finish once everything is closed. systemd allows five
